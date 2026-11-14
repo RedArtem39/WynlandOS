@@ -93,6 +93,7 @@ typedef struct UMsg {
     uint32_t cap;          /* allocated data capacity */
     uint32_t nfds;
     VfsFile *fds[USOCK_MAX_MSG_FDS];
+    struct UCred scred;    /* the sender's, when it was sent (SO_PASSCRED) */
     uint16_t src_len;      /* datagram sender's bound name, for recvfrom */
     char     src[USOCK_NAME_MAX];
     uint8_t  data[];
@@ -121,6 +122,8 @@ typedef struct USock {
     char     name[USOCK_NAME_MAX];
     struct UCred cred;       /* creator's */
     struct UCred peer_cred;  /* peer's, captured at connect/socketpair time */
+    bool     passcred;       /* SO_PASSCRED: recvmsg() hands out SCM_CREDENTIALS */
+    struct UCred last_cred;  /* the sender of what the last recv took */
     WaitQueue wq;
     struct USock *reap_next; /* on a Reap list, freed after the lock */
 } USock;
@@ -179,6 +182,14 @@ static struct UCred current_cred(void) {
     c.uid = p->uid;
     c.gid = p->gid;
     return c;
+}
+
+/* a signal that will be delivered is pending: the wait ends with -EINTR
+   (SA_RESTART restarts it after the handler). Only SIGKILL ended them:
+   timeout's SIGTERM left a process asleep in recvmsg() for good. */
+static bool usock_interrupted(void) {
+    Thread *t = sched_current();
+    return t && (t->sig_pending & (~t->sig_mask | (1ULL << 9)));
 }
 
 static USock *slot(int idx) {
@@ -470,7 +481,7 @@ int64_t usock_connect(int idx, const char *name, uint32_t len, bool nonblock) {
             break;
         }
         if (nonblock) { ret = -EAGAIN; break; }
-        if (sched_dying()) { ret = -4; break; }   /* -EINTR */
+        if (sched_dying() || usock_interrupted()) { ret = -4; break; }   /* -EINTR */
         l->refs++;
         waitqueue_wait_locked(&l->wq, SCHED_NO_DEADLINE, &g_usock_lock);
         spin_lock(&g_usock_lock);
@@ -501,7 +512,7 @@ int64_t usock_accept(int idx, bool nonblock) {
             break;
         }
         if (nonblock) { ret = -EAGAIN; break; }
-        if (sched_dying()) { ret = -4; break; }   /* -EINTR */
+        if (sched_dying() || usock_interrupted()) { ret = -4; break; }   /* -EINTR */
         waitqueue_wait_locked(&s->wq, SCHED_NO_DEADLINE, &g_usock_lock);
         spin_lock(&g_usock_lock);
         if (!g_usock[idx]) { ret = -EINVAL; break; } /* can't happen: we hold a ref */
@@ -574,6 +585,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
                    int flags, bool nonblock, const char *dest, uint32_t dest_len) {
     if (flags & UMSG_DONTWAIT) nonblock = true;
     uint64_t total = iov_total_r(iov, iovcnt);
+    const struct UCred me = current_cred();
     if (nfds > USOCK_MAX_MSG_FDS) return -EINVAL;
 
     uint32_t dl = 0, dscope = SCOPE_NONE;
@@ -672,6 +684,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
                         if (stage) stage->off += chunk;
                     }
                     m->off = 0;
+                    m->scred = me;
                     if (with_fds) {
                         for (uint32_t i = 0; i < nfds; i++) m->fds[i] = fds[i];
                         m->nfds = nfds;
@@ -689,6 +702,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
             if (msg_room && (room >= total || r->rx_head == NULL)) {
                 UMsg *m = stage;
                 stage = NULL;
+                m->scred = me;
                 for (uint32_t i = 0; i < nfds; i++) m->fds[i] = fds[i];
                 m->nfds = nfds;
                 fds_sent = true;
@@ -704,7 +718,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
         /* Wait for the receiver to drain: it wakes its peer (us) on every
            consumption. A datagram target that isn't our peer wakes its own
            queue; wait there instead. */
-        if (sched_dying()) { ret = -4; break; }   /* -EINTR */
+        if (sched_dying() || usock_interrupted()) { ret = sent ? (int64_t)sent : -4; break; }   /* -EINTR, or what went already */
         USock *wq_owner = (r->peer == s) ? s : r;
         wq_owner->refs++;
         r->refs++;
@@ -779,11 +793,12 @@ int64_t usock_recv(int idx, const UIoVecW *iov, int iovcnt, int flags, bool nonb
             }
         }
         if (nonblock) { ret = -EAGAIN; goto out; }
-        if (sched_dying()) { ret = -4; goto out; }   /* -EINTR */
+        if (sched_dying() || usock_interrupted()) { ret = -4; goto out; }   /* -EINTR */
         waitqueue_wait_locked(&s->wq, SCHED_NO_DEADLINE, &g_usock_lock);
         spin_lock(&g_usock_lock);
     }
 
+    s->last_cred = s->rx_head->scred;
     if (s->type == USOCK_STREAM) {
         UMsg *m = s->rx_head;
         uint32_t peek_off = 0;
@@ -843,6 +858,25 @@ out:
     if (kb != small) kfree(kb);
     reap_finish(&rp);
     return ret;
+}
+
+/* SO_PASSCRED on (or off); the state, with the sender of what the last
+   recv took (Chromium's browser learns its zygote's pid this way) */
+int64_t usock_set_passcred(int idx, bool on) {
+    uint64_t f = ulock();
+    USock *s = slot(idx);
+    if (s) s->passcred = on;
+    uunlock(f);
+    return s ? 0 : -ENOTSOCK;
+}
+
+bool usock_passcred(int idx, struct UCred *last) {
+    uint64_t f = ulock();
+    USock *s = slot(idx);
+    bool on = s && s->passcred;
+    if (on && last) *last = s->last_cred;
+    uunlock(f);
+    return on;
 }
 
 int64_t usock_shutdown(int idx, int how) {

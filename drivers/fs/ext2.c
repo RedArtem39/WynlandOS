@@ -3210,21 +3210,47 @@ static bool proc_pid_stat(const char *path, VfsStat *out, bool nofollow) {
     const char *rest = NULL;
     Process *p = procfs_target(path, &rest);
     if (!p || !rest) return false;
-    static const char *const files[] = { "cmdline", "comm", "stat", "statm", "status" };
-    bool dir = !*rest || str_compare(rest, "fd") == 0 || str_compare(rest, "ns") == 0;
+    /* (uid_map, gid_map, setgroups: kernel/sandbox.c -- Chromium writes
+       "deny" to setgroups only if access() finds it, and without that its
+       gid_map was refused: "No usable sandbox!") */
+    static const char *const files[] = { "cmdline", "comm", "stat", "statm", "status",
+                                         "uid_map", "gid_map", "setgroups", "mounts", "mountinfo",
+                                         "oom_score_adj", "oom_adj", "oom_score" };
+    extern int procfs_task_path(const struct Process *p, const char *rest, uint64_t *tid);
+    extern uint32_t procfs_threads(const struct Process *p, uint64_t *tids, uint32_t max);
+    int task = procfs_task_path(p, rest, NULL);
+    bool dir = !*rest || str_compare(rest, "fd") == 0 || str_compare(rest, "ns") == 0 || task;
     bool link = str_compare(rest, "exe") == 0;
+    /* ns/user, ns/pid...: links to "user:[INODE]" (kernel/sandbox.c);
+       followed, a file with that inode -- how programs tell whether two
+       processes share a namespace (Chromium checks access() of ns/user) */
+    uint32_t ns_ino = 0;
+    if (rest[0] == 'n' && rest[1] == 's' && rest[2] == '/') {
+        extern bool sandbox_ns_link(const char *name, char *out, uint32_t cap);
+        char t[48];
+        if (!sandbox_ns_link(rest + 3, t, sizeof(t))) return false;
+        const char *q = t;
+        while (*q && *q != '[') q++;
+        if (*q) q++;
+        while (*q >= '0' && *q <= '9') ns_ino = ns_ino * 10 + (uint32_t)(*q++ - '0');
+        link = true;
+    }
     bool file = false;
     for (uint32_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) if (str_compare(rest, files[i]) == 0) file = true;
     if (!dir && !link && !file) return false;
     memset(out, 0, sizeof(*out));
     str_copy(out->name, *rest ? rest : "proc");
-    out->first_cluster = 0x70000000u + (uint32_t)p->pid;
+    out->first_cluster = ns_ino && !nofollow ? ns_ino : 0x70000000u + (uint32_t)p->pid;
     out->is_dir = dir;
     out->is_link = link && nofollow;
-    out->mode = dir ? 0555 : link ? 0777 : 0444;
+    bool idmap = str_compare(rest, "uid_map") == 0 || str_compare(rest, "gid_map") == 0 ||
+                 str_compare(rest, "setgroups") == 0 || str_compare(rest, "oom_score_adj") == 0 ||
+                 str_compare(rest, "oom_adj") == 0;
+    out->mode = dir ? 0555 : (link && (nofollow || !ns_ino)) ? 0777 : idmap ? 0644 : 0444;
     out->uid = p->uid;
     out->gid = p->gid;
-    out->nlink = 1;
+    /* task: ".", "..", one per thread -- Chromium's "single-threaded" is 3 */
+    out->nlink = task == 1 ? 2 + procfs_threads(p, NULL, 0) : dir ? 2 : 1;
     return true;
 }
 

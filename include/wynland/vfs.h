@@ -26,6 +26,11 @@
 #define VFS_F_PINNED  0x80000000u
 #define VFS_F_ROMNT   0x40000000u  /* opened on a read-only mount: no changes through it */
 #define VFS_F_NBFLIGHT 0x20000000u /* an SCM_RIGHTS copy whose sender had O_NONBLOCK (cleared once installed) */
+/* the sender's access mode (O_RDONLY 0, O_WRONLY 1, O_RDWR 2) + 1, in
+   flight the same way: a read-only shared-memory fd stays read-only
+   (Chromium's child processes check it with F_GETFL) */
+#define VFS_F_ACCFLIGHT_SHIFT 26
+#define VFS_F_ACCFLIGHT 0x0C000000u
 
 /* Seek whence */
 #define VFS_SEEK_SET  0

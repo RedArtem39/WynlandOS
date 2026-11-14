@@ -16,6 +16,8 @@
 #include <spawn.h>
 #include <pwd.h>
 #include <stdio.h>
+#include <dirent.h>
+#include <sched.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +104,46 @@ static int run_capture(const char *path, const char *arg, const char *arg2, char
     int st = 0;
     if (waitpid(p, &st, 0) != p) return -101;
     return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+}
+
+/* Chromium's ChrootToSafeEmptyDir: a CLONE_FS helper chroots into its own
+   /proc/self/fdinfo and dies -- the parent is left in an empty root */
+static int chroot_helper(void *arg)
+{
+    (void)arg;
+    if (syscall(SYS_chroot, "/proc/self/fdinfo/") != 0) _exit(2);
+    if (chdir("/") != 0) _exit(3);
+    _exit(0);
+}
+
+static int fs_write(const char *path, const char *s)
+{
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1;
+    close(fd);
+    return r;
+}
+
+/* a recv() asleep in another thread, cut short by a signal (no SA_RESTART) */
+static int g_intr_sock;
+static volatile ssize_t g_intr_r;
+static volatile int g_intr_errno;
+static void *intr_receiver(void *arg)
+{
+    (void)arg;
+    char c;
+    g_intr_r = recv(g_intr_sock, &c, 1, 0);
+    g_intr_errno = errno;
+    return NULL;
+}
+
+/* a second thread for the /proc/self/task test: waits on a pipe */
+static void *task_sleeper(void *arg)
+{
+    char c;
+    (void)!read(*(int *)arg, &c, 1);
+    return NULL;
 }
 
 /* many futex waiters at once, each on its own word */
@@ -280,6 +322,8 @@ static void *report_tid(void *out)
 
 int main(int argc, char **argv)
 {
+    /* started again through /proc/self/exe (the check below): say so */
+    if (argc > 1 && strcmp(argv[1], "--exe-again") == 0) { printf("again\n"); return 0; }
     {   /* Linux thread ids: the main thread's is the pid (WebKit finds its
            main thread that way), another thread's is neither */
         pid_t other = 0;
@@ -796,6 +840,212 @@ int main(int argc, char **argv)
                 check(0, "/proc/self/exe through a symlink: symlink() or realpath() failed");
             }
             unlink("/tmp/ft-exe-link");
+        }
+        /* the id-map files are there for access() too: Chromium writes
+           "deny" to setgroups only when access() finds it */
+        check(access("/proc/self/setgroups", F_OK) == 0 && access("/proc/self/uid_map", F_OK) == 0 &&
+              access("/proc/self/gid_map", F_OK) == 0, "access(): /proc/self/{setgroups,uid_map,gid_map} exist");
+        /* ns/user: a link "user:[N]"; stat() follows it to inode N (Chromium
+           asks access() before its sandbox) */
+        {
+            char l[64] = {0};
+            struct stat ns;
+            ssize_t ln = readlink("/proc/self/ns/user", l, sizeof(l) - 1);
+            unsigned long want = 0;
+            int ok = ln > 0 && sscanf(l, "user:[%lu]", &want) == 1 &&
+                     access("/proc/self/ns/user", F_OK) == 0 && stat("/proc/self/ns/user", &ns) == 0 &&
+                     (unsigned long)ns.st_ino == want;
+            check(ok, "/proc/self/ns/user: access() and stat() as the link says");
+        }
+        /* execve("/proc/self/exe"): the same program again (Chromium
+           starts its GPU and utility processes so) */
+        {
+            char ob[64] = {0};
+            int rc2 = run_capture("/proc/self/exe", "--exe-again", NULL, ob, sizeof(ob));
+            check(rc2 == 0 && strncmp(ob, "again", 5) == 0, "execve(/proc/self/exe) runs the program again");
+        }
+        /* /proc/PID/oom_score_adj: there, writable by the owner */
+        {
+            int fd = open("/proc/self/oom_score_adj", O_WRONLY);
+            int ok = fd >= 0 && write(fd, "300", 3) == 3;
+            if (fd >= 0) close(fd);
+            check(ok, "/proc/self/oom_score_adj takes a write");
+        }
+        /* int3 in user code is SIGTRAP (a breakpoint), as Linux's -- it was a
+           #GP (the gate was the kernel's only), so Chromium's CHECK()s looked
+           like crashes. (A handler for a fault's signal is not run yet:
+           the process dies of it.) */
+        {
+            pid_t q = fork();
+            if (q == 0) { __asm__ volatile("int3"); _exit(0); }
+            int qs = 0;
+            waitpid(q, &qs, 0);
+            check(WIFSIGNALED(qs) && WTERMSIG(qs) == SIGTRAP, "int3: the process gets SIGTRAP");
+        }
+        /* a signal wakes a recv() asleep on a unix socket: -EINTR (a
+           SIGTERM from timeout(1) used to leave it asleep for good) */
+        {
+            int sp[2], ok = 0;
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+                struct sigaction sa, old;
+                memset(&sa, 0, sizeof(sa));
+                sa.sa_handler = on_usr1;                 /* (does nothing; no SA_RESTART) */
+                sigaction(SIGUSR1, &sa, &old);
+                g_intr_sock = sp[0];
+                g_intr_r = 1;
+                pthread_t th;
+                if (pthread_create(&th, NULL, intr_receiver, NULL) == 0) {
+                    struct timespec w = { 0, 200000000 };
+                    nanosleep(&w, NULL);
+                    pthread_kill(th, SIGUSR1);
+                    for (int i = 0; i < 40 && g_intr_r == 1; i++) nanosleep(&w, NULL);
+                    if (g_intr_r == 1) (void)!write(sp[1], "x", 1);   /* let it go anyway */
+                    pthread_join(th, NULL);
+                    ok = g_intr_r == -1 && g_intr_errno == EINTR;
+                }
+                sigaction(SIGUSR1, &old, NULL);
+                close(sp[0]); close(sp[1]);
+            }
+            check(ok, "unix: a signal wakes a sleeping recv (EINTR)");
+        }
+        /* SO_PASSCRED: recvmsg() says who sent it (SCM_CREDENTIALS) --
+           Chromium's browser learns its zygote's pid this way */
+        {
+            int sp[2];
+            int ok = 0;
+            if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp) == 0) {
+                int on = 1;
+                setsockopt(sp[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on));
+                pid_t q = fork();
+                if (q == 0) { close(sp[0]); (void)!write(sp[1], "hi", 2); _exit(0); }
+                close(sp[1]);
+                char data[8];
+                union { char b[CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(4 * sizeof(int))]; struct cmsghdr a; } cb;
+                struct iovec iv = { data, sizeof(data) };
+                struct msghdr mh;
+                memset(&mh, 0, sizeof(mh));
+                mh.msg_iov = &iv; mh.msg_iovlen = 1;
+                mh.msg_control = cb.b; mh.msg_controllen = sizeof(cb.b);
+                ssize_t n = recvmsg(sp[0], &mh, 0);
+                for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); n == 2 && c; c = CMSG_NXTHDR(&mh, c))
+                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+                        struct ucred uc;
+                        memcpy(&uc, CMSG_DATA(c), sizeof(uc));
+                        ok = uc.pid == q && uc.uid == getuid() && uc.gid == getgid();
+                    }
+                int got = 0;
+                socklen_t gl = sizeof(got);
+                ok = ok && getsockopt(sp[0], SOL_SOCKET, SO_PASSCRED, &got, &gl) == 0 && got == 1;
+                waitpid(q, NULL, 0);
+                close(sp[0]);
+            }
+            check(ok, "SO_PASSCRED: recvmsg() gives the sender's pid, uid, gid");
+        }
+        /* an O_RDONLY fd sent with SCM_RIGHTS arrives O_RDONLY (Chromium's
+           children check their read-only shared memory with F_GETFL) */
+        {
+            int sp[2], ok = 0;
+            int ro = open("/etc/hostname", O_RDONLY);
+            if (ro < 0) ro = open("/etc/passwd", O_RDONLY);
+            if (ro >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+                char c = 'x';
+                struct iovec iv = { &c, 1 };
+                union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } cb;
+                struct msghdr mh;
+                memset(&mh, 0, sizeof(mh));
+                mh.msg_iov = &iv; mh.msg_iovlen = 1;
+                mh.msg_control = cb.b; mh.msg_controllen = sizeof(cb.b);
+                struct cmsghdr *ch = CMSG_FIRSTHDR(&mh);
+                ch->cmsg_level = SOL_SOCKET; ch->cmsg_type = SCM_RIGHTS; ch->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(ch), &ro, sizeof(int));
+                if (sendmsg(sp[0], &mh, 0) == 1) {
+                    memset(&cb, 0, sizeof(cb));
+                    mh.msg_control = cb.b; mh.msg_controllen = sizeof(cb.b);
+                    if (recvmsg(sp[1], &mh, 0) == 1 && (ch = CMSG_FIRSTHDR(&mh)) && ch->cmsg_type == SCM_RIGHTS) {
+                        int got;
+                        memcpy(&got, CMSG_DATA(ch), sizeof(int));
+                        ok = (fcntl(got, F_GETFL) & O_ACCMODE) == O_RDONLY;
+                        close(got);
+                    }
+                }
+                close(sp[0]); close(sp[1]);
+            }
+            if (ro >= 0) close(ro);
+            check(ok, "SCM_RIGHTS keeps an fd's access mode (O_RDONLY stays O_RDONLY)");
+        }
+        /* in a user namespace: a CLONE_FS helper's chroot() into
+           /proc/self/fdinfo leaves us in an empty root, /proc gone */
+        {
+            pid_t q = fork();
+            if (q == 0) {
+                char b[64];
+                uid_t u = getuid(); gid_t g = getgid();
+                if (unshare(CLONE_NEWUSER) != 0) _exit(10);
+                fs_write("/proc/self/setgroups", "deny");
+                snprintf(b, sizeof b, "%d %d 1\n", g, g); if (fs_write("/proc/self/gid_map", b)) _exit(11);
+                snprintf(b, sizeof b, "%d %d 1\n", u, u); if (fs_write("/proc/self/uid_map", b)) _exit(12);
+                int pfd = open("/proc", O_RDONLY | O_DIRECTORY);   /* kept, as Chromium's proc_fd */
+                static char stk[65536];
+                pid_t h = clone(chroot_helper, stk + sizeof(stk), CLONE_FS | SIGCHLD, NULL);
+                if (h < 0) _exit(13);
+                int hs = 0;
+                if (waitpid(h, &hs, 0) != h || !WIFEXITED(hs) || WEXITSTATUS(hs)) _exit(20 + (WIFEXITED(hs) ? WEXITSTATUS(hs) : 9));
+                if (access("/proc", F_OK) == 0 || access("/", F_OK) != 0) _exit(14);
+                /* the /proc fd from before still leads to /proc */
+                int d = pfd >= 0 ? openat(pfd, ".", O_RDONLY | O_DIRECTORY) : -1;
+                int st = pfd >= 0 ? openat(pfd, "self/status", O_RDONLY) : -1;
+                _exit(d >= 0 && st >= 0 ? 0 : 15);
+            }
+            int qs = 0;
+            waitpid(q, &qs, 0);
+            fprintf(stderr, "[forktest] CLONE_FS chroot: status %d\n", WIFEXITED(qs) ? WEXITSTATUS(qs) : -1);
+            check(WIFEXITED(qs) && WEXITSTATUS(qs) == 0, "CLONE_FS helper's chroot(/proc/self/fdinfo) empties our root");
+        }
+        /* /proc/self/task: a directory per thread, st_nlink 2 + threads --
+           Chromium's "single-threaded" test (3) before its user-namespace
+           sandbox ("No usable sandbox!" without it) */
+        {
+            pid_t q = fork();
+            if (q == 0) {
+                struct stat ts;
+                int ok = stat("/proc/self/task/", &ts) == 0 && S_ISDIR(ts.st_mode) && ts.st_nlink == 3;
+                int n = 0, mine = 0;
+                DIR *d = opendir("/proc/self/task");
+                struct dirent *de;
+                while (d && (de = readdir(d))) {
+                    if (de->d_name[0] == '.') continue;
+                    n++;
+                    if (atoi(de->d_name) == (int)syscall(SYS_gettid)) mine = 1;
+                }
+                if (d) closedir(d);
+                char tp[64];
+                snprintf(tp, sizeof tp, "/proc/self/task/%d", (int)syscall(SYS_gettid));
+                ok = ok && n == 1 && mine && stat(tp, &ts) == 0 && S_ISDIR(ts.st_mode);
+                _exit(ok ? 0 : 1);
+            }
+            int qs = 0;
+            waitpid(q, &qs, 0);
+            check(WIFEXITED(qs) && WEXITSTATUS(qs) == 0, "/proc/self/task: one thread, st_nlink 3, its TID listed");
+            int pfd[2];
+            pthread_t th;
+            if (pipe(pfd) == 0 && pthread_create(&th, NULL, task_sleeper, &pfd[0]) == 0) {
+                struct timespec w = { 0, 50000000 };
+                nanosleep(&w, NULL);
+                struct stat ts;
+                int n = 0;
+                DIR *d = opendir("/proc/self/task");
+                struct dirent *de;
+                while (d && (de = readdir(d))) if (de->d_name[0] != '.') n++;
+                if (d) closedir(d);
+                int ok = stat("/proc/self/task", &ts) == 0 && n >= 2 && ts.st_nlink == (nlink_t)(2 + n);
+                fprintf(stderr, "[forktest] /proc/self/task: %d threads, st_nlink %lu\n", n, (unsigned long)ts.st_nlink);
+                (void)!write(pfd[1], "x", 1);
+                pthread_join(th, NULL);
+                close(pfd[0]); close(pfd[1]);
+                check(ok, "/proc/self/task: st_nlink is 2 + the threads listed");
+            } else {
+                check(0, "/proc/self/task: pipe or pthread_create failed");
+            }
         }
         /* wynrc's control socket answers: rc-status lists the services */
         rc = run_capture("/usr/bin/rc-status", NULL, NULL, out, sizeof(out));

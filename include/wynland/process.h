@@ -140,6 +140,9 @@ typedef struct Process {
                                         else root (outside any user namespace) has all */
     uint64_t   cap_eff, cap_prm, cap_inh;
     uint32_t   root_inum;            /* chroot(), pivot_root(): lookups start there; 0 = the real root */
+    uint64_t   fs_peer;              /* clone(CLONE_FS) without CLONE_VM: the parent whose root and
+                                        working directory this one's chroot()/chdir() change too
+                                        (Chromium's sandbox chroots its zygote from a helper) */
     bool       chrooted;             /* by chroot() (not the root of its mount namespace):
                                         no new user namespace from there */
     struct UserNs *userns;           /* NULL: the initial user namespace */

@@ -192,7 +192,10 @@ static int __attribute__((unused)) str_compare(const char *s1, const char *s2) {
     return *(const unsigned char *)s1 - *(const unsigned char *)s2;
 }
 
-#define MAX_PIPES 256
+/* every pipe and eventfd of the system. 256 ran out: eventfds in flight
+   (SCM_RIGHTS from a thread ahead of its reader -- Chromium's Mojo, PipeWire)
+   each hold an entry until received, and Linux has no such small limit */
+#define MAX_PIPES 4096
 /* argv/envp a program gets: these were 8 and 16, and everything past
    them was dropped without a word */
 #define MAX_SPAWN_ARGV 512   /* clang -cc1 alone passes ~150 */
@@ -950,6 +953,37 @@ static void fill_stat_from_fd(struct linux_stat *st, VfsFile *file) {
     }
 }
 
+/* stat of /proc/PID/fd/N: followed, the open file's own (as fstat() on it);
+   not followed, a symlink. 1: not such a path. Chromium's zygote stats
+   every entry of /proc/self/fd to find directories left open. */
+uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, SyscallRegs *regs);
+static int64_t proc_fd_stat(const char *path, bool nofollow, struct linux_stat *st, SyscallRegs *regs) {
+    const char *rest = NULL;
+    Process *p = procfs_target(path, &rest);
+    if (!p || !rest || rest[0] != 'f' || rest[1] != 'd' || rest[2] != '/') return 1;
+    const char *q = rest + 3;
+    if (*q < '0' || *q > '9') return -2;
+    uint64_t n = 0;
+    while (*q >= '0' && *q <= '9') { n = n * 10 + (uint64_t)(*q - '0'); if (n >= MAX_OPEN_FILES) return -2; q++; }
+    if (*q) return -2;
+    Process *me = sched_current()->proc;
+    if (p != me && me->uid != 0 && me->uid != p->uid) return -13;
+    if (p != me && (p->exited || !p->fd_table[n])) return -2;
+    if (nofollow) {
+        memset(st, 0, sizeof(*st));
+        st->st_dev = 2; st->st_ino = 0x71000000ULL + n; st->st_nlink = 1;
+        st->st_mode = 0120000 | 0700;                 /* S_IFLNK */
+        st->st_uid = p->uid; st->st_gid = p->gid; st->st_blksize = 4096;
+        return 0;
+    }
+    if (p == me) {
+        int64_t r = (int64_t)syscall_dispatcher(5, n, (uint64_t)(uintptr_t)st, 0, 0, 0, regs);
+        return r == -9 ? -2 : r;                      /* a closed fd: no such entry */
+    }
+    fill_stat_from_fd(st, p->fd_table[n]);
+    return 0;
+}
+
 /* a character device node on the disk: S_IFCHR, its device number */
 static void stat_chr(struct linux_stat *st, const VfsStat *v) {
     st->st_mode = S_IFCHR | (v->mode ? v->mode : 0666);
@@ -1225,6 +1259,10 @@ static const char *proc_sys_text(const char *path) {
         { "/proc/sys/kernel/pid_max", "4194304\n" },
         { "/proc/sys/kernel/ngroups_max", "32\n" },
         { "/proc/sys/fs/nr_open", "128\n" },
+        /* kernel/inotify.c's limits (Chromium's file watcher reads them) */
+        { "/proc/sys/fs/inotify/max_user_watches", "1024\n" },
+        { "/proc/sys/fs/inotify/max_user_instances", "128\n" },
+        { "/proc/sys/fs/inotify/max_queued_events", "16384\n" },
         /* the DRM nodes' own uevent: libdrm's drmGetDeviceNameFromFd2()
            takes DEVNAME from it (Mesa names the device to Wayland clients) */
         { "/sys/dev/char/226:0/uevent", "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n" },
@@ -1541,6 +1579,20 @@ static int64_t user_path_at_raw(int dirfd, uint64_t up, char *out) {
     memcpy(out, base, bl);
     if (bl == 0 || out[bl - 1] != '/') out[bl++] = '/';
     memcpy(out + bl, rel, rl + 1);
+    /* under a /proc directory fd: "." parts and a trailing '/' folded --
+       /proc is known by its path, and "/proc/." after a chroot() into an
+       empty directory (Chromium's renderers: openat(proc_fd, ".")) was
+       looked for on the disk, where there is no /proc any more */
+    if (dirfd != AT_FDCWD_ && pr->fd_table[dirfd]->node.first_cluster == PROCDIR_FD) {
+        uint64_t w = 0;
+        for (uint64_t r = 0; out[r]; ) {
+            if (out[r] == '/' && out[r + 1] == '.' && (out[r + 2] == '/' || !out[r + 2])) { r += 2; continue; }
+            if (out[r] == '/' && out[r + 1] == '/') { r++; continue; }
+            out[w++] = out[r++];
+        }
+        while (w > 1 && out[w - 1] == '/') w--;
+        out[w] = 0;
+    }
     return 0;
 }
 
@@ -2778,8 +2830,14 @@ static int64_t usock_sendmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
                        on the copy. Lost, PipeWire's client read its
                        non-blocking eventfd "to clear it" and slept forever. */
                     if (copy) {
-                        copy->flags &= ~VFS_F_NBFLIGHT;
+                        copy->flags &= ~(VFS_F_NBFLIGHT | VFS_F_ACCFLIGHT);
                         if (proc->fd_oflags[pfd] & LINUX_O_NONBLOCK) copy->flags |= VFS_F_NBFLIGHT;
+                        /* the access mode of a file or memfd (shared memory): our
+                           eventfds, sockets and timerfds carry none (0 = "read
+                           only") and stay read-write on arrival, as before */
+                        uint32_t fc = copy->node.first_cluster;
+                        if ((fc == MEMFD_FD || fc < 0xF0000000u) && (proc->fd_oflags[pfd] & 3u) != 3u)
+                            copy->flags |= ((proc->fd_oflags[pfd] & 3u) + 1u) << VFS_F_ACCFLIGHT_SHIFT;
                     }
                     if (err) {
                         for (uint32_t j = 0; j < nfds; j++) kfile_close(fds[j]);
@@ -2820,9 +2878,14 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
     }
     /* How many fds fit in the caller's control buffer: the rest are
        closed by usock_recv() and MSG_CTRUNC is reported. */
+    /* SO_PASSCRED: room for SCM_CREDENTIALS (a header and 12 bytes) first */
+    const bool passcred = usock_passcred(idx, NULL);
+    const uint64_t cred_space = CMSG_ALIGN8(sizeof(struct linux_cmsghdr) + 12);
+    uint64_t ctl_room = mh.msg_control ? mh.msg_controllen : 0;
+    if (passcred) ctl_room = ctl_room > cred_space ? ctl_room - cred_space : 0;
     uint32_t fd_cap = 0;
-    if (mh.msg_control && mh.msg_controllen >= sizeof(struct linux_cmsghdr) + sizeof(int)) {
-        fd_cap = (uint32_t)((mh.msg_controllen - sizeof(struct linux_cmsghdr)) / sizeof(int));
+    if (ctl_room >= sizeof(struct linux_cmsghdr) + sizeof(int)) {
+        fd_cap = (uint32_t)((ctl_room - sizeof(struct linux_cmsghdr)) / sizeof(int));
         if (fd_cap > USOCK_MAX_MSG_FDS) fd_cap = USOCK_MAX_MSG_FDS;
     }
     VfsFile *fds[USOCK_MAX_MSG_FDS];
@@ -2841,8 +2904,10 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
         if (nfd < 0) { kfile_close(fds[i]); mflags |= UMSG_CTRUNC; continue; }
         proc->fd_table[nfd] = fds[i];
         proc->fd_flags[nfd]  = ((uint32_t)flags & UMSG_CMSG_CLOEXEC) ? FD_CLOEXEC : 0;
-        proc->fd_oflags[nfd] = LINUX_O_RDWR | ((fds[i]->flags & VFS_F_NBFLIGHT) ? LINUX_O_NONBLOCK : 0);
-        fds[i]->flags &= ~VFS_F_NBFLIGHT;
+        uint32_t acc = (fds[i]->flags & VFS_F_ACCFLIGHT) >> VFS_F_ACCFLIGHT_SHIFT;
+        proc->fd_oflags[nfd] = (acc ? (acc - 1) & 3u : LINUX_O_RDWR) |
+                               ((fds[i]->flags & VFS_F_NBFLIGHT) ? LINUX_O_NONBLOCK : 0);
+        fds[i]->flags &= ~(VFS_F_NBFLIGHT | VFS_F_ACCFLIGHT);
         newfds[ninst++] = nfd;
     }
     uint64_t ctl_used = 0;
@@ -2857,6 +2922,28 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
         if (copy_to_user((void *)mh.msg_control, cb, ch.cmsg_len) != 0) return -14;
         ctl_used = CMSG_ALIGN8(ch.cmsg_len);
         if (ctl_used > mh.msg_controllen) ctl_used = mh.msg_controllen;
+    }
+    /* the sender's pid (in our pid namespace), uid, gid -- after the fds */
+    struct UCred sc;
+    if (passcred && n > 0 && usock_passcred(idx, &sc)) {
+        if (mh.msg_control && mh.msg_controllen >= ctl_used + sizeof(struct linux_cmsghdr) + 12) {
+            uint8_t cb[sizeof(struct linux_cmsghdr) + 12];
+            struct linux_cmsghdr ch;
+            ch.cmsg_len = sizeof(ch) + 12;
+            ch.cmsg_level = SOL_SOCKET_LVL;
+            ch.cmsg_type = 2;                                  /* SCM_CREDENTIALS */
+            int32_t cr[3];
+            cr[0] = sc.pid > 0 ? (int32_t)pid_to_ns((uint64_t)sc.pid, proc) : 0;
+            cr[1] = (int32_t)uid_to_ns(proc, sc.uid);
+            cr[2] = (int32_t)gid_to_ns(proc, sc.gid);
+            memcpy(cb, &ch, sizeof(ch));
+            memcpy(cb + sizeof(ch), cr, 12);
+            if (copy_to_user((uint8_t *)mh.msg_control + ctl_used, cb, ch.cmsg_len) != 0) return -14;
+            ctl_used += CMSG_ALIGN8(ch.cmsg_len);
+            if (ctl_used > mh.msg_controllen) ctl_used = mh.msg_controllen;
+        } else {
+            mflags |= UMSG_CTRUNC;
+        }
     }
     mh.msg_controllen = ctl_used;
     mh.msg_flags = mflags;
@@ -3045,23 +3132,48 @@ static bool strace_wants(Process *p) {
     return str_compare(b, g_strace_name) == 0;
 }
 
+/* one line, written at once: the lines of several cores' traced
+   processes used to interleave mid-line in the log */
+static void sl_s(char *l, uint32_t *n, const char *s) { while (*s && *n < 250) l[(*n)++] = *s++; }
 static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t r) {
-    char b[24];
-    serial_write_string("[strace ");
-    uint_to_str(pid, b); serial_write_string(b);
-    serial_write_string("] ");
-    uint_to_str(num, b); serial_write_string(b);
-    serial_write_string("(");
-    uint_to_hex(a1, b); serial_write_string(b);
-    serial_write_string(", ");
-    uint_to_hex(a2, b); serial_write_string(b);
-    serial_write_string(", ");
-    uint_to_hex(a3, b); serial_write_string(b);
-    serial_write_string(") = ");
-    if ((int64_t)r < 0 && (int64_t)r > -4096) { serial_write_string("-"); uint_to_str((uint64_t)-(int64_t)r, b); }
+    char l[256], b[24];
+    uint32_t n = 0;
+    sl_s(l, &n, "[strace ");
+    uint_to_str(pid, b); sl_s(l, &n, b);
+    sl_s(l, &n, "] ");
+    uint_to_str(num, b); sl_s(l, &n, b);
+    sl_s(l, &n, "(");
+    uint_to_hex(a1, b); sl_s(l, &n, b);
+    sl_s(l, &n, ", ");
+    uint_to_hex(a2, b); sl_s(l, &n, b);
+    sl_s(l, &n, ", ");
+    uint_to_hex(a3, b); sl_s(l, &n, b);
+    sl_s(l, &n, ") = ");
+    if ((int64_t)r < 0 && (int64_t)r > -4096) { sl_s(l, &n, "-"); uint_to_str((uint64_t)-(int64_t)r, b); }
     else uint_to_hex(r, b);
-    serial_write_string(b);
-    serial_write_string("\r\n");
+    sl_s(l, &n, b);
+    /* the path, for the calls that take one (open, stat, access, exec...) */
+    uint64_t pa = 0;
+    switch (num) {
+    case 2: case 4: case 6: case 21: case 59: case 76: case 80: case 82: case 83: case 84:
+    case 85: case 86: case 87: case 88: case 89: case 90: case 92: case 133: case 137: case 161:
+        pa = a1; break;
+    case 257: case 258: case 259: case 260: case 262: case 263: case 266: case 267: case 268:
+    case 269: case 280: case 322: case 332: case 437: case 439:
+        pa = a2; break;
+    }
+    if (pa) {
+        char s[96];
+        if (strncpy_from_user(s, (const void *)pa, sizeof(s) - 1) > 0) {
+            s[sizeof(s) - 1] = 0;
+            sl_s(l, &n, " \"");
+            sl_s(l, &n, s);
+            sl_s(l, &n, "\"");
+        }
+    }
+    l[n++] = '\n';
+    l[n] = 0;
+    serial_write_string(l);
 }
 
 /* ---- syscalls outside the big kernel lock -------------------------------
@@ -4384,6 +4496,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 int64_t pe = user_path_at(AT_FDCWD_, a1, path);
                 if (pe < 0) return (uint64_t)pe;
                 if (!user_prepare_write(a2, sizeof(*user_stat))) return (uint64_t)-14;
+                {
+                    int64_t pr = proc_fd_stat(path, false, user_stat, regs);
+                    if (pr != 1) return (uint64_t)pr;
+                }
 
                 VfsStat vst;
                 if (!vfs_stat(path, &vst)) {
@@ -4899,6 +5015,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 {
                     int64_t pe = user_path_at(AT_FDCWD_, a1, kernel_path);
                     if (pe < 0) return (uint64_t)pe;
+                    /* /proc/self/exe (or /proc/PID/exe): the file that process
+                       runs -- Chromium starts its GPU and utility processes
+                       so ("LaunchProcess: failed to execvp: /proc/self/exe") */
+                    const char *xrest = NULL;
+                    Process *xp = procfs_target(kernel_path, &xrest);
+                    if (xp && xrest && str_compare(xrest, "exe") == 0) {
+                        if (xp != proc && proc->uid != 0 && proc->uid != xp->uid) return (uint64_t)-13;
+                        if (!xp->exe_path[0]) return (uint64_t)-2;
+                        str_copy(kernel_path, xp->exe_path);
+                    }
                 }
 
                 serial_write_string("SYS_execve: Loading target: ");
@@ -6327,13 +6453,21 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     static const char *const root_names[] = { "self", "thread-self", "meminfo", "cpuinfo", "stat",
                                                               "uptime", "loadavg", "mounts", "sys" };
                     static const uint8_t root_types[] = { 10, 10, 8, 8, 8, 8, 8, 8, 4 };
-                    static const char *const pid_names[] = { "cmdline", "comm", "stat", "statm", "status", "exe", "fd", "ns" };
-                    static const uint8_t pid_types[] = { 8, 8, 8, 8, 8, 10, 4, 4 };
+                    static const char *const pid_names[] = { "cmdline", "comm", "stat", "statm", "status", "exe", "fd", "ns", "task" };
+                    static const uint8_t pid_types[] = { 8, 8, 8, 8, 8, 10, 4, 4, 4 };
                     const uint32_t nroot = sizeof(root_names) / sizeof(root_names[0]);
                     const uint32_t npid = sizeof(pid_names) / sizeof(pid_names[0]);
                     bool root = str_compare(nm, "/proc") == 0 || str_compare(nm, "/proc/") == 0;
                     const char *prest = NULL;
-                    bool piddir = !root && !fds && procfs_target(nm, &prest) && prest && !*prest;
+                    Process *dp = root || fds ? NULL : procfs_target(nm, &prest);
+                    bool piddir = dp && prest && !*prest;
+                    /* .../task: one directory per thread (kernel/procfs.c) */
+                    extern int procfs_task_path(const Process *p, const char *rest, uint64_t *tid);
+                    extern uint32_t procfs_threads(const Process *p, uint64_t *tids, uint32_t max);
+                    bool taskdir = dp && prest && procfs_task_path(dp, prest, NULL) == 1;
+                    uint64_t tids[128];
+                    uint32_t ntid = taskdir ? procfs_threads(dp, tids, 128) : 0;
+                    if (ntid > 128) ntid = 128;
                     /* .../fd: that process's table (self: ours) */
                     VfsFile **ft = fd_table;
                     bool break_fds = false;   /* (an exited one: none) */
@@ -6359,6 +6493,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         } else if (piddir && idx < 2 + npid) {
                             str_copy(name, pid_names[idx - 2]);
                             type = pid_types[idx - 2];
+                        } else if (taskdir) {
+                            if (idx - 2 >= ntid) break;
+                            uint_to_str(tids[idx - 2], name);
                         } else if (fds) {
                             int k = (int)idx - 2;
                             while (k < MAX_OPEN_FILES && (break_fds || !ft[k])) k++;
@@ -6442,7 +6579,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             f->current_cluster = (uint32_t)mi;
                             fd_table[fd] = f;
                             fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
-                            fd_oflags[fd] = LINUX_O_RDONLY;
+                            /* oom_score_adj takes writes (into the copy: dropped) */
+                            bool wr_ok = str_compare(leaf, "oom_score_adj") == 0 || str_compare(leaf, "oom_adj") == 0;
+                            fd_oflags[fd] = wr_ok ? (uint32_t)(linux_flags & 3) : LINUX_O_RDONLY;
                             return (uint64_t)fd;
                         }
                     }
@@ -6615,6 +6754,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     return syscall_dispatcher(5, a1, a3, 0, 0, 0, regs);
                 }
 
+                {
+                    int64_t pr = proc_fd_stat(path, (a4 & 0x100) != 0, user_stat, regs);
+                    if (pr != 1) return (uint64_t)pr;
+                }
                 VfsStat vst;
                 if (!((a4 & 0x100 /* AT_SYMLINK_NOFOLLOW */) ? vfs_lstat(path, &vst) : vfs_stat(path, &vst))) {
                     // MOCK /sys/dev/char/... for libdrm
@@ -7619,7 +7762,13 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return 0;
 
         case 54: // SYS_setsockopt
-            return 0; // accepted and ignored (SO_PASSCRED, buffer sizes, ...)
+            /* SO_PASSCRED on a unix socket: SCM_CREDENTIALS with what is received */
+            if (fd_is_usock(fd_table, a1) && (int)a2 == SOL_SOCKET_LVL && (int)a3 == 16) {
+                int on = 0;
+                if (!a4 || a5 < sizeof(int) || copy_from_user(&on, (const void *)a4, sizeof(int)) != 0) return (uint64_t)-14;
+                return (uint64_t)usock_set_passcred((int)fd_table[a1]->current_cluster, on != 0);
+            }
+            return 0; // accepted and ignored (buffer sizes, ...)
 
         case 55: // SYS_getsockopt(fd, level, optname, optval, optlen*)
             if (fd_is_usock(fd_table, a1) && (int)a2 == SOL_SOCKET_LVL) {
@@ -7631,10 +7780,13 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     case 17: { /* SO_PEERCRED */
                         struct UCred c;
                         usock_peercred(s, &c);
+                        /* the pid as the caller's pid namespace numbers it */
+                        if (c.pid > 0) c.pid = (int32_t)pid_to_ns((uint64_t)c.pid, proc);
                         memcpy(val, &c, sizeof(c));
                         vlen = sizeof(c);
                         break;
                     }
+                    case 16: iv = usock_passcred(s, NULL) ? 1 : 0; break;   /* SO_PASSCRED */
                     case 3:  iv = usock_type(s); break;          /* SO_TYPE */
                     case 4:  iv = (int)usock_sock_error(s); break; /* SO_ERROR */
                     case 7:                                        /* SO_SNDBUF */
@@ -8178,6 +8330,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 while (path[len]) len++;
                 if (len >= sizeof(proc->cwd)) return (uint64_t)-36;      /* -ENAMETOOLONG */
                 memcpy(proc->cwd, path, len + 1);
+                { extern void sandbox_fs_sync(Process *p); sandbox_fs_sync(proc); }   /* CLONE_FS */
                 return 0;
             }
 

@@ -259,6 +259,10 @@ L=$REPO/apps/leaf
     echo "P /var/lib/greeter 990 40755"
     # each account's look on the login screen (xvlet's settings write it,
     # the login screen reads it): anyone writes, only their own (sticky)
+    # an empty directory nobody writes: where chroot() into a /proc/PID
+    # directory leads (kernel/sandbox.c -- Chromium's sandbox)
+    echo "D /var/empty"
+    echo "P /var/empty 0 40555"
     echo "D /var/lib/wynlogin"
     echo "D /var/lib/wynlogin/looks"
     echo "P /var/lib/wynlogin/looks 0 41777"

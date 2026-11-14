@@ -800,6 +800,7 @@ void sandbox_clone_abort(void) {
 }
 
 void sandbox_clone_apply(Process *child, uint64_t flags) {
+    if (flags & CLONE_FS) child->fs_peer = cur()->pid;
     if (g_pend_user) {
         child->userns = g_pend_user;
         child->caps_set = true;
@@ -1443,6 +1444,7 @@ void sandbox_fork(Process *child, Process *parent) {
     child->cap_inh = parent->cap_inh;
     child->root_inum = parent->root_inum;
     child->chrooted = parent->chrooted;
+    child->fs_peer = 0;
     child->userns = parent->userns;
     child->netns = parent->netns;
     child->mntns = parent->mntns;
@@ -1538,10 +1540,40 @@ void sandbox_real_root(bool on) {
     if (t) t->fs_real_root = on;
 }
 
+/* a process sharing its root and working directory with p's (CLONE_FS):
+   what p changed, it gets too */
+void sandbox_fs_sync(Process *p) {
+    if (!p || !p->fs_peer) return;
+    Process *q = process_find_by_pid(p->fs_peer);
+    if (!q || q->exited || q->reaped) return;
+    q->root_inum = p->root_inum;
+    q->chrooted = p->chrooted;
+    memcpy(q->cwd, p->cwd, sizeof(q->cwd));
+}
+
 int64_t sandbox_chroot(const char *kpath) {
     Process *p = cur();
     if (!has_cap(p, CAP_SYS_CHROOT)) return -EPERM;
     VfsStat st;
+    /* a /proc/PID directory (Chromium: "/proc/self/fdinfo/" from a helper
+       that then exits, leaving its parent in a directory that is gone):
+       an empty directory nobody can write -- no files, no /proc */
+    {
+        extern Process *procfs_target(const char *path, const char **rest);
+        const char *rest = NULL;
+        if (procfs_target(kpath, &rest) && rest) {
+            sandbox_real_root(true);
+            bool ok = vfs_stat("/var/empty", &st) && st.is_dir;
+            sandbox_real_root(false);
+            if (!ok) return -2;
+            p->root_inum = st.first_cluster;
+            p->chrooted = true;
+            p->cwd[0] = '/';
+            p->cwd[1] = 0;
+            sandbox_fs_sync(p);
+            return 0;
+        }
+    }
     if (!vfs_stat(kpath, &st)) return -2;              /* -ENOENT */
     if (!st.is_dir) return -20;                        /* -ENOTDIR */
     if (!vfs_may_access(kpath, 1)) return -EACCES;
@@ -1551,6 +1583,7 @@ int64_t sandbox_chroot(const char *kpath) {
        classic way out; every sandbox follows chroot() with chdir("/")) */
     p->cwd[0] = '/';
     p->cwd[1] = 0;
+    sandbox_fs_sync(p);
     return 0;
 }
 
@@ -1615,6 +1648,13 @@ bool sandbox_proc_dir(const char *path) {
     }
     while (*q == '/') q++;
     if (!*q) return true;
+    {   /* task/, task/TID/: its threads (kernel/procfs.c) */
+        extern int procfs_task_path(const Process *p, const char *rest, uint64_t *tid);
+        extern Process *procfs_target(const char *path, const char **rest);
+        const char *rest = NULL;
+        Process *tp = procfs_target(path, &rest);
+        if (tp && rest && procfs_task_path(tp, rest, NULL)) return true;
+    }
     if (streq_prefix(q, "ns") || streq_prefix(q, "fd")) {
         q += 2;
         while (*q == '/') q++;

@@ -88,6 +88,52 @@ uint64_t procfs_next_pid(uint64_t from)
     return best;
 }
 
+/* /proc/PID/task: the process's threads, in the reader's numbering, at
+   most max of them (their count whatever max is). Chromium counts them
+   from the directory's st_nlink (2 + threads: "single-threaded" is 3)
+   before it may make its user-namespace sandbox. */
+uint32_t procfs_threads(const Process *p, uint64_t *tids, uint32_t max)
+{
+    Process *me = sched_current() ? sched_current()->proc : NULL;
+    uint32_t n = 0;
+    uint64_t rf;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rf));
+    Thread *head = sched_get_thread_list(), *t = head;
+    if (t) {
+        do {
+            if (t->proc == p && t->state != THREAD_STATE_TERMINATED) {
+                if (n < max && tids) tids[n] = pid_to_ns(t->id, me);
+                n++;
+            }
+            t = t->next;
+        } while (t && t != head);
+    }
+    if (rf & 0x200) __asm__ volatile("sti");
+    return n;
+}
+
+/* what follows /proc/PID: "task" (1), "task/TID" of one of its threads
+   (2, *tid set), or neither (0); a trailing '/' is allowed */
+int procfs_task_path(const Process *p, const char *rest, uint64_t *tid)
+{
+    const char *t = "task";
+    int i = 0;
+    while (t[i]) { if (rest[i] != t[i]) return 0; i++; }
+    const char *q = rest + i;
+    while (*q == '/') q++;
+    if (!*q) return 1;
+    if (q == rest + i) return 0;                 /* "tasks" */
+    uint64_t v = 0;
+    while (*q >= '0' && *q <= '9') { v = v * 10 + (uint64_t)(*q - '0'); if (v > 0xFFFFFFFFull) return 0; q++; }
+    while (*q == '/') q++;
+    if (*q || !v) return 0;
+    uint64_t ids[128];
+    uint32_t n = procfs_threads(p, ids, 128);
+    for (uint32_t k = 0; k < n && k < 128; k++)
+        if (ids[k] == v) { if (tid) *tid = v; return 2; }
+    return 0;
+}
+
 /* argv[0]'s last part, at most 15 bytes (Linux's TASK_COMM_LEN - 1) */
 static void comm_of(const Process *p, char *c)
 {
@@ -145,6 +191,13 @@ bool procfs_file(Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t
     }
     int nice = 0;   /* (per thread here; main_thread may be gone already) */
 
+    /* the OOM killer's knobs: none here -- 0, and what is written is
+       dropped (Chromium's browser sets its renderers' and complained) */
+    if (same(leaf, "oom_score_adj") || same(leaf, "oom_adj") || same(leaf, "oom_score")) {
+        o_s(&o, "0\n");
+        *len = o.n;
+        return true;
+    }
     if (same(leaf, "cmdline")) {
         uint32_t n = p->cmdline_len < cap ? p->cmdline_len : cap;
         for (uint32_t i = 0; i < n; i++) buf[i] = p->cmdline[i];

@@ -72,6 +72,8 @@ int64_t usock_recv(int idx, const UIoVecW *iov, int iovcnt, int flags, bool nonb
 int64_t usock_shutdown(int idx, int how);
 int64_t usock_getname(int idx, bool peer, char *name, uint32_t *name_len); /* name buffer >= 108 */
 int64_t usock_peercred(int idx, struct UCred *out);
+int64_t usock_set_passcred(int idx, bool on);
+bool usock_passcred(int idx, struct UCred *last);
 int64_t usock_sock_error(int idx);
 uint32_t usock_poll(int idx, uint32_t events, WaitQueue **wq);
 

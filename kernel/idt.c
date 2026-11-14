@@ -142,8 +142,11 @@ void idt_init(BootInfo *boot_info)
     idt_set_gate(0,  (uint64_t)isr0,  0x08, 0x8E);
     idt_set_gate(1,  (uint64_t)isr1,  0x08, 0x8E);
     idt_set_gate(2,  (uint64_t)isr2,  0x08, 0x8E);
-    idt_set_gate(3,  (uint64_t)isr3,  0x08, 0x8E);
-    idt_set_gate(4,  (uint64_t)isr4,  0x08, 0x8E);
+    /* int3 and into from user code (DPL 3, as Linux): a breakpoint is
+       SIGTRAP -- with DPL 0 it was a #GP, so every CHECK() of Chromium
+       (int3; ud2) and a debugger's breakpoint looked like a crash */
+    idt_set_gate(3,  (uint64_t)isr3,  0x08, 0xEE);
+    idt_set_gate(4,  (uint64_t)isr4,  0x08, 0xEE);
     idt_set_gate(5,  (uint64_t)isr5,  0x08, 0x8E);
     idt_set_gate(6,  (uint64_t)isr6,  0x08, 0x8E);
     idt_set_gate(7,  (uint64_t)isr7,  0x08, 0x8E);
