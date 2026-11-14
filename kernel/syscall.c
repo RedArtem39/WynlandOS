@@ -6579,6 +6579,19 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                                  str_compare(path, "/etc/mtab") == 0;
                 bool is_minfo = str_compare(path, "/proc/self/mountinfo") == 0;
                 const char *sys_text = proc_sys_text(path);
+                /* the GPU's clock asked for (drivers/gpu/i915.c), as Linux's
+                   i915 file -- test-wyn's thermtest watches it */
+                if (!sys_text && (str_compare(path, "/sys/class/drm/card0/gt_cur_freq_mhz") == 0 ||
+                                  str_compare(path, "/sys/class/drm/card0/gt_act_freq_mhz") == 0)) {
+                    extern uint32_t i915_clock_mhz(void) __attribute__((weak));
+                    static char fq[16];
+                    uint32_t mhz = i915_clock_mhz ? i915_clock_mhz() : 0;
+                    uint_to_str(mhz, fq);
+                    uint32_t k = 0;
+                    while (fq[k]) k++;
+                    fq[k++] = '\n'; fq[k] = 0;
+                    sys_text = fq;
+                }
                 /* the W^X level in force (kernel/elf.c): jittest asks */
                 if (!sys_text && str_compare(path, "/proc/sys/kernel/wx") == 0) {
                     extern int elf_wx_strict(void);
