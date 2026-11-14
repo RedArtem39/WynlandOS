@@ -666,10 +666,6 @@ LIVE_RESOLUTION ?= native
 LIVE_DESKTOP ?=
 # LIVE_USER=0: no live account -- the first boot makes the first one
 LIVE_USER ?= 1
-# the live system's size, MB -- all of it read into RAM at boot: room for
-# leaf's browsers (Chromium ~400 MB, Firefox ~250 MB). (A sparse 6 GB one,
-# RAM only where written, hung the laptop early in its boot: rolled back.)
-LIVE_SIZE_MB ?= 3072
 # make devkernel: the current kernel for a live stick's slot, served by
 # tools/devhost.py; on the machine `test-wyn k` (or leaf update -eK) writes
 # it there and the next boot runs it -- no flashing (boot/boot.c SlotKernel)
@@ -697,7 +693,7 @@ $(BUILD)/livepack: tools/livepack.c
 	@gcc -O2 -Wall -o $@ $<
 
 live: $(BUILD)/livepack
-	@$(MAKE) --no-print-directory LIVE=1 SWAP_SIZE_MB=0 TOTAL_IMG_MB=$(LIVE_SIZE_MB) RESOLUTION=$(LIVE_RESOLUTION) BOOT_EXTRA='$(if $(filter 1,$(LIVE_CONSOLE)),console=1\n,)$(if $(NETLOG),netlog=$(NETLOG)\n,)$(if $(filter 1,$(LIVE_GPU)),gpu=1\n,)$(if $(LIVE_DESKTOP),desktop=$(LIVE_DESKTOP)\n,)$(if $(filter 1,$(LIVE_USER)),liveuser=1\n,)$(if $(WIFI_SSID),wifi_ssid=$(WIFI_SSID)\n,)$(if $(WIFI_PSK),wifi_psk=$(WIFI_PSK)\n,)$(if $(LIVE_EXTRA),$(LIVE_EXTRA)\n,)live=1' \
+	@$(MAKE) --no-print-directory LIVE=1 SWAP_SIZE_MB=0 RESOLUTION=$(LIVE_RESOLUTION) BOOT_EXTRA='$(if $(filter 1,$(LIVE_CONSOLE)),console=1\n,)$(if $(NETLOG),netlog=$(NETLOG)\n,)$(if $(filter 1,$(LIVE_GPU)),gpu=1\n,)$(if $(LIVE_DESKTOP),desktop=$(LIVE_DESKTOP)\n,)$(if $(filter 1,$(LIVE_USER)),liveuser=1\n,)$(if $(WIFI_SSID),wifi_ssid=$(WIFI_SSID)\n,)$(if $(WIFI_PSK),wifi_psk=$(WIFI_PSK)\n,)$(if $(LIVE_EXTRA),$(LIVE_EXTRA)\n,)live=1' \
 	    DISK_IMAGE=$(IMG_DIR)/wynland-live.img ESP_PART_IMG=$(IMG_DIR)/esp_live.img \
 	    EXT2_PART_IMG=$(IMG_DIR)/ext2_live.img BOOT_CFG=$(BUILD)/boot-live.cfg \
 	    EXT2_MANIFEST_FULL=$(BUILD)/ext2_manifest_live.txt image

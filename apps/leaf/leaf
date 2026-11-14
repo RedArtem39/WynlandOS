@@ -626,17 +626,12 @@ def ar_members(path):
             yield name, data
 
 
-def open_tar(name, data, stream=False):
-    """stream: read once, front to back, never held whole -- a package's
-    data unpacked in memory (Chromium's: 330 MB, on top of its 100 MB .deb)
-    ran a live stick, whose files are RAM too, out of memory mid-install"""
+def open_tar(name, data):
     if name.endswith(".zst"):
         import compression.zstd
-        if stream:
-            return tarfile.open(fileobj=compression.zstd.ZstdFile(io.BytesIO(data)), mode="r|")
         data = compression.zstd.decompress(data)
         return tarfile.open(fileobj=io.BytesIO(data), mode="r:")
-    return tarfile.open(fileobj=io.BytesIO(data), mode="r|*" if stream else "r:*")
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
 
 
 def unpack(deb):
@@ -658,7 +653,7 @@ def unpack(deb):
                 elif base in ("preinst", "postinst", "prerm", "postrm", "conffiles"):
                     scripts[base] = content
         elif name.startswith("data.tar"):
-            data = open_tar(name, blob, stream=True)
+            data = open_tar(name, blob)
     return control, scripts, data
 
 
@@ -690,7 +685,7 @@ def install_deb(state, rec, path, conffiles_keep=True):
         conffiles = {l.strip() for l in scripts["conffiles"].decode().splitlines() if l.strip().startswith("/")}
     files = []
     dirs = []
-    for m in data:                         # (a stream: each member once, in order)
+    for m in data.getmembers():
         name = m.name if m.name.startswith("./") else "./" + m.name
         if name == "./" or name.startswith(SKIP_PREFIXES):
             continue
@@ -907,13 +902,6 @@ def do_install(index, state, recs, explicit):
         except Exception as e:
             die(f"{r['Package']}: {e}")
         done.append((r, scripts, old))
-        # the .deb is not kept once it is in: on a live stick the files are
-        # RAM, and the browsers' packages alone were ~300 MB of it (a
-        # reinstall downloads it again)
-        try:
-            os.unlink(paths[r["Package"]])
-        except OSError:
-            pass
     for r, scripts, old in done:
         run_script(r["Package"], "postinst", scripts, "configure", *([old["version"]] if old else []))
     for name in explicit:
