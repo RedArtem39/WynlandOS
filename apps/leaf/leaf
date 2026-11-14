@@ -19,12 +19,19 @@
 #   leaf files PKG               the files of an installed package
 #   leaf owner PATH              which installed package a file is from
 #
+# Sources: Ubuntu's archive first; other repositories (Mozilla's, a PPA)
+# beside it, each with its own key and a priority -- a package another
+# source also has comes from the higher one, whatever its version, so a
+# third party never replaces Ubuntu's libraries (see /etc/leaf/sources).
+#
 # State: /etc/leaf/sources (where from), /var/lib/leaf/lists (the index),
 # /var/lib/leaf/installed.json (what leaf put where), /var/lib/leaf/base
 # (what came with the system image), /var/cache/leaf (downloaded .debs).
 #
 # Copyright (C) 2026 Red_Artem39. GPL-2.0-or-later.
 
+import fnmatch
+import gzip
 import hashlib
 import io
 import json
@@ -53,6 +60,9 @@ DB = os.path.join(LIB, "installed.json")
 BASE = os.path.join(LIB, "base")
 ARCH = "amd64"
 KEYRING = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+KEYS = os.path.join(ETC, "keys")
+PRIO_DEFAULT = 500       # a source without prio= (Ubuntu's)
+PRIO_PREFER = 1000       # its prefer=/only= names: over every other source
 # what is not worth the disk: docs, man pages, translations
 # the system's identity: never replaced by a package's (Ubuntu's base-files
 # made it say "ubuntu" -- programs that check the distribution saw that)
@@ -189,15 +199,43 @@ def parse_rel(field):
 
 # ------------------------------------------------------------------ sources
 
+class Source:
+    """a line of /etc/leaf/sources:
+         deb URL SUITE COMPONENT... [key=FILE] [prio=N] [prefer=PAT,...] [only=PAT,...]
+       key=     its keyring (in /etc/leaf/keys, or a path); Ubuntu's without
+       prio=    which source a package comes from when several have it --
+                the higher one, whatever the versions (500 without it)
+       prefer=  these names (shell patterns) from here over every other
+                source: Mozilla's firefox, not Ubuntu's snap stub (whose
+                epoch 1: makes it "newer" than any real one)
+       only=    nothing else is taken from here (and they are preferred)"""
+
+    def __init__(self, url, suite, comps, opts):
+        self.url, self.suite, self.comps = url.rstrip("/"), suite, comps
+        key = opts.get("key")
+        self.keyring = (key if key.startswith("/") else os.path.join(KEYS, key)) if key else KEYRING
+        self.prio = int(opts.get("prio", PRIO_DEFAULT))
+        self.only = [p for p in opts.get("only", "").split(",") if p]
+        self.prefer = self.only + [p for p in opts.get("prefer", "").split(",") if p]
+
+    def takes(self, name):
+        return not self.only or any(fnmatch.fnmatchcase(name, p) for p in self.only)
+
+    def prio_of(self, name):
+        return PRIO_PREFER if any(fnmatch.fnmatchcase(name, p) for p in self.prefer) else self.prio
+
+
 def read_sources():
-    """lines: deb URL SUITE COMPONENT..."""
     path = os.path.join(ETC, "sources")
     out = []
     try:
         for line in open(path):
             f = line.split("#", 1)[0].split()
             if len(f) >= 4 and f[0] == "deb":
-                out.append((f[1].rstrip("/"), f[2], f[3:]))
+                opts = dict(w.split("=", 1) for w in f[3:] if "=" in w)
+                comps = [w for w in f[3:] if "=" not in w]
+                if comps:
+                    out.append(Source(f[1], f[2], comps, opts))
     except FileNotFoundError:
         die(f"no {path}")
     return out
@@ -265,17 +303,17 @@ def cmd_update(args):
         os.execvp("test-wyn", ["test-wyn", "k"])
     need_root()
     os.makedirs(LISTS, exist_ok=True)
-    have_gpgv = shutil.which("gpgv") and os.path.exists(KEYRING)
+    have_gpgv = bool(shutil.which("gpgv"))
     if not have_gpgv:
-        warn("gpgv or the Ubuntu keyring is missing: the index is NOT checked")
-    for url, suite, comps in read_sources():
-        say(f"{url} {suite}")
+        warn("gpgv is missing: the index is NOT checked")
+    for src in read_sources():
+        say(f"{src.url} {src.suite}")
         # a mirror syncing between the InRelease and the index gives a
         # checksum mismatch (apt's "Hash Sum mismatch"): all of the suite
         # again, a few times, before giving up
         for attempt in range(3):
             try:
-                update_suite(url, suite, comps, have_gpgv)
+                update_suite(src, have_gpgv)
                 break
             except ChecksumMismatch as e:
                 if attempt == 2:
@@ -289,12 +327,15 @@ class ChecksumMismatch(Exception):
     pass
 
 
-def update_suite(url, suite, comps, have_gpgv):
+def update_suite(src, have_gpgv):
+    url, suite = src.url, src.suite
     signed = fetch(f"{url}/dists/{suite}/InRelease", quiet=True)
+    if have_gpgv and not os.path.exists(src.keyring):
+        die(f"{url}: its key {src.keyring} is missing -- the index cannot be checked")
     if have_gpgv:
         with tempfile.NamedTemporaryFile(delete=False) as t:
             t.write(signed)
-        r = subprocess.run(["gpgv", "--keyring", KEYRING, t.name],
+        r = subprocess.run(["gpgv", "--keyring", src.keyring, t.name],
                            capture_output=True, text=True)
         os.unlink(t.name)
         if r.returncode != 0:
@@ -313,19 +354,25 @@ def update_suite(url, suite, comps, have_gpgv):
                 continue
             h, size, name = line.split()
             sums[name] = (h, int(size))
-    for comp in comps:
-        rel = f"{comp}/binary-{ARCH}/Packages.xz"
-        if rel not in sums:
-            warn(f"{suite}/{rel}: not in the release")
-            continue
-        data = fetch(f"{url}/dists/{suite}/{rel}")
-        if hashlib.sha256(data).hexdigest() != sums[rel][0]:
-            raise ChecksumMismatch(f"{suite}/{rel}: checksum mismatch")
-        packages = lzma.decompress(data)
-        index = parse_packages(packages, url)
-        with open(os.path.join(LISTS, list_name(url, suite, comp) + ".json"), "w") as f:
-            json.dump(index, f, separators=(",", ":"))
-        print(f"   {comp}: {len(index)} packages")
+    for comp in src.comps:
+        # binary-all: Mozilla keeps its language packs there (Ubuntu has none)
+        for arch, tag in ((ARCH, comp), ("all", comp + "-all")):
+            base = f"{comp}/binary-{arch}/Packages"
+            # .xz as Ubuntu, .gz, or plain as Mozilla's
+            rel = next((base + e for e in (".xz", ".gz", "") if base + e in sums), None)
+            if rel is None:
+                if arch == ARCH:
+                    warn(f"{suite}/{base}: not in the release")
+                continue
+            data = fetch(f"{url}/dists/{suite}/{rel}")
+            if hashlib.sha256(data).hexdigest() != sums[rel][0]:
+                raise ChecksumMismatch(f"{suite}/{rel}: checksum mismatch")
+            packages = (lzma.decompress(data) if rel.endswith(".xz") else
+                        gzip.decompress(data) if rel.endswith(".gz") else data)
+            index = parse_packages(packages, url)
+            with open(os.path.join(LISTS, list_name(url, suite, tag) + ".json"), "w") as f:
+                json.dump(index, f, separators=(",", ":"))
+            print(f"   {tag}: {len(index)} packages")
 
 
 KEEP = ("Package", "Version", "Depends", "Pre-Depends", "Recommends", "Provides", "Filename",
@@ -353,18 +400,31 @@ def parse_packages(raw, url):
 
 class Index:
     def __init__(self):
-        self.pkgs = {}       # name -> newest record
+        self.pkgs = {}       # name -> the record it comes from (see Source)
         self.provides = {}   # virtual -> [(name, version it provides or None)]
         if not os.path.isdir(LISTS) or not os.listdir(LISTS):
             die("no package lists: run 'leaf update'")
-        for fn in sorted(os.listdir(LISTS)):
-            if not fn.endswith(".json"):
-                continue
-            for rec in json.load(open(os.path.join(LISTS, fn))):
-                name = rec["Package"]
-                old = self.pkgs.get(name)
-                if old is None or vcmp(rec["Version"], old["Version"]) > 0:
-                    self.pkgs[name] = rec
+        prio = {}
+        # only the sources listed now (a removed one's old list is not read);
+        # per name: the source's priority first, the version only between equals
+        for src in read_sources():
+            for comp in src.comps:
+                for tag in (comp, comp + "-all"):
+                    try:
+                        recs = json.load(open(os.path.join(LISTS, list_name(src.url, src.suite, tag) + ".json")))
+                    except FileNotFoundError:
+                        continue
+                    for rec in recs:
+                        name = rec["Package"]
+                        if not src.takes(name):
+                            continue
+                        p = src.prio_of(name)
+                        old = self.pkgs.get(name)
+                        if old is None or p > prio[name] or (p == prio[name] and vcmp(rec["Version"], old["Version"]) > 0):
+                            self.pkgs[name] = rec
+                            prio[name] = p
+        if not self.pkgs:
+            die("no package lists for these sources: run 'leaf update'")
         for name, rec in self.pkgs.items():
             for alts in parse_rel(rec.get("Provides", "")):
                 for pname, _, pver in alts:
@@ -957,6 +1017,7 @@ def cmd_show(args):
         print(f"{c('1', name)} {r['Version']}  ({r.get('Section', '?')})")
         print(f"  {r.get('Description', '')}")
         print(f"  installed:  {state.version(name) or 'no'}")
+        print(f"  from:       {r.get('_url', '?')}")
         print(f"  download:   {int(r.get('Size', 0)) / 1e6:.2f} MB, on disk {int(r.get('Installed-Size', 0)) / 1024:.2f} MB")
         for f in ("Depends", "Pre-Depends", "Provides"):
             if r.get(f):

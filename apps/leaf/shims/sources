@@ -1,5 +1,17 @@
 # WynlandOS - where leaf gets packages: Ubuntu 26.04 (Resolute Raccoon), the
-# release WynlandOS's userland is staged from. "deb URL SUITE COMPONENT..."
+# release WynlandOS's userland is staged from. "deb URL SUITE COMPONENT...
+# [key=FILE] [prio=N] [prefer=PAT,...] [only=PAT,...]" (leaf's Source).
+# A package several sources have comes from the highest prio (500 without
+# one), whatever the versions: Ubuntu's libraries stay Ubuntu's.
 deb http://archive.ubuntu.com/ubuntu resolute main universe
 deb http://archive.ubuntu.com/ubuntu resolute-updates main universe
 deb http://security.ubuntu.com/ubuntu resolute-security main universe
+
+# Firefox from Mozilla itself (Ubuntu's "firefox" is a stub that installs a
+# snap); only its own packages are taken from there
+deb https://packages.mozilla.org/apt mozilla main key=mozilla.gpg only=firefox,firefox-esr,firefox-l10n-*,firefox-esr-l10n-*
+
+# Chromium as a .deb (Ubuntu's chromium-browser is a snap stub): xtradeb's
+# PPA, built for 26.04. Below Ubuntu (prio 100): it only fills what Ubuntu
+# lacks, except chromium itself
+deb https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu resolute main key=xtradeb.gpg prio=100 prefer=chromium,chromium-*

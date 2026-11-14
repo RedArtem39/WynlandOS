@@ -264,6 +264,11 @@ L=$REPO/apps/leaf
     echo "P /var/lib/wynlogin/looks 0 41777"
     echo "F /usr/bin/leaf $L/leaf"
     echo "F /etc/leaf/sources $L/shims/sources"
+    # the other sources' keys (Mozilla's, the Chromium PPA's)
+    echo "D /etc/leaf/keys"
+    for k in "$L"/keys/*.gpg; do
+        echo "F /etc/leaf/keys/$(basename "$k") $k"
+    done
     echo "F /var/lib/leaf/base $OUT/leaf_base.txt"
     echo "F /usr/bin/dpkg $L/shims/dpkg"
     echo "F /usr/bin/update-alternatives $L/shims/update-alternatives"
