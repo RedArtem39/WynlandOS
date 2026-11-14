@@ -48,9 +48,6 @@ TREES = ["/home", "/var/lib/wifid", "/var/lib/wynlogin", "/var/lib/leaf", "/var/
 ACCOUNTS = ["/etc/passwd", "/etc/shadow", "/etc/group"]
 ALLOWED = ("home/", "var/lib/wifid", "var/lib/wynlogin", "var/lib/leaf", "var/lib/wynland", "usr/", "etc/", "opt/", "@accounts/")
 SOCK = "\0persistd"
-# restore's word to the daemon, this boot only (/tmp is the RAM system's):
-# "ok", or "failed: why". No word: still restoring.
-RESTORED = "/tmp/.persistd-restored"
 PERIOD = 600
 CHUNK = 1 << 20
 
@@ -337,8 +334,6 @@ STATE = {"saved": None, "bytes": 0, "print": None, "error": None, "area": 0}
 
 
 def save(force=False):
-    if STATE.get("blocked"):
-        return "error: " + STATE["blocked"]
     with LOCK:
         stick = Stick()
         try:
@@ -397,46 +392,11 @@ def _save(stick, force):
 
 
 def restore():
-    try:
-        stick = Stick()
-    except Exception as e:
-        mark_restored("failed: %s" % e)
-        raise
+    stick = Stick()
     try:
         _restore(stick)
-        mark_restored("ok")
-    except Exception as e:
-        mark_restored("failed: %s" % e)
-        raise
     finally:
         stick.close()
-
-
-def mark_restored(word):
-    try:
-        with open(RESTORED, "w") as f:
-            f.write(word)
-    except OSError:
-        pass
-
-
-def wait_restored():
-    """the daemon starts when wynrc stops waiting for restore (30 s), not
-    when restore is done: a half-restored system taken for the kept one was
-    saved over it -- the stick's things were lost after a restore that hung.
-    So: wait for restore's word; none, or a failure: no saving this boot."""
-    for _ in range(1200):                       # 10 minutes at most
-        try:
-            word = open(RESTORED).read().strip()
-            break
-        except OSError:
-            time.sleep(0.5)
-    else:
-        word = "failed: restore did not finish"
-    if word != "ok":
-        why = word[len("failed: "):] if word.startswith("failed: ") else word
-        STATE["blocked"] = "not saving this boot -- the restore failed: " + why
-        log(STATE["blocked"] + " (what the stick keeps stays as it is)")
 
 
 def _restore(stick):
@@ -503,7 +463,6 @@ def daemon():
     except Exception as e:
         log("off: %s" % e)
         return 0
-    wait_restored()
     if STATE["print"] is None:
         STATE["print"] = fingerprint(entries())        # (restore ran in another process)
     threading.Thread(target=serve, daemon=True).start()
