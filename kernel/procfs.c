@@ -169,8 +169,32 @@ static uint64_t tty_nr(const Process *p)
 }
 
 /* /proc/PID/<leaf>'s bytes; false: no such file. cmdline has NULs. */
+/* "task/TID/FILE" of one of p's threads: FILE (its process's, as ours are
+   per process); anything else as it is. Chromium's browser reads each
+   thread's status of its children. */
+const char *procfs_task_leaf(const Process *p, const char *rest)
+{
+    const char *t = "task/";
+    int i = 0;
+    while (t[i]) { if (rest[i] != t[i]) return rest; i++; }
+    const char *q = rest + i, *d = q;
+    while (*q >= '0' && *q <= '9') q++;
+    if (q == d || *q != '/') return rest;
+    char num[24];
+    uint32_t n = 0;
+    while (d < q && n < sizeof(num) - 1) num[n++] = *d++;
+    num[n] = 0;
+    char probe[48];
+    uint32_t k = 0;
+    for (const char *s = "task/"; *s; s++) probe[k++] = *s;
+    for (uint32_t j = 0; j < n; j++) probe[k++] = num[j];
+    probe[k] = 0;
+    return procfs_task_path(p, probe, NULL) == 2 ? q + 1 : rest;
+}
+
 bool procfs_file(Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t *len)
 {
+    leaf = procfs_task_leaf(p, leaf);
     Process *me = sched_current() ? sched_current()->proc : NULL;
     Out o = { buf, 0, cap };
     char comm[16];

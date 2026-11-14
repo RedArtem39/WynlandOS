@@ -4066,6 +4066,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     fd_table[fd]->node.first_cluster == MEMFD_FD && (flags & 0x01 /* MAP_SHARED */)) {
                     int mi = (int)fd_table[fd]->current_cluster;
                     if (offset & (PAGE_SIZE - 1)) return (uint64_t)-22; /* -EINVAL */
+                    /* a read-only fd maps no writable shared view (Linux: -EACCES) --
+                       Chromium's read-only shared memory relies on it */
+                    if ((prot & 0x2 /* PROT_WRITE */) && (proc->fd_oflags[fd] & 3) == LINUX_O_RDONLY) return (uint64_t)-13;
                     uint64_t first = offset / PAGE_SIZE;
                     for (uint64_t i = 0; i < pages; i++) {
                         if (!memfd_page_phys(mi, first + i)) return (uint64_t)-6; /* -ENXIO: past EOF */
@@ -6562,6 +6565,31 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        a snapshot, as a memfd (cmdline: '\0' after each argument) */
                     const char *leaf = NULL;
                     Process *tp = procfs_target(path, &leaf);
+                    /* /proc/PID/fd/N: the same open object again (a memfd, an
+                       unlinked file, a pipe) with the access asked for --
+                       Chromium makes the read-only view of its shared memory
+                       this way; it failed, and the children it was handed to
+                       mapped nothing ("Corruption detected in shared-memory
+                       segment", a CHECK in the browser, blank pages) */
+                    if (tp && leaf && leaf[0] == 'f' && leaf[1] == 'd' && leaf[2] == '/') {
+                        const char *q = leaf + 3;
+                        int sfd = 0;
+                        if (*q < '0' || *q > '9') return (uint64_t)-2;
+                        while (*q >= '0' && *q <= '9') { sfd = sfd * 10 + (*q++ - '0'); if (sfd >= MAX_OPEN_FILES) return (uint64_t)-2; }
+                        if (*q) return (uint64_t)-2;
+                        if (tp != proc && proc->uid != 0 && proc->uid != tp->uid) return (uint64_t)-13;
+                        if (tp->exited || !tp->fd_table[sfd]) return (uint64_t)-2;
+                        VfsFile *src = tp->fd_table[sfd];
+                        uint32_t sfc = src->node.first_cluster;
+                        if (src->node.is_dir || sfc == PROCDIR_FD) return (uint64_t)-21;   /* -EISDIR: opened by path */
+                        VfsFile *copy = kfile_dup(src);
+                        if (!copy) return (uint64_t)-12;
+                        if ((linux_flags & 3) == 0) copy->flags &= ~(uint32_t)0x02;         /* VFS_O_WRITE off */
+                        fd_table[fd] = copy;
+                        fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
+                        fd_oflags[fd] = (uint32_t)linux_flags & (3u | 02000u | 04000u);
+                        return (uint64_t)fd;
+                    }
                     char *pb;
                     uint32_t pn = 0;
                     if (tp && leaf && *leaf && (pb = (char *)kmalloc(8192))) {
@@ -6846,6 +6874,62 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
         case 203: // SYS_sched_setaffinity: accepted, threads still run on any core
             return 0;
+
+        /* the scheduling policy calls: everything is SCHED_OTHER here
+           (abseil's mutex logged "pthread_getschedparam failed" for each) */
+        case 143: // SYS_sched_getparam(pid, param*): priority 0
+            {
+                int32_t prio = 0;
+                if (!a2 || copy_to_user((void *)a2, &prio, 4) != 0) return (uint64_t)-14;
+                return 0;
+            }
+        case 145: // SYS_sched_getscheduler(pid): SCHED_OTHER
+            return 0;
+        case 142: // SYS_sched_setparam(pid, param*): priority 0 only
+        case 144: // SYS_sched_setscheduler(pid, policy, param*): SCHED_OTHER/BATCH/IDLE only
+            {
+                int32_t prio = 0;
+                uint64_t pp = num == 142 ? a2 : a3;
+                if (!pp || copy_from_user(&prio, (const void *)pp, 4) != 0) return (uint64_t)-14;
+                if (num == 144) {
+                    int pol = (int)(a2 & ~0x40000000ull);        /* (SCHED_RESET_ON_FORK) */
+                    if (pol == 1 || pol == 2 || pol == 6) return (uint64_t)-1;   /* FIFO, RR, DEADLINE: -EPERM */
+                    if (pol != 0 && pol != 3 && pol != 5) return (uint64_t)-22;
+                }
+                return prio == 0 ? 0 : (uint64_t)-22;
+            }
+        case 146: // SYS_sched_get_priority_max(policy)
+        case 147: // SYS_sched_get_priority_min(policy)
+            if (a1 == 1 || a1 == 2) return num == 146 ? 99 : 1;    /* FIFO, RR */
+            if (a1 == 0 || a1 == 3 || a1 == 5 || a1 == 6) return 0;
+            return (uint64_t)-22;
+
+        case 239: // SYS_get_mempolicy(mode*, nodemask*, maxnode, addr, flags): one node, default
+            {
+                if (a1) { int32_t m = 0; if (copy_to_user((void *)a1, &m, 4) != 0) return (uint64_t)-14; }
+                if (a2 && a3) { uint64_t nm = 1; if (copy_to_user((void *)a2, &nm, 8) != 0) return (uint64_t)-14; }
+                return 0;
+            }
+
+        case 27: // SYS_mincore(addr, len, vec): a byte per page, 1 = resident --
+                 // mapped pages count as resident (Chromium's memory dumps)
+            {
+                if (a1 & 0xFFF) return (uint64_t)-22;
+                uint64_t pages = (a2 + 0xFFF) >> 12;
+                if (pages > (1ULL << 24)) return (uint64_t)-12;
+                uint8_t chunk[256];
+                for (uint64_t i = 0; i < pages; ) {
+                    uint64_t n = pages - i < sizeof(chunk) ? pages - i : sizeof(chunk);
+                    for (uint64_t k = 0; k < n; k++) {
+                        uint64_t va = a1 + ((i + k) << 12);
+                        if (!vma_find(proc, va)) return (uint64_t)-12;   /* -ENOMEM: not mapped */
+                        chunk[k] = (vmm_get_page_flags(vmm_get_current_pml4(), va) & PAGE_PRESENT) ? 1 : 0;
+                    }
+                    if (copy_to_user((uint8_t *)a3 + i, chunk, n) != 0) return (uint64_t)-14;
+                    i += n;
+                }
+                return 0;
+            }
 
         case 319: // SYS_memfd_create(name, flags) -- anonymous resizable
                    // file (kernel/memfd.c); MAP_SHARED mappings of it are

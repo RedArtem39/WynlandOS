@@ -3217,6 +3217,8 @@ static bool proc_pid_stat(const char *path, VfsStat *out, bool nofollow) {
                                          "uid_map", "gid_map", "setgroups", "mounts", "mountinfo",
                                          "oom_score_adj", "oom_adj", "oom_score" };
     extern int procfs_task_path(const struct Process *p, const char *rest, uint64_t *tid);
+    extern const char *procfs_task_leaf(const struct Process *p, const char *rest);
+    rest = procfs_task_leaf(p, rest);          /* task/TID/FILE: FILE */
     extern uint32_t procfs_threads(const struct Process *p, uint64_t *tids, uint32_t max);
     int task = procfs_task_path(p, rest, NULL);
     bool dir = !*rest || str_compare(rest, "fd") == 0 || str_compare(rest, "ns") == 0 || task;

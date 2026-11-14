@@ -908,6 +908,33 @@ int main(int argc, char **argv)
             }
             check(ok, "unix: a signal wakes a sleeping recv (EINTR)");
         }
+        /* a memfd reopened read-only through /proc/self/fd/N is the same
+           memory (Chromium's read-only shared memory), and maps no
+           writable shared view */
+        {
+            int ok = 0;
+            int m = (int)syscall(SYS_memfd_create, "ft-shm", 0);
+            if (m >= 0 && ftruncate(m, 8192) == 0) {
+                char *rw = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+                char pth[64];
+                snprintf(pth, sizeof pth, "/proc/self/fd/%d", m);
+                int ro = open(pth, O_RDONLY);
+                if (rw != MAP_FAILED && ro >= 0) {
+                    rw[4100] = 'Q';
+                    char *rom = mmap(NULL, 8192, PROT_READ, MAP_SHARED, ro, 0);
+                    void *bad = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0);
+                    ok = rom != MAP_FAILED && rom[4100] == 'Q' && bad == MAP_FAILED && errno == EACCES &&
+                         (fcntl(ro, F_GETFL) & O_ACCMODE) == O_RDONLY;
+                    rw[1] = 'R';
+                    ok = ok && rom[1] == 'R';
+                    if (rom != MAP_FAILED) munmap(rom, 8192);
+                }
+                if (rw != MAP_FAILED) munmap(rw, 8192);
+                if (ro >= 0) close(ro);
+            }
+            if (m >= 0) close(m);
+            check(ok, "memfd reopened O_RDONLY via /proc/self/fd: same memory, no writable map");
+        }
         /* SO_PASSCRED: recvmsg() says who sent it (SCM_CREDENTIALS) --
            Chromium's browser learns its zygote's pid this way */
         {
@@ -1021,6 +1048,12 @@ int main(int argc, char **argv)
                 char tp[64];
                 snprintf(tp, sizeof tp, "/proc/self/task/%d", (int)syscall(SYS_gettid));
                 ok = ok && n == 1 && mine && stat(tp, &ts) == 0 && S_ISDIR(ts.st_mode);
+                /* and its files: task/TID/status (Chromium reads them) */
+                char sp2[80], sb[64];
+                snprintf(sp2, sizeof sp2, "%s/status", tp);
+                int sfd = open(sp2, O_RDONLY);
+                ok = ok && sfd >= 0 && read(sfd, sb, sizeof sb) > 5 && strncmp(sb, "Name:", 5) == 0;
+                if (sfd >= 0) close(sfd);
                 _exit(ok ? 0 : 1);
             }
             int qs = 0;
