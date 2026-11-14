@@ -36,6 +36,9 @@ static void probe(void)
     /* "GenuineIntel", leaf 6 there */
     if (b != 0x756E6547 || d != 0x49656E69 || c != 0x6C65746E || a < 6) { g_have = 0; return; }
     cpuid4(1, &a, &b, &c, &d);
+    /* under a hypervisor (QEMU/KVM): the MSRs may not be there -- a #GP
+       from the timer's thermal line would be a panic */
+    if (c & (1u << 31)) { g_have = 0; return; }
     uint32_t family = (a >> 8) & 0xF, model = ((a >> 4) & 0xF) | (((a >> 16) & 0xF) << 4);
     cpuid4(6, &a, &b, &c, &d);
     if (!(a & 1)) { g_have = 0; return; }        /* no digital thermal sensor */
@@ -47,6 +50,14 @@ static void probe(void)
         if (t >= 70 && t <= 125) g_tjmax = t;
     }
     g_have = (a & (1u << 6)) ? 2 : 1;
+}
+
+/* the thermal status bit (PROCHOT / throttling right now) */
+bool cpu_throttling(void)
+{
+    if (g_have < 0) probe();
+    if (!g_have) return false;
+    return (rdmsr64(g_have == 2 ? 0x1B1 : 0x19C) & 1) != 0;
 }
 
 /* the temperature in millidegrees Celsius; false: no sensor */

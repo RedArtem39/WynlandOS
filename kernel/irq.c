@@ -244,6 +244,31 @@ static uint64_t g_hda_last_tick;
 uint64_t g_dump_every_ms;          /* boot.cfg "dumpevery=N" (kernel/main.c) */
 static void timer_device_work(void)
 {
+    /* every 10 s a line on the log (the stick keeps it): the CPU's
+       temperature, whether it throttles, the GPU's clock -- a laptop that
+       switches itself off leaves the reason behind (an IdeaPad 15ITL6 did,
+       with nothing to show why) */
+    {
+        static uint64_t next_therm;
+        if (timer_ms >= next_therm) {
+            next_therm = timer_ms + 10000;
+            extern bool cpu_temp_mdeg(int32_t *out);
+            extern bool cpu_throttling(void);
+            extern uint32_t i915_clock_mhz(void) __attribute__((weak));
+            int32_t md;
+            if (cpu_temp_mdeg(&md)) {
+                extern void uint_to_str(uint64_t val, char *buf);
+                char b[24];
+                serial_write_string("THERMAL: CPU ");
+                uint_to_str((uint64_t)(md > 0 ? md / 1000 : 0), b); serial_write_string(b);
+                serial_write_string(" C");
+                if (cpu_throttling()) serial_write_string(", throttling");
+                uint32_t mhz = i915_clock_mhz ? i915_clock_mhz() : 0;
+                if (mhz) { serial_write_string(", GPU "); uint_to_str(mhz, b); serial_write_string(b); serial_write_string(" MHz"); }
+                serial_write_string("\r\n");
+            }
+        }
+    }
     if (g_dump_every_ms) {
         static uint64_t next_dump;
         if (!next_dump) next_dump = timer_ms + g_dump_every_ms;

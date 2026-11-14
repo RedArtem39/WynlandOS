@@ -565,6 +565,42 @@ static void rcs_workarounds(void)
    screen frame took 150 ms. Software mode (no autonomous up/down), the
    request at RP0, the fastest (RP_STATE_CAP in 50 MHz units, RPNSWREQ in
    16.67 MHz ones at bit 23). */
+/* The clock follows the work (as Linux's RPS does, by hand): RP0 while
+   the GPU is drawing, down to RPn once it has been idle a while. It used
+   to stay at RP0 for good -- an Iris Xe in a thin IdeaPad (15ITL6) ran its
+   fans flat out and the laptop switched itself off within a minute. Moved
+   50 MHz a step, 10 ms each, by a thread of its own: one jump from the
+   firmware's 200 MHz to RP0 stopped the whole machine (tools/hw/gpuclock.c
+   found it; the steps went through). */
+static uint32_t g_rp0, g_rpn;                         /* RPNSWREQ units (16.67 MHz) */
+static volatile uint32_t g_rp_cur;
+static volatile uint64_t g_gpu_busy_ms;               /* the last submission */
+#define GT_IDLE_MS 300
+
+static void gt_clock_set(uint32_t f)
+{
+    if (!i915_fw_get()) return;
+    wr(0xA008, f << 23);                              /* RPNSWREQ, 16.67 MHz units */
+    i915_fw_put();
+    g_rp_cur = f;
+}
+
+static void gt_clock_thread(void *arg)
+{
+    (void)arg;
+    extern uint64_t timer_get_ms(void);
+    uint32_t steps = 0;
+    for (;;) {
+        bool busy = timer_get_ms() - g_gpu_busy_ms < GT_IDLE_MS;
+        uint32_t want = busy ? g_rp0 : g_rpn, cur = g_rp_cur;
+        if (cur < want) gt_clock_set(cur + 3 > want ? want : cur + 3);
+        else if (cur > want) gt_clock_set(cur < want + 3 ? want : cur - 3);
+        if (++steps % 3000 == 0)                      /* (every 30 s, while it moves) */
+            say("clock: now, MHz ", ((rd(0x1381B4) >> 11) & 0x1FF) * 50 / 3);
+        sched_sleep_ms(cur == want && !busy ? 50 : 10);
+    }
+}
+
 static void gt_clock_up(void)
 {
     uint32_t cap = rd(0x145998);                      /* GEN6_RP_STATE_CAP (MCHBAR mirror) */
@@ -574,15 +610,18 @@ static void gt_clock_up(void)
     say("clock: the fastest (RP0), MHz ", rp0 * 50);
     say("clock: the slowest (RPn), MHz ", rpn * 50);
     if (!rp0) return;
-    /* up 50 MHz a step, 10 ms each: one jump from the firmware's 200 MHz
-       to RP0 stopped the whole machine (tools/hw/gpuclock.c found it; the
-       steps went through) */
-    for (uint32_t f = cur + 3; f <= rp0 * 3; f += 3) {
-        wr(0xA008, f << 23);                          /* RPNSWREQ, 16.67 MHz units */
-        sched_sleep_ms(10);                           /* (a thread: asleep, not spinning) */
-    }
-    say("clock: now, MHz ", ((rd(0x1381B4) >> 11) & 0x1FF) * 50 / 3);
+    g_rp0 = rp0 * 3;
+    g_rpn = rpn * 3;
+    g_rp_cur = cur ? cur : g_rpn;
+    extern Thread *thread_create(void (*entry)(void *), void *arg);
+    if (!thread_create(gt_clock_thread, NULL)) say("clock: no thread, left at MHz ", cur * 50 / 3);
 }
+
+/* the clock asked for, MHz (0: not set by us) -- for the thermal line */
+uint32_t i915_clock_mhz(void) { return g_rp_cur * 50 / 3; }
+
+/* drawing now: the clock goes up (the thread steps it) */
+void i915_gpu_busy(void) { g_gpu_busy_ms = timer_get_ms(); }
 
 /* the per-context ones: registers the context image holds, so LRIs at the
    start of every render request (i915_uapi.c execbuffer) */
@@ -946,7 +985,7 @@ bool i915_mem(GpuMem *m, uint32_t pages) { return gpu_mem(m, pages); }
 bool i915_vm_create(GpuVm *vm) { return vm_create(vm); }
 bool i915_vm_map(GpuVm *vm, uint64_t va, uint64_t phys, uint32_t pages, uint32_t pat) { return vm_map(vm, va, phys, pages, pat); }
 bool i915_ctx_create(GpuCtx *c, Engine *e, uint64_t pml4) { return ctx_create(c, e, pml4); }
-uint32_t i915_ctx_submit(GpuCtx *c, const uint32_t *cmds, uint32_t n) { return ctx_submit(c, cmds, n); }
+uint32_t i915_ctx_submit(GpuCtx *c, const uint32_t *cmds, uint32_t n) { i915_gpu_busy(); return ctx_submit(c, cmds, n); }
 bool i915_wait_seqno(Engine *e, uint32_t seq, uint32_t ms) { return wait_seqno(e, seq, ms); }
 void i915_engine_reset(Engine *e) { engine_reset(e); }
 
