@@ -861,6 +861,21 @@ void ext2_free_block(uint32_t block) {
     g_sb.s_free_blocks_count++;
     ext2_write_gdt();
     ext2_write_sb();
+    /* its contents are nobody's now: out of the block cache (a dirty copy
+       written back later would take the memory again), and on a live
+       stick its RAM given back */
+    {
+        uint64_t rflags;
+        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+        BCacheSlot *e = bcache_slot(block);
+        if (e->valid && e->block == block) {
+            if (e->dirty) { e->dirty = false; g_dirty_blocks--; }
+            e->valid = false;
+        }
+        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+        extern void ahci_live_discard(uint64_t lba, uint64_t count);
+        ahci_live_discard(mbr_root_partition_lba() + (uint64_t)block * g_sectors_per_block, g_sectors_per_block);
+    }
 }
 
 uint32_t ext2_alloc_inode(void) {

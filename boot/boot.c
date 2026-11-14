@@ -269,32 +269,46 @@ static UINT64 BootLogSetup(void)
 {
     UINT32 boot_no = 1;
     /* a live stick is for trying a machine out: every boot's log is kept */
+    Print(L"  the boot volume... ");
     int keep_all = BootFileExists(L"\\live");
-    for (int i = 0; i < BOOTLOG_NADDRS; i++) {
-        BootLog *l = (BootLog *)(UINTN)BOOTLOG_ADDRS[i];
-        if (!bootlog_valid(l, BOOTLOG_ADDRS[i])) continue;
-        boot_no = l->boot_no + 1;
-        g_log_prev = BOOTLOG_ADDRS[i];
-        g_log_prev_state = l->state;
-        if (l->state != BOOTLOG_CLEAN || keep_all) SaveLog(l);
-        l->magic = 0;                      /* read: never saved twice */
-    }
+    Print(keep_all ? L"a live stick\r\n" : L"\r\n");
+    /* each place taken from the firmware first, read after: a place it
+       does not give is not touched at all -- a desktop PC hung right after
+       the loader's title, reading memory its firmware had not handed out */
+    EFI_PHYSICAL_ADDRESS mine = 0;
     for (int i = 0; i < BOOTLOG_NADDRS; i++) {
         EFI_PHYSICAL_ADDRESS a = BOOTLOG_ADDRS[i];
-        if (EFI_IS_ERROR(gBS->AllocatePages(AllocateAddress, EfiReservedMemoryType, BOOTLOG_BYTES / 4096, &a))) continue;
+        Print(L"  the log's place ");
+        PrintHex(a);
+        if (EFI_IS_ERROR(gBS->AllocatePages(AllocateAddress, EfiReservedMemoryType, BOOTLOG_BYTES / 4096, &a))) {
+            Print(L": the firmware's\r\n");
+            continue;
+        }
         BootLog *l = (BootLog *)(UINTN)a;
-        memset(l, 0, sizeof(BootLog));
-        l->magic = BOOTLOG_MAGIC;
-        l->self = a;
-        l->size = BOOTLOG_BYTES - sizeof(BootLog);
-        l->state = BOOTLOG_RUNNING;
-        l->boot_no = boot_no;
-        l->check = bootlog_check(l);
-        g_log_now = a;
-        g_boot_no = boot_no;
-        return a;
+        if (bootlog_valid(l, a)) {
+            Print(L": the last boot's log");
+            boot_no = l->boot_no + 1;
+            g_log_prev = a;
+            g_log_prev_state = l->state;
+            if (l->state != BOOTLOG_CLEAN || keep_all) SaveLog(l);
+            l->magic = 0;                  /* read: never saved twice */
+        }
+        Print(L"\r\n");
+        if (!mine) { mine = a; continue; } /* this boot's */
+        if (a != g_log_prev) gBS->FreePages(a, BOOTLOG_BYTES / 4096);
     }
-    return 0;
+    if (!mine) return 0;
+    BootLog *l = (BootLog *)(UINTN)mine;
+    memset(l, 0, sizeof(BootLog));
+    l->magic = BOOTLOG_MAGIC;
+    l->self = mine;
+    l->size = BOOTLOG_BYTES - sizeof(BootLog);
+    l->state = BOOTLOG_RUNNING;
+    l->boot_no = boot_no;
+    l->check = bootlog_check(l);
+    g_log_now = mine;
+    g_boot_no = boot_no;
+    return mine;
 }
 
 /*
@@ -511,10 +525,24 @@ static int LivePacked(EFI_BLOCK_IO_PROTOCOL *disk, UINT64 at, UINT64 *chunks, UI
     UINT32 shown = 0;
     UINT64 read = 0;
     for (UINT64 c = 0; c < nchunks; c++) {
-        UINT8 *dst = (UINT8 *)(UINTN)chunks[c];
         UINT32 sz = sizes[2 * c], sum = sizes[2 * c + 1], secs = (sz + 511) / 512;
+        /* an all-zero piece gets no memory: chunks[c] stays 0, and the
+           kernel gives it pages where something is written
+           (drivers/fs/ahci.c) -- the system's free space costs no RAM */
+        if (sz && !chunks[c]) {
+            EFI_PHYSICAL_ADDRESS a = 0;
+            if (EFI_IS_ERROR(gBS->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, RAMDISK_CHUNK / 4096, &a))) {
+                UiOff();
+                Print(L"[live] not enough memory at piece ");
+                PrintHex(c);
+                Print(L"\r\n");
+                return 0;
+            }
+            chunks[c] = a;
+        }
+        UINT8 *dst = (UINT8 *)(UINTN)chunks[c];
         if (!sz) {
-            memset(dst, 0, RAMDISK_CHUNK);
+            /* (none: a sparse piece) */
         } else if (sz > RAMDISK_CHUNK) {
             UiOff();
             Print(L"[live] the pack's table is damaged at piece ");
@@ -721,8 +749,11 @@ static void LiveLoadInner(BootInfo *info)
     for (UINT64 c = 0; c < nchunks; c++) {
         UINT64 lba = c * per, nb = blocks - lba < per ? blocks - lba : per;
         EFI_PHYSICAL_ADDRESS a = 0;
+        /* packed: a piece gets memory as it is unpacked, an all-zero one
+           none at all (LivePacked; the kernel gives it pages on a write) */
+        if (packed) { chunks[c] = 0; continue; }
         int ok = !EFI_IS_ERROR(gBS->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, RAMDISK_CHUNK / 4096, &a));
-        if (ok && !packed) ok = !EFI_IS_ERROR(disk->ReadBlocks(disk, disk->Media->MediaId, lba, (UINTN)(nb * 512), (VOID *)(UINTN)a));
+        if (ok) ok = !EFI_IS_ERROR(disk->ReadBlocks(disk, disk->Media->MediaId, lba, (UINTN)(nb * 512), (VOID *)(UINTN)a));
         if (!ok) {
             Print(L"\r\n[live] not enough memory, or a read failed: booting from the disk instead\r\n");
             if (a) gBS->FreePages(a, RAMDISK_CHUNK / 4096);
@@ -738,7 +769,7 @@ static void LiveLoadInner(BootInfo *info)
     if (packed) UiStart(info);
     if (packed && !LivePacked(disk, start, chunks, nchunks, bytes, head)) {
         Print(L"\r\n[live] reading the system failed\r\n");
-        for (UINT64 c = 0; c < nchunks; c++) gBS->FreePages(chunks[c], RAMDISK_CHUNK / 4096);
+        for (UINT64 c = 0; c < nchunks; c++) if (chunks[c]) gBS->FreePages(chunks[c], RAMDISK_CHUNK / 4096);
         gBS->FreePages(table, tpages);
         return;
     }
@@ -1446,7 +1477,9 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     memset(&bootInfo, 0, sizeof(BootInfo));
     bootInfo.mmap_addr = (UINT64)(UINTN)memRegions;
 
-    /* the last boot's log to \logs (when it crashed), this boot's claimed */
+    /* the last boot's log to \logs (when it crashed), this boot's claimed
+       -- each step on the screen: a machine that stops here shows where */
+    Print(L"[0/4] The boot log...\r\n");
     bootInfo.log_addr = BootLogSetup();
 
     /* [1/4] Initialize graphics */
