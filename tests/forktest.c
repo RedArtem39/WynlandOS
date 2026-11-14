@@ -16,6 +16,7 @@
 #include <spawn.h>
 #include <pwd.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -780,6 +781,22 @@ int main(int argc, char **argv)
         rc = run_capture("/usr/bin/nano", "--version", NULL, out, sizeof(out));
         fprintf(stderr, "[forktest] nano rc=%d out=%.80s\n", rc, out);
         check(rc == 0 && strstr(out, "nano") != NULL, "fork+execve /usr/bin/nano --version");
+        /* started through a relative symlink, /proc/self/exe is the file
+           itself (Firefox finds its libraries beside it) */
+        {
+            char want[PATH_MAX];
+            unlink("/tmp/ft-exe-link");
+            if (symlink("../usr/bin/readlink", "/tmp/ft-exe-link") == 0 && realpath("/tmp/ft-exe-link", want)) {
+                rc = run_capture("/tmp/ft-exe-link", "/proc/self/exe", NULL, out, sizeof(out));
+                char *nl = strchr(out, '\n');
+                if (nl) *nl = 0;
+                fprintf(stderr, "[forktest] exe via a symlink: %s (want %s)\n", out, want);
+                check(rc == 0 && strcmp(out, want) == 0, "/proc/self/exe through a symlink is the real file");
+            } else {
+                check(0, "/proc/self/exe through a symlink: symlink() or realpath() failed");
+            }
+            unlink("/tmp/ft-exe-link");
+        }
         /* wynrc's control socket answers: rc-status lists the services */
         rc = run_capture("/usr/bin/rc-status", NULL, NULL, out, sizeof(out));
         fprintf(stderr, "[forktest] rc-status rc=%d out=%.120s\n", rc, out);

@@ -1398,6 +1398,57 @@ static uint32_t proc_inode(void) {
     return proc_ino;
 }
 
+/* path with every symlink in it resolved (and . and .. folded), as Linux's
+   /proc/PID/exe names the file that runs: Firefox started as /usr/bin/firefox
+   (-> ../lib/firefox/firefox) looks for firefox-bin and its libraries
+   beside readlink("/proc/self/exe"), and found /usr/bin ("Exec failed with
+   error: No such file or directory"). Left as it is if it cannot be done. */
+static void exe_realpath(char *path) {
+    if (path[0] != '/') return;
+    char out[MAX_PATH], rest[MAX_PATH], tmp[MAX_PATH], target[MAX_PATH];
+    uint32_t ol = 0, hops = 0;
+    out[0] = 0;
+    str_copy(rest, path + 1);
+    const char *r = rest;
+    while (*r) {
+        while (*r == '/') r++;
+        if (!*r) break;
+        uint32_t n = 0;
+        while (r[n] && r[n] != '/') n++;
+        if (n == 1 && r[0] == '.') { r += n; continue; }
+        if (n == 2 && r[0] == '.' && r[1] == '.') {
+            while (ol && out[ol - 1] != '/') ol--;
+            if (ol) ol--;
+            out[ol] = 0;
+            r += n;
+            continue;
+        }
+        if (ol + 1 + n >= MAX_PATH) return;
+        out[ol++] = '/';
+        memcpy(out + ol, r, n);
+        ol += n;
+        out[ol] = 0;
+        r += n;
+        int tl = vfs_readlink(out, target, sizeof(target) - 1);
+        if (tl <= 0) continue;                      /* not a link: keep it */
+        if (++hops > 40) return;                    /* a loop */
+        target[tl] = 0;
+        /* the link's target, then what was left after it */
+        uint32_t tn = 0;
+        for (const char *q = target; *q && tn < MAX_PATH - 1; q++) tmp[tn++] = *q;
+        for (const char *q = r; *q && tn < MAX_PATH - 1; q++) tmp[tn++] = *q;
+        if (tn >= MAX_PATH - 1) return;
+        tmp[tn] = 0;
+        if (target[0] == '/') ol = 0;               /* absolute: from the root */
+        else { while (ol && out[ol - 1] != '/') ol--; if (ol) ol--; }   /* relative: beside the link */
+        out[ol] = 0;
+        str_copy(rest, tmp);
+        r = rest;
+    }
+    if (!ol) { out[0] = '/'; out[1] = 0; }
+    str_copy(path, out);
+}
+
 static void proc_canonical(char *path) {
     uint32_t proc_ino = proc_inode();
     if (!proc_ino) return;
@@ -5053,7 +5104,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 regs->r8 = regs->r9 = regs->r10 = regs->r12 = 0;
                 regs->r13 = regs->r14 = regs->r15 = 0;
                 
-                str_copy(exec_proc->exe_path, kernel_path);
+                {
+                    char rp[MAX_PATH];
+                    str_copy(rp, kernel_path);
+                    exe_realpath(rp);
+                    uint32_t k = 0;
+                    while (rp[k] && k < sizeof(exec_proc->exe_path) - 1) { exec_proc->exe_path[k] = rp[k]; k++; }
+                    exec_proc->exe_path[k] = 0;
+                }
                 /* a setuid/setgid program runs as its file's owner/group */
                 {
                     VfsStat xst;
