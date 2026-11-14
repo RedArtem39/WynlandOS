@@ -33,6 +33,14 @@ extern uint64_t timer_get_ms(void);
 #define EINVAL 22
 #define EFBIG  27
 #define ENFILE 23
+#define EPERM  1
+
+/* memfd seals (fcntl F_ADD_SEALS / F_GET_SEALS), as Linux's */
+#define SEAL_SEAL         0x01
+#define SEAL_SHRINK       0x02
+#define SEAL_GROW         0x04
+#define SEAL_WRITE        0x08
+#define SEAL_FUTURE_WRITE 0x10
 
 #define MEMFD_SLOTS     256
 #define MEMFD_MAX_PAGES (1u << 18)   /* 1 GiB per memfd */
@@ -43,6 +51,7 @@ typedef struct {
     uint32_t  npages;     /* pages currently owned (== ceil(size / 4K)) */
     uint32_t  cap;        /* capacity of pages[] */
     uint64_t *pages;      /* physical addresses */
+    uint32_t  seals;      /* SEAL_*: what may no longer happen to it */
     char      name[64];
 } MemFd;
 
@@ -60,6 +69,7 @@ int memfd_new(const char *name) {
         if (!m) return -ENOMEM;
         memset(m, 0, sizeof(MemFd));
         m->refs = 1;
+        m->seals = SEAL_SEAL;   /* no sealing unless memfd_create(MFD_ALLOW_SEALING) */
         int k = 0;
         if (name) while (name[k] && k < (int)sizeof(m->name) - 1) { m->name[k] = name[k]; k++; }
         m->name[k] = '\0';
@@ -84,9 +94,38 @@ void memfd_unref(int idx) {
     g_memfd[idx] = NULL;
 }
 
+/* Firefox maps another process's shared memory only when it can no longer
+   shrink (F_SEAL_SHRINK: no SIGBUS under it) -- "Shared memory
+   PlatformHandle is not safe to map" without seals */
+void memfd_allow_sealing(int idx) {
+    MemFd *m = mslot(idx);
+    if (m) m->seals &= ~(uint32_t)SEAL_SEAL;
+}
+
+int64_t memfd_add_seals(int idx, uint32_t seals) {
+    MemFd *m = mslot(idx);
+    if (!m) return -EINVAL;
+    if (seals & ~(uint32_t)(SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE)) return -EINVAL;
+    if (m->seals & SEAL_SEAL) return -EPERM;
+    m->seals |= seals;
+    return 0;
+}
+
+int64_t memfd_get_seals(int idx) {
+    MemFd *m = mslot(idx);
+    return m ? (int64_t)m->seals : -EINVAL;
+}
+
+/* may it be mapped shared and writable (no write seal)? */
+bool memfd_writable(int idx) {
+    MemFd *m = mslot(idx);
+    return m && !(m->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE));
+}
+
 int64_t memfd_truncate(int idx, uint64_t size) {
     MemFd *m = mslot(idx);
     if (!m) return -EINVAL;
+    if ((size < m->size && (m->seals & SEAL_SHRINK)) || (size > m->size && (m->seals & SEAL_GROW))) return -EPERM;
     uint64_t want = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (want > MEMFD_MAX_PAGES) return -EFBIG;
 
@@ -159,6 +198,7 @@ int64_t memfd_pread(int idx, uint64_t off, void *buf, uint64_t len) {
 int64_t memfd_pwrite(int idx, uint64_t off, const void *buf, uint64_t len) {
     MemFd *m = mslot(idx);
     if (!m) return -EINVAL;
+    if (m->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) return -EPERM;
     if (len == 0) return 0;
     if (off + len > m->size) {
         int64_t r = memfd_truncate(idx, off + len);

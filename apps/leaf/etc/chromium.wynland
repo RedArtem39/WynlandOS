@@ -1,0 +1,3 @@
+# WynlandOS: Chromium (leaf install chromium) on Zerp, a Wayland compositor --
+# read by /usr/bin/chromium from /etc/chromium.d/ (the launcher's entry too)
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform=wayland"

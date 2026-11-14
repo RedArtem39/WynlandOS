@@ -932,6 +932,20 @@ int64_t usock_sock_error(int idx) {
     return 0;
 }
 
+/* FIONREAD: a stream's or seqpacket socket's unread bytes, a datagram
+   socket's next message (as Linux). Firefox's Wayland proxy asks before every read. */
+int64_t usock_pending(int idx) {
+    uint64_t f = ulock();
+    USock *s = slot(idx);
+    int64_t n = -ENOTSOCK;
+    if (s) {
+        if (s->type != USOCK_DGRAM) n = s->rx_bytes;
+        else n = s->rx_head ? (int64_t)(s->rx_head->len - s->rx_head->off) : 0;
+    }
+    uunlock(f);
+    return n;
+}
+
 uint32_t usock_poll(int idx, uint32_t events, WaitQueue **wq) {
     uint64_t f = ulock();
     USock *s = slot(idx);

@@ -99,6 +99,7 @@ typedef struct Process {
        on for a program started with WYNLAND_ALLOW_JIT=1 in its
        environment, inherited by fork(), decided again at every execve(). */
     bool allow_wx;
+    bool wx_any;             /* the "jit" W^X level: RWX like Linux, files too (kernel/elf.c) */
     /* ---- process lifecycle: exit status, wait4/waitid, vfork ---- */
     int        exit_code;    /* exit()/exit_group() argument, kept until death */
     int        wait_status;  /* Linux wait status once exited: code<<8, or the

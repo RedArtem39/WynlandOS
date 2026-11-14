@@ -314,6 +314,54 @@ static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset,
    not count, nor does a chrooted program); what it lists is the
    administrator's choice, like starting a program with
    WYNLAND_ALLOW_JIT=1 (W^X is hardening, not a privilege line). */
+/* The W^X level: "jit" (the default) is Linux's -- any program may have
+   writable+executable memory, so every JIT (V8 in Chromium and Electron,
+   Java, .NET, LuaJIT, wine) just works; "strict" refuses it but to the
+   programs in jit.allow. Set in /var/lib/wynland/security ("wx=strict" or
+   "wx=jit"; kept across reboots of a live stick by persistd) and read until
+   the first program of a user (uid >= 1000) starts: then it holds until
+   the next boot -- a change made in the running system takes effect after
+   a reboot, and a running session never changes under its programs. */
+static int g_wx_latched = -1;             /* -1 not yet, 0 jit, 1 strict */
+
+/* "wx=strict" / "wx=jit" in a file: 1, 0; -1 when it says neither */
+static int wx_from_file(const char *path)
+{
+    sandbox_real_root(true);
+    VfsFile *f = vfs_open(path);
+    char buf[1024];
+    int n = f ? vfs_read(f, buf, sizeof(buf) - 1) : 0;
+    if (f) vfs_close(f);
+    sandbox_real_root(false);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    for (int i = 0; buf[i]; i++) {
+        if ((i == 0 || buf[i - 1] == '\n') && buf[i] == 'w' && buf[i + 1] == 'x' && buf[i + 2] == '=') {
+            const char *v = buf + i + 3;
+            const char *s = "strict";
+            int k = 0;
+            while (s[k] && v[k] == s[k]) k++;
+            return !s[k] ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+/* the user's setting first; else the image's default (boot.cfg "wx=",
+   for an image that ships strict); else jit */
+static int wx_read_level(void)
+{
+    int l = wx_from_file("/var/lib/wynland/security");
+    if (l < 0) l = wx_from_file("/etc/wynland/boot.cfg");
+    return l < 0 ? 0 : l;
+}
+
+/* 1 when the level is "strict" */
+int elf_wx_strict(void)
+{
+    return g_wx_latched >= 0 ? g_wx_latched : wx_read_level();
+}
+
 static bool jit_listed(const char *path, const struct Process *proc)
 {
     if (!path || path[0] != '/' || !proc || proc->root_inum) return false;
@@ -628,7 +676,18 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     uint64_t envp_addrs[MAX_SPAWN_ENVP];
     int envp_count = 0;
 
-    if (proc) proc->allow_wx = jit_listed(path, proc);   /* decided again by every image */
+    if (proc) {
+        /* decided again by every image: the W^X level, and in "strict"
+           the jit.allow list */
+        int strict = elf_wx_strict();
+        if (g_wx_latched < 0 && proc->uid >= 1000) {
+            g_wx_latched = strict;
+            serial_write_string(strict ? "W^X: strict (jit.allow only), until the next boot\r\n"
+                                       : "W^X: jit (as Linux), until the next boot\r\n");
+        }
+        proc->wx_any = !strict;
+        proc->allow_wx = !strict || jit_listed(path, proc);
+    }
     if (envp == NULL) {
         /* g_tz_envp_line (kernel/rtc.c) is a mutable global, not a string
            literal -- filled at boot by tz_auto_detect() (or left at its

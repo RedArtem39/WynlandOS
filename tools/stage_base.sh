@@ -268,6 +268,13 @@ L=$REPO/apps/leaf
     echo "P /var/lib/wynlogin/looks 0 41777"
     echo "F /usr/bin/leaf $L/leaf"
     echo "F /etc/leaf/sources $L/shims/sources"
+    # the W^X level (kernel/elf.c): wxlevel, its setting kept by persistd
+    echo "F /usr/bin/wxlevel $REPO/apps/wx/wxlevel"
+    echo "P /usr/bin/wxlevel 0 100755"
+    echo "D /var/lib/wynland"
+    # Chromium's flags for Wayland (/usr/bin/chromium reads /etc/chromium.d)
+    echo "D /etc/chromium.d"
+    echo "F /etc/chromium.d/wynland $L/etc/chromium.wynland"
     # the other sources' keys (Mozilla's, the Chromium PPA's)
     echo "D /etc/leaf/keys"
     for k in "$L"/keys/*.gpg; do

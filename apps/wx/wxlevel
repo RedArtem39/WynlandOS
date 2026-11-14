@@ -1,0 +1,30 @@
+#!/bin/sh
+# WynlandOS - the W^X level (kernel/elf.c):
+#   jit     writable+executable memory allowed, as on Linux (the default):
+#           every JIT works -- Chromium, Electron, Java, .NET, wine
+#   strict  refused, but to the programs in /etc/wynland/jit.allow
+# The kernel takes the level when the first user program starts and keeps
+# it until the next boot: a change here takes effect after a reboot.
+#   wxlevel             the level now, and the one after a reboot
+#   wxlevel strict|jit  set the one after a reboot (as root: ary wxlevel ...)
+F=/var/lib/wynland/security
+now=$(cat /proc/sys/kernel/wx 2>/dev/null || echo "?")
+next=$(sed -n 's/^wx=//p' "$F" 2>/dev/null | head -1)
+# (no setting of the user's: the image's default in boot.cfg, else jit)
+[ -n "$next" ] || next=$(sed -n 's/^wx=//p' /etc/wynland/boot.cfg 2>/dev/null | head -1)
+[ -n "$next" ] || next=jit
+case "$1" in
+"")
+    echo "now: $now"
+    echo "after a reboot: $next"
+    ;;
+strict|jit)
+    if [ "$(id -u)" != 0 ]; then echo "wxlevel: as root -- ary wxlevel $1" >&2; exit 1; fi
+    mkdir -p /var/lib/wynland
+    { grep -v '^wx=' "$F" 2>/dev/null; echo "wx=$1"; } > "$F.new" && mv "$F.new" "$F"
+    echo "after a reboot: $1 (now: $now)"
+    ;;
+*)
+    echo "usage: wxlevel [strict|jit]" >&2; exit 2
+    ;;
+esac

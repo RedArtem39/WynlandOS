@@ -3906,7 +3906,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    reject outright rather than silently granting a mapping
                    that's both writable and executable -- except anonymous
                    memory of a process that opted in for a JIT (allow_wx). */
-                if ((prot & 0x2) && (prot & 0x4) &&
+                if ((prot & 0x2) && (prot & 0x4) && !sched_current()->proc->wx_any &&
                     !(sched_current()->proc->allow_wx && (flags & 0x20))) {
                     return (uint64_t)-13; /* -EACCES (it was -1: EPERM) */
                 }
@@ -4069,6 +4069,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     /* a read-only fd maps no writable shared view (Linux: -EACCES) --
                        Chromium's read-only shared memory relies on it */
                     if ((prot & 0x2 /* PROT_WRITE */) && (proc->fd_oflags[fd] & 3) == LINUX_O_RDONLY) return (uint64_t)-13;
+                    if ((prot & 0x2) && !memfd_writable(mi)) return (uint64_t)-1;   /* -EPERM: write-sealed */
                     uint64_t first = offset / PAGE_SIZE;
                     for (uint64_t i = 0; i < pages; i++) {
                         if (!memfd_page_phys(mi, first + i)) return (uint64_t)-6; /* -ENXIO: past EOF */
@@ -4539,7 +4540,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    outright rather than silently granting a page that's both
                    writable and executable -- except anonymous memory of a
                    process that opted in for a JIT (allow_wx). */
-                if ((prot & 0x2) && (prot & 0x4)) {
+                if ((prot & 0x2) && (prot & 0x4) && !sched_current()->proc->wx_any) {
                     VMA *jv = vma_find(sched_current()->proc, addr);
                     if (!sched_current()->proc->allow_wx || !jv || !(jv->flags & VMA_ANON) ||
                         (jv->flags & VMA_FILE) || jv->end < end)
@@ -4957,6 +4958,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    parent was at, instead of process_create()'s fresh-process
                    default of "no heap yet". */
                 child->allow_wx = parent->allow_wx;
+                child->wx_any = parent->wx_any;
                 child->brk_start = parent->brk_start;
                 child->brk_current = parent->brk_current;
                 memcpy(child->mmap_next, parent->mmap_next, sizeof(child->mmap_next));
@@ -5847,6 +5849,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     int n = p->is_eventfd ? 8 : (int)p->count;
                     return copy_to_user(argp, &n, 4) ? (uint64_t)-14 : 0;
                 }
+                /* FIONREAD on a unix socket; TIOCOUTQ: nothing left unsent (a
+                   send copies it all to the peer's queue) -- Firefox's Wayland
+                   proxy: "Inappropriate ioctl for device", no window */
+                if ((request == 0x541B || request == 0x5411) && fd >= 0 && fd < MAX_OPEN_FILES &&
+                    fd_table[fd] != NULL && fd_table[fd]->node.first_cluster == USOCK_FD) {
+                    int64_t n = request == 0x5411 ? 0 : usock_pending((int)fd_table[fd]->current_cluster);
+                    if (n < 0) return (uint64_t)n;
+                    int v = (int)n;
+                    return copy_to_user(argp, &v, 4) ? (uint64_t)-14 : 0;
+                }
                 /* FIONREAD on inotify: the bytes of events waiting (Qt's
                    QFileSystemWatcher asks first, and reads nothing at 0) */
                 if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
@@ -6066,6 +6078,13 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 switch (cmd) {
+                    case 1033: /* F_ADD_SEALS */
+                    case 1034: /* F_GET_SEALS */
+                        if (fd >= MAX_OPEN_FILES || !fd_table[fd] || fd_table[fd]->node.first_cluster != MEMFD_FD)
+                            return (uint64_t)-22;   /* -EINVAL: not a memfd */
+                        if (cmd == 1034) return (uint64_t)memfd_get_seals((int)fd_table[fd]->current_cluster);
+                        if ((fd_oflags[fd] & 3) == LINUX_O_RDONLY) return (uint64_t)-1;   /* -EPERM */
+                        return (uint64_t)memfd_add_seals((int)fd_table[fd]->current_cluster, (uint32_t)a3);
                     case F_GETFD:
                         return (fd < MAX_OPEN_FILES) ? fd_flags[fd] : 0;
                     case F_SETFD:
@@ -6560,6 +6579,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                                  str_compare(path, "/etc/mtab") == 0;
                 bool is_minfo = str_compare(path, "/proc/self/mountinfo") == 0;
                 const char *sys_text = proc_sys_text(path);
+                /* the W^X level in force (kernel/elf.c): jittest asks */
+                if (!sys_text && str_compare(path, "/proc/sys/kernel/wx") == 0) {
+                    extern int elf_wx_strict(void);
+                    sys_text = elf_wx_strict() ? "strict\n" : "jit\n";
+                }
                 {
                     /* /proc/PID/{stat,statm,status,comm,cmdline} (kernel/procfs.c):
                        a snapshot, as a memfd (cmdline: '\0' after each argument) */
@@ -6949,6 +6973,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (fd < 0) return (uint64_t)-24; /* -EMFILE */
                 int mi = memfd_new(name);
                 if (mi < 0) return (uint64_t)(int64_t)mi;
+                if (mflags & 0x2u) memfd_allow_sealing(mi);
                 VfsFile *f = (VfsFile *)kmalloc(sizeof(VfsFile));
                 if (!f) { memfd_unref(mi); return (uint64_t)-12; }
                 memset(f, 0, sizeof(VfsFile));

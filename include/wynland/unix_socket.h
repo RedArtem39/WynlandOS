@@ -74,6 +74,7 @@ int64_t usock_getname(int idx, bool peer, char *name, uint32_t *name_len); /* na
 int64_t usock_peercred(int idx, struct UCred *out);
 int64_t usock_set_passcred(int idx, bool on);
 bool usock_passcred(int idx, struct UCred *last);
+int64_t usock_pending(int idx);
 int64_t usock_sock_error(int idx);
 uint32_t usock_poll(int idx, uint32_t events, WaitQueue **wq);
 
@@ -82,6 +83,10 @@ int      memfd_new(const char *name);               /* refs=1 */
 void     memfd_ref(int idx);
 void     memfd_unref(int idx);
 int64_t  memfd_truncate(int idx, uint64_t size);
+void     memfd_allow_sealing(int idx);
+int64_t  memfd_add_seals(int idx, uint32_t seals);  /* F_ADD_SEALS */
+int64_t  memfd_get_seals(int idx);                  /* F_GET_SEALS */
+bool     memfd_writable(int idx);                   /* no write seal */
 uint64_t memfd_size(int idx);
 int64_t  memfd_pread(int idx, uint64_t off, void *buf, uint64_t len);    /* buf: kernel or prepared user */
 int64_t  memfd_pwrite(int idx, uint64_t off, const void *buf, uint64_t len);

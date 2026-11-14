@@ -935,6 +935,46 @@ int main(int argc, char **argv)
             if (m >= 0) close(m);
             check(ok, "memfd reopened O_RDONLY via /proc/self/fd: same memory, no writable map");
         }
+        /* memfd seals, as Linux: Firefox maps shared memory only when it
+           cannot shrink under it ("PlatformHandle is not safe to map") */
+        {
+            int ok = 0;
+            int m = (int)syscall(SYS_memfd_create, "ft-seal", 2 /* MFD_ALLOW_SEALING */);
+            int u = (int)syscall(SYS_memfd_create, "ft-noseal", 0);
+            if (m >= 0 && u >= 0 && ftruncate(m, 8192) == 0) {
+                int add = fcntl(m, 1033 /* F_ADD_SEALS */, 0x02 | 0x04 /* SHRINK|GROW */);
+                int got = fcntl(m, 1034 /* F_GET_SEALS */);
+                int shrink = ftruncate(m, 4096), serr = errno;
+                int uadd = fcntl(u, 1033, 0x02), uerr = errno;
+                int uget = fcntl(u, 1034);
+                ok = add == 0 && got == 0x06 && shrink == -1 && serr == EPERM &&
+                     uadd == -1 && uerr == EPERM && uget == 0x01;
+                fprintf(stderr, "[forktest] seals: add %d get %#x shrink %d/%d; unsealable add %d/%d get %#x\n",
+                        add, got, shrink, serr, uadd, uerr, uget);
+            }
+            if (m >= 0) close(m);
+            if (u >= 0) close(u);
+            check(ok, "memfd seals: F_ADD_SEALS/F_GET_SEALS, SHRINK enforced, no sealing without the flag");
+        }
+        /* FIONREAD on unix sockets: the unread bytes (Firefox's Wayland
+           proxy asks before reading) */
+        {
+            int ss[2], qq[2], ok = 0;
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, ss) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, qq) == 0) {
+                int n1 = -1, n2 = -1, n3 = -1;
+                (void)!write(ss[0], "hello", 5); (void)!write(ss[0], "abc", 3);
+                (void)!write(qq[0], "four", 4); (void)!write(qq[0], "sixsix", 6);
+                ioctl(ss[1], FIONREAD, &n1);
+                ioctl(qq[1], FIONREAD, &n2);
+                char b[16];
+                (void)!read(ss[1], b, 2);
+                ioctl(ss[1], FIONREAD, &n3);
+                ok = n1 == 8 && n2 == 10 && (n3 == 6 || n3 == 8);   /* (Linux says 8 there too) */
+                fprintf(stderr, "[forktest] FIONREAD stream %d seqpacket %d after 2 read %d\n", n1, n2, n3);
+                close(ss[0]); close(ss[1]); close(qq[0]); close(qq[1]);
+            }
+            check(ok, "FIONREAD on unix sockets");
+        }
         /* SO_PASSCRED: recvmsg() says who sent it (SCM_CREDENTIALS) --
            Chromium's browser learns its zygote's pid this way */
         {

@@ -6,3 +6,5 @@
 # started with WYNLAND_ALLOW_JIT=1.
 /usr/bin/node
 /usr/bin/nodejs
+# Chromium's V8 (leaf install chromium: the xtradeb PPA's .deb)
+/usr/lib/chromium/chromium
