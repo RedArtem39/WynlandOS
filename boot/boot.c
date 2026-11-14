@@ -525,24 +525,10 @@ static int LivePacked(EFI_BLOCK_IO_PROTOCOL *disk, UINT64 at, UINT64 *chunks, UI
     UINT32 shown = 0;
     UINT64 read = 0;
     for (UINT64 c = 0; c < nchunks; c++) {
-        UINT32 sz = sizes[2 * c], sum = sizes[2 * c + 1], secs = (sz + 511) / 512;
-        /* an all-zero piece gets no memory: chunks[c] stays 0, and the
-           kernel gives it pages where something is written
-           (drivers/fs/ahci.c) -- the system's free space costs no RAM */
-        if (sz && !chunks[c]) {
-            EFI_PHYSICAL_ADDRESS a = 0;
-            if (EFI_IS_ERROR(gBS->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, RAMDISK_CHUNK / 4096, &a))) {
-                UiOff();
-                Print(L"[live] not enough memory at piece ");
-                PrintHex(c);
-                Print(L"\r\n");
-                return 0;
-            }
-            chunks[c] = a;
-        }
         UINT8 *dst = (UINT8 *)(UINTN)chunks[c];
+        UINT32 sz = sizes[2 * c], sum = sizes[2 * c + 1], secs = (sz + 511) / 512;
         if (!sz) {
-            /* (none: a sparse piece) */
+            memset(dst, 0, RAMDISK_CHUNK);
         } else if (sz > RAMDISK_CHUNK) {
             UiOff();
             Print(L"[live] the pack's table is damaged at piece ");
@@ -749,11 +735,8 @@ static void LiveLoadInner(BootInfo *info)
     for (UINT64 c = 0; c < nchunks; c++) {
         UINT64 lba = c * per, nb = blocks - lba < per ? blocks - lba : per;
         EFI_PHYSICAL_ADDRESS a = 0;
-        /* packed: a piece gets memory as it is unpacked, an all-zero one
-           none at all (LivePacked; the kernel gives it pages on a write) */
-        if (packed) { chunks[c] = 0; continue; }
         int ok = !EFI_IS_ERROR(gBS->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, RAMDISK_CHUNK / 4096, &a));
-        if (ok) ok = !EFI_IS_ERROR(disk->ReadBlocks(disk, disk->Media->MediaId, lba, (UINTN)(nb * 512), (VOID *)(UINTN)a));
+        if (ok && !packed) ok = !EFI_IS_ERROR(disk->ReadBlocks(disk, disk->Media->MediaId, lba, (UINTN)(nb * 512), (VOID *)(UINTN)a));
         if (!ok) {
             Print(L"\r\n[live] not enough memory, or a read failed: booting from the disk instead\r\n");
             if (a) gBS->FreePages(a, RAMDISK_CHUNK / 4096);
@@ -769,7 +752,7 @@ static void LiveLoadInner(BootInfo *info)
     if (packed) UiStart(info);
     if (packed && !LivePacked(disk, start, chunks, nchunks, bytes, head)) {
         Print(L"\r\n[live] reading the system failed\r\n");
-        for (UINT64 c = 0; c < nchunks; c++) if (chunks[c]) gBS->FreePages(chunks[c], RAMDISK_CHUNK / 4096);
+        for (UINT64 c = 0; c < nchunks; c++) gBS->FreePages(chunks[c], RAMDISK_CHUNK / 4096);
         gBS->FreePages(table, tpages);
         return;
     }

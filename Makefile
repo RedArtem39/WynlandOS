@@ -666,10 +666,10 @@ LIVE_RESOLUTION ?= native
 LIVE_DESKTOP ?=
 # LIVE_USER=0: no live account -- the first boot makes the first one
 LIVE_USER ?= 1
-# the live system's size, MB: its free space costs no RAM (sparse: the
-# loader skips all-zero pieces, the kernel gives pages on a write) -- room
-# for leaf's browsers (Chromium alone ~400 MB)
-LIVE_SIZE_MB ?= 6144
+# the live system's size, MB -- all of it read into RAM at boot: room for
+# leaf's browsers (Chromium ~400 MB, Firefox ~250 MB). (A sparse 6 GB one,
+# RAM only where written, hung the laptop early in its boot: rolled back.)
+LIVE_SIZE_MB ?= 3072
 # make devkernel: the current kernel for a live stick's slot, served by
 # tools/devhost.py; on the machine `test-wyn k` (or leaf update -eK) writes
 # it there and the next boot runs it -- no flashing (boot/boot.c SlotKernel)

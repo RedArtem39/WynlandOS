@@ -13,7 +13,6 @@
 #include <wynland/heap.h>
 #include <wynland/pmm.h>
 #include <wynland/types.h>
-#include <wynland/spinlock.h>
 
 extern void serial_write_string(const char *str);
 
@@ -26,18 +25,9 @@ static uint8_t *bounce(void);
 /* The live boot (boot/boot.c LiveLoad): the loader read our disk, LBA 0 to
    the end of the root partition, into RAM. Reads and writes are memcpy
    then; no disk controller is touched at all (a writing goes away with
-   the power: a live system).
-   Sparse: a piece the system left all zeros (its free space) gets no
-   memory from the loader -- its table entry is 0. Here it gets a list of
-   pages at its first write, and a page at the first write into it; reads
-   of what was never written are zeros. So the root can be a few GB while
-   only what is written costs RAM (leaf's Chromium did not fit in 2 GB). */
-#define PIECE_PAGES (RAMDISK_CHUNK / PAGE_SIZE)
-static const uint64_t *g_ram = NULL;   /* the pieces' physical addresses (0: sparse) */
+   the power: a live system). */
+static const uint64_t *g_ram = NULL;   /* the pieces' physical addresses */
 static uint64_t g_ram_sectors = 0;
-static uint64_t **g_sparse = NULL;     /* a sparse piece's pages, once written (NULL: all zeros) */
-static uint64_t g_pieces = 0;
-static Spinlock g_sparse_lock = SPINLOCK_INIT("live sparse");
 
 static void map_wb(uint64_t phys, uint64_t size)
 {
@@ -52,70 +42,9 @@ void ahci_live_init(BootInfo *bi)
     uint64_t n = (bi->ramdisk_size + RAMDISK_CHUNK - 1) / RAMDISK_CHUNK;
     map_wb(bi->ramdisk_addr, n * 8);
     const uint64_t *t = (const uint64_t *)P2V(bi->ramdisk_addr);
-    uint64_t sparse = 0;
-    for (uint64_t i = 0; i < n; i++) {
-        if (t[i]) map_wb(t[i], RAMDISK_CHUNK);
-        else sparse++;
-    }
-    g_pieces = n;   /* (the table of sparse pieces: at the first write -- this runs before the heap) */
+    for (uint64_t i = 0; i < n; i++) map_wb(t[i], RAMDISK_CHUNK);
     g_ram = t;
     g_ram_sectors = bi->ramdisk_size / 512;
-    {
-        extern void uint_to_str(uint64_t val, char *buf);
-        char b[24];
-        serial_write_string("AHCI: live: ");
-        uint_to_str(bi->ramdisk_size >> 20, b); serial_write_string(b);
-        serial_write_string(" MB, of it in RAM ");
-        uint_to_str(((n - sparse) * RAMDISK_CHUNK) >> 20, b); serial_write_string(b);
-        serial_write_string(" MB (the rest on first write)\r\n");
-    }
-}
-
-/* the bytes of a sparse piece's page: its frame, made (zeroed) on a write;
-   NULL on a read of a page never written, or when memory ran out */
-static uint8_t *sparse_page(uint64_t piece, uint64_t page, bool write)
-{
-    if (!g_sparse) {
-        if (!write) return NULL;
-        uint64_t **tab = (uint64_t **)kmalloc(g_pieces * sizeof(uint64_t *));
-        if (!tab) { serial_write_string("AHCI: live: no memory: the table\r\n"); return NULL; }
-        memset(tab, 0, g_pieces * sizeof(uint64_t *));
-        uint64_t f = spin_lock_irqsave(&g_sparse_lock);
-        if (!g_sparse) { g_sparse = tab; tab = NULL; }
-        spin_unlock_irqrestore(&g_sparse_lock, f);
-        if (tab) kfree(tab);
-    }
-    uint64_t *pages = g_sparse[piece];
-    if (!pages) {
-        if (!write) return NULL;
-        uint64_t *np = (uint64_t *)kmalloc(PIECE_PAGES * sizeof(uint64_t));
-        if (!np) { serial_write_string("AHCI: live: no memory: a piece's list\r\n"); return NULL; }
-        memset(np, 0, PIECE_PAGES * sizeof(uint64_t));
-        uint64_t f = spin_lock_irqsave(&g_sparse_lock);
-        if (!g_sparse[piece]) { g_sparse[piece] = np; np = NULL; }
-        pages = g_sparse[piece];
-        spin_unlock_irqrestore(&g_sparse_lock, f);
-        if (np) kfree(np);
-    }
-    if (!pages[page]) {
-        if (!write) return NULL;
-        void *fr = pmm_alloc_page();
-        if (!fr) {
-            extern uint64_t pmm_get_free_memory(void);
-            extern void uint_to_str(uint64_t val, char *buf);
-            char b[24];
-            serial_write_string("AHCI: live: no memory: a page; free MB ");
-            uint_to_str(pmm_get_free_memory() >> 20, b); serial_write_string(b);
-            serial_write_string("\r\n");
-            return NULL;
-        }
-        memset(P2V((uint64_t)(uintptr_t)fr), 0, PAGE_SIZE);
-        uint64_t f = spin_lock_irqsave(&g_sparse_lock);
-        if (!pages[page]) { pages[page] = (uint64_t)(uintptr_t)fr; fr = NULL; }
-        spin_unlock_irqrestore(&g_sparse_lock, f);
-        if (fr) pmm_free_page(fr);
-    }
-    return (uint8_t *)P2V(pages[page]);
 }
 
 static bool ram_io(uint32_t lba, uint32_t count, uint8_t *buf, bool write)
@@ -123,51 +52,13 @@ static bool ram_io(uint32_t lba, uint32_t count, uint8_t *buf, bool write)
     if ((uint64_t)lba + count > g_ram_sectors) return false;
     uint64_t pos = (uint64_t)lba * 512, left = (uint64_t)count * 512;
     while (left) {
-        uint64_t piece = pos / RAMDISK_CHUNK, off = pos % RAMDISK_CHUNK;
-        uint64_t n;
-        uint8_t *mem;
-        if (g_ram[piece]) {
-            n = RAMDISK_CHUNK - off;
-            mem = (uint8_t *)P2V(g_ram[piece]) + off;
-        } else {
-            /* a sparse piece: a page at a time */
-            n = PAGE_SIZE - off % PAGE_SIZE;
-            mem = sparse_page(piece, off / PAGE_SIZE, write);
-            if (mem) mem += off % PAGE_SIZE;
-            else if (write) {
-                serial_write_string("AHCI: live: out of memory for a write\r\n");
-                return false;
-            }
-        }
+        uint64_t off = pos % RAMDISK_CHUNK, n = RAMDISK_CHUNK - off;
         if (n > left) n = left;
-        if (write) memcpy(mem, buf, n);
-        else if (mem) memcpy(buf, mem, n);
-        else memset(buf, 0, n);
+        uint8_t *mem = (uint8_t *)P2V(g_ram[pos / RAMDISK_CHUNK]) + off;
+        if (write) memcpy(mem, buf, n); else memcpy(buf, mem, n);
         buf += n; pos += n; left -= n;
     }
     return true;
-}
-
-/* sectors a filesystem freed: a sparse piece's pages wholly inside give
-   their memory back (a TRIM for the RAM) -- leaf's downloaded packages,
-   deleted after their install, kept hundreds of MB otherwise */
-void ahci_live_discard(uint64_t lba, uint64_t count)
-{
-    if (!g_ram || !g_sparse) return;
-    uint64_t start = lba * 512, end = (lba + count) * 512;
-    uint64_t pos = (start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-    for (; pos + PAGE_SIZE <= end; pos += PAGE_SIZE) {
-        uint64_t piece = pos / RAMDISK_CHUNK;
-        if (piece >= g_pieces || g_ram[piece]) continue;   /* (the loader's pieces: whole) */
-        uint64_t *pages = g_sparse[piece];
-        if (!pages) continue;
-        uint64_t pg = (pos % RAMDISK_CHUNK) / PAGE_SIZE;
-        uint64_t f = spin_lock_irqsave(&g_sparse_lock);
-        uint64_t fr = pages[pg];
-        pages[pg] = 0;
-        spin_unlock_irqrestore(&g_sparse_lock, f);
-        if (fr) pmm_free_page((void *)(uintptr_t)fr);
-    }
 }
 
 bool ahci_live(void) { return g_ram != NULL; }
