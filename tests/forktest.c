@@ -908,6 +908,35 @@ int main(int argc, char **argv)
             }
             check(ok, "unix: a signal wakes a sleeping recv (EINTR)");
         }
+        /* ...but an ignored one does not: SIGCHLD (default: ignored) from a
+           child that exits while a recv sleeps -- EINTR there broke the
+           Wayland clients (the login screen took no keys) */
+        {
+            int sp[2], ok = 0;
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+                struct sigaction sa, old;
+                memset(&sa, 0, sizeof(sa));
+                sa.sa_handler = SIG_DFL;
+                sigaction(SIGCHLD, &sa, &old);
+                g_intr_sock = sp[0];
+                g_intr_r = 1;
+                pthread_t th;
+                if (pthread_create(&th, NULL, intr_receiver, NULL) == 0) {
+                    struct timespec w = { 0, 200000000 };
+                    nanosleep(&w, NULL);
+                    pid_t q = fork();
+                    if (q == 0) _exit(0);
+                    nanosleep(&w, NULL);                      /* its SIGCHLD arrives meanwhile */
+                    (void)!write(sp[1], "x", 1);
+                    pthread_join(th, NULL);
+                    waitpid(q, NULL, 0);
+                    ok = g_intr_r == 1;
+                }
+                sigaction(SIGCHLD, &old, NULL);
+                close(sp[0]); close(sp[1]);
+            }
+            check(ok, "unix: an ignored signal (SIGCHLD) does not cut a recv short");
+        }
         /* a memfd reopened read-only through /proc/self/fd/N is the same
            memory (Chromium's read-only shared memory), and maps no
            writable shared view */
