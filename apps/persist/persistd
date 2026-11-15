@@ -237,6 +237,9 @@ def entries():
         for d, dirs, files in os.walk(top):
             # a cache is not worth the stick (the browser's, pip's, ...)
             dirs[:] = sorted(x for x in dirs if not (d.startswith("/home/") and x == ".cache" and d.count("/") == 2))
+            # leaf's package index either: tens of MB, back with `leaf update`
+            if d == "/var/lib/leaf":
+                dirs[:] = [x for x in dirs if x != "lists"]
             for x in dirs:
                 add(os.path.join(d, x))
             for x in sorted(files):
@@ -414,6 +417,8 @@ def _restore(stick):
             name = m.name
             if ".." in name.split("/") or name.startswith("/") or not name.startswith(ALLOWED):
                 continue
+            if name.startswith("var/lib/leaf/lists"):
+                continue                                  # (an older archive's index: not restored)
             if name.startswith("@accounts/"):
                 saved[name[10:]] = t.extractfile(m).read().decode("utf-8", "replace")
                 continue

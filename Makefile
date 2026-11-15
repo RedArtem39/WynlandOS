@@ -699,6 +699,10 @@ live: $(BUILD)/livepack
 	    EXT2_MANIFEST_FULL=$(BUILD)/ext2_manifest_live.txt image
 	@$(BUILD)/livepack $(IMG_DIR)/wynland-live.img $(IMG_DIR)/wynland-live-packed.img
 	@cp $(IMG_DIR)/wynland-live-packed.img $(LIVE_IMAGE)
+	@# zeros up to the data area's two headers (1 GiB + 1 KB, apps/persist): a
+	@# stick written with a new image starts clean -- an older image's kept
+	@# things (past the image's end) were restored into it, minutes at boot
+	@truncate -s $$(( (1 << 30) + 1024 )) $(LIVE_IMAGE)
 	@echo "  => $(LIVE_IMAGE): write it to a USB stick (dd bs=4M, or Rufus in DD mode)"
 
 .PHONY: live
