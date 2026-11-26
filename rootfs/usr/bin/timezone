@@ -1,0 +1,34 @@
+#!/bin/sh
+# WynlandOS - the time zone the clock is shown in (the clock itself runs
+# in UTC, as on Linux; /etc/localtime says how to show it).
+#   timezone              the current one
+#   timezone Europe/Berlin  set it (root: ary timezone ...); kept on a live
+#                         stick (/var/lib/wynland, persistd), back at boot
+#   timezone --list       every one there is
+#   timezone --boot       (wynrc, at boot) the kept one into /etc/localtime
+Z=/usr/share/zoneinfo
+KEEP=/var/lib/wynland/timezone
+
+apply() {
+    ln -sf "$Z/$1" /etc/localtime.new && mv -f /etc/localtime.new /etc/localtime &&
+        printf '%s\n' "$1" > /etc/timezone
+}
+
+case "$1" in
+    "")
+        t=$(readlink /etc/localtime 2>/dev/null)
+        echo "${t#$Z/}"
+        date ;;
+    --list)
+        cd "$Z" && find . -type f | sed 's|^\./||' | grep -v '^\(posix\|right\)/\|\.tab$\|\.zi$\|^leap' | sort ;;
+    --boot)
+        [ -f "$KEEP" ] || exit 0
+        t=$(head -1 "$KEEP")
+        [ -f "$Z/$t" ] && apply "$t" ;;
+    *)
+        case "$1" in *..*|/*) echo "timezone: a name like Europe/Berlin" >&2; exit 1 ;; esac
+        [ -f "$Z/$1" ] || { echo "timezone: no time zone $1 (timezone --list)" >&2; exit 1; }
+        [ "$(id -u)" = 0 ] || { echo "timezone: it changes the system: ary timezone $1" >&2; exit 1; }
+        apply "$1" && mkdir -p /var/lib/wynland && printf '%s\n' "$1" > "$KEEP" &&
+            echo "time zone: $1 ($(date))" ;;
+esac

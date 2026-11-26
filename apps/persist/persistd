@@ -5,7 +5,7 @@
 # so everything written was gone at the next boot: the account, the Wi-Fi
 # networks, the browser's cookies, the programs leaf installed. persistd
 # keeps them in the stick's data area -- partition 4, type 0x7D, from
-# 1 GiB (tools/livepack.c; past any image Rufus writes, so a new image
+# 2 GiB (tools/livepack.c; past any image Rufus writes, so a new image
 # leaves it alone) up to the end of the stick or 4 GiB (/dev/usb0's
 # offsets are 32-bit), grown to that on the first boot.
 #
@@ -33,13 +33,14 @@ import socket
 import stat
 import struct
 import sys
+import shutil
 import tarfile
 import threading
 import time
 import zlib
 
 DEV = "/dev/usb0"
-DATA_LBA = 2097152                  # 1 GiB, as tools/livepack.c
+DATA_LBA = 4194304                  # 2 GiB, as tools/livepack.c
 PART_TYPE = 0x7D
 MAGIC = b"WYNDATA1"
 LIMIT = 0xFFFFFFFF                  # /dev/usb0's offsets: 32-bit
@@ -115,7 +116,7 @@ class Stick:
             self.mbr[0x1EE + 12:0x1EE + 16] = struct.pack("<I", count)
             self.pwrite(0, bytes(self.mbr))
             self.pcount = count
-            log("the data area: %d MB from 1 GiB" % ((self.end - self.start) >> 20))
+            log("the data area: %d MB from 2 GiB" % ((self.end - self.start) >> 20))
 
     def header(self):
         best = None
@@ -216,6 +217,8 @@ def leaf_files():
         return []
     out = []
     for rec in db.values():
+        if rec.get("image"):
+            continue                    # came with the image (the browsers): it has them
         out += rec.get("dirs", []) + rec.get("files", [])
     return out
 
@@ -402,6 +405,31 @@ def restore():
         stick.close()
 
 
+def put(t, m):
+    """one archive entry onto the system; a file whole or not at all (written
+    beside it, then renamed over: a restore cut short leaves no half file)"""
+    if not m.isreg():
+        t.extract(m, "/", set_attrs=True, numeric_owner=True, filter="fully_trusted")
+        return
+    dest = "/" + m.name
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + ".persist-new"
+    src = t.extractfile(m)
+    with open(tmp, "wb") as f:
+        shutil.copyfileobj(src, f, CHUNK)
+    try:
+        os.chown(tmp, m.uid, m.gid)
+        os.chmod(tmp, m.mode & 0o7777)
+        os.utime(tmp, (m.mtime, m.mtime))
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _restore(stick):
     stick.grow()
     cur = stick.header()
@@ -411,25 +439,34 @@ def _restore(stick):
     gen, off, ln, crc = cur
     t0 = time.monotonic()
     r = AreaReader(stick, stick.start + off, ln)
-    saved, n = {}, 0
-    with tarfile.open(fileobj=io.BufferedReader(r, CHUNK), mode="r|") as t:
-        for m in t:
-            name = m.name
-            if ".." in name.split("/") or name.startswith("/") or not name.startswith(ALLOWED):
-                continue
-            if name.startswith("var/lib/leaf/lists"):
-                continue                                  # (an older archive's index: not restored)
-            if name.startswith("@accounts/"):
-                saved[name[10:]] = t.extractfile(m).read().decode("utf-8", "replace")
-                continue
-            try:
-                t.extract(m, "/", set_attrs=True, numeric_owner=True, filter="fully_trusted")
-                n += 1
-            except (OSError, tarfile.TarError) as e:
-                log("not restored: %s (%s)" % (name, e))
+    saved, n, merged = {}, 0, False
+    try:
+        with tarfile.open(fileobj=io.BufferedReader(r, CHUNK), mode="r|") as t:
+            for m in t:
+                name = m.name
+                if ".." in name.split("/") or name.startswith("/") or not name.startswith(ALLOWED):
+                    continue
+                if name.startswith("var/lib/leaf/lists"):
+                    continue                              # (an older archive's index: not restored)
+                if name.startswith("@accounts/"):
+                    saved[name[10:]] = t.extractfile(m).read().decode("utf-8", "replace")
+                    continue
+                if not merged:
+                    # the accounts first (the archive starts with them): a
+                    # restore that breaks off later still has the people
+                    merge_accounts(saved)
+                    merged = True
+                try:
+                    put(t, m)
+                    n += 1
+                except (OSError, tarfile.TarError) as e:
+                    log("not restored: %s (%s)" % (name, e))
+    except Exception as e:
+        log("the restore broke off after %d paths: %s" % (n, e))
+    if not merged:
+        merge_accounts(saved)
     if r.crc != crc:
         log("warning: the kept archive's sum differs -- the stick may be failing")
-    merge_accounts(saved)
     STATE.update(print=fingerprint(entries()), bytes=ln, area=stick.end - stick.start)
     log("restored %d paths, %.1f MB, in %.1f s" % (n, ln / 1e6, time.monotonic() - t0))
 

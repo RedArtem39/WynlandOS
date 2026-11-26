@@ -1,9 +1,10 @@
-# WynlandOS: programs that may have writable+executable memory (W^X off
-# for them). JIT compilers that write their code in place need it: V8 in
-# Node.js (and later Chromium, Electron). One absolute path per line, as
-# the program is started; read by the kernel at every execve
-# (kernel/elf.c, jit_listed()). Everything else keeps W^X, unless it is
-# started with WYNLAND_ALLOW_JIT=1.
+# WynlandOS: the W^X allow list -- used ONLY in the strict mode
+# ("wx=strict" in /var/lib/wynland/security). By default W^X is "jit", as
+# on Linux: every program may have writable+executable memory, so V8
+# (Node.js, Chromium, Electron), Java, .NET, LuaJIT, wine just work and
+# this file is not read. In strict mode only the programs listed here (one
+# absolute path per line, as started) or started with WYNLAND_ALLOW_JIT=1
+# may; read by the kernel at every execve (kernel/elf.c, jit_listed()).
 /usr/bin/node
 /usr/bin/nodejs
 # Chromium's V8 (leaf install chromium: the xtradeb PPA's .deb)

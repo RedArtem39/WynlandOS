@@ -661,6 +661,8 @@ def run_script(pkg, which, scripts, *args):
     body = scripts.get(which)
     if not body:
         return
+    if ROOT != "/":
+        return          # into another root (the image's build): not on this machine
     with tempfile.NamedTemporaryFile(delete=False, suffix="." + which) as t:
         t.write(body)
     os.chmod(t.name, 0o755)

@@ -294,6 +294,10 @@ QMLDST=/usr/lib/x86_64-linux-gnu/qt6/qml
         for f in "$PL/$d"/*.so; do echo "F /usr/lib/x86_64-linux-gnu/qt6/plugins/$d/$(basename "$f") $f"; done
     done
     echo "F /usr/lib/x86_64-linux-gnu/qt6/plugins/wayland-graphics-integration-server/libqt-wayland-compositor-linux-dmabuf-unstable-v1.so build/libqt-wayland-compositor-linux-dmabuf-unstable-v1.so"
+    # pictures: JPEG (album covers, photos), GIF (the shell's bongo cat),
+    # ICO -- PNG is built into Qt, SVG and WebP come with Caelestia
+    echo "D /usr/lib/x86_64-linux-gnu/qt6/plugins/imageformats"
+    for f in libqjpeg libqgif libqico; do echo "F /usr/lib/x86_64-linux-gnu/qt6/plugins/imageformats/$f.so $PL/imageformats/$f.so"; done
     echo "F /usr/bin/qt.conf rootfs/usr/bin/qt.conf"
 } > "$MAN"
 
@@ -301,7 +305,8 @@ QMLDST=/usr/lib/x86_64-linux-gnu/qt6/qml
 # /lib64 -- skipping what the base manifest already ships there
 { echo "$OUT/qmldemo.elf"; echo "$OUT/zerp2.elf"; echo "$OUT/files.elf"; echo "$OUT/music.elf"; echo "$OUT/term.elf"; find "$QMLSRC" -name "*.so";
   echo "$LIB/qt6/plugins/platforms/libqeglfs.so"; echo "$LIB/qt6/plugins/egldeviceintegrations/libqeglfs-kms-integration.so";
-  echo "$LIB/qt6/plugins/platforms/libqwayland.so"; for d in $WLPLUG; do ls "$LIB/qt6/plugins/$d"/*.so; done; } | while read f; do
+  echo "$LIB/qt6/plugins/platforms/libqwayland.so"; for d in $WLPLUG; do ls "$LIB/qt6/plugins/$d"/*.so; done;
+  for f in libqjpeg libqgif libqico; do echo "$LIB/qt6/plugins/imageformats/$f.so"; done; } | while read f; do
     ldd "$f" | awk '/=>/ && $3 ~ /^\// {print $1, $3}'
 done | sort -u | while read soname path; do
     if grep -qE "^F +/lib64/$soname( |$)" ext2_manifest.txt; then continue; fi

@@ -1,0 +1,4 @@
+description=the time zone a person chose (timezone): kept on a live stick, back into /etc/localtime
+type=oneshot
+exec=/bin/sh /usr/bin/timezone --boot
+after=persist

@@ -93,4 +93,6 @@ def main() -> None:
 
 
 if __name__ == '__main__':
+    # (a Windows console is cp1252: a '→' in the klog must not end the host)
+    sys.stdout.reconfigure(errors='replace')
     main()

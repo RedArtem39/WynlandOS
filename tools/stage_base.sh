@@ -253,7 +253,7 @@ L=$REPO/apps/leaf
     echo "D /etc/dbus-1"
     echo "D /etc/dbus-1/system.d"
     echo "F /etc/dbus-1/system.d/wynland-bluez-stub.conf $REPO/rootfs/etc/dbus-1/system.d/wynland-bluez-stub.conf"
-    for s in wynlogin testuser liveuser xvdemouser dbus bluez-stub wifid persist persistd caches; do echo "F /etc/wynrc/services/$s $REPO/rootfs/etc/wynrc/services/$s"; done
+    for s in wynlogin testuser liveuser xvdemouser dbus bluez-stub wifid persist persistd caches timezone; do echo "F /etc/wynrc/services/$s $REPO/rootfs/etc/wynrc/services/$s"; done
     echo "D /var/log"          # (postinst scripts write logs there: fontconfig)
     echo "D /var/lib/greeter"
     echo "P /var/lib/greeter 990 40755"
@@ -270,6 +270,9 @@ L=$REPO/apps/leaf
     echo "F /etc/leaf/sources $L/shims/sources"
     # the W^X level (kernel/elf.c): wxlevel, its setting kept by persistd
     echo "F /usr/bin/wxlevel $REPO/apps/wx/wxlevel"
+    # the time zone the clock is shown in (its choice kept by persistd)
+    echo "F /usr/bin/timezone $REPO/rootfs/usr/bin/timezone"
+    echo "P /usr/bin/timezone 0 100755"
     echo "P /usr/bin/wxlevel 0 100755"
     echo "D /var/lib/wynland"
     # Chromium's flags for Wayland (/usr/bin/chromium reads /etc/chromium.d)

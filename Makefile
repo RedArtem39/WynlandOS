@@ -450,7 +450,7 @@ $(BUILD)/sysfile:
 WITH_QT6 ?= 1
 ifeq ($(WITH_QT6),1)
 QT6_MANIFEST = $(BUILD)/qt6_manifest.txt
-$(QT6_MANIFEST): tools/stage_qt6.sh apps/qml/qmldemo.cpp apps/qml/demo.qml $(wildcard apps/files/*.cpp apps/files/*.h apps/files/qml/*.qml apps/music/*.cpp apps/music/*.h apps/music/qml/* apps/music/*.desktop apps/term/*.cpp) $(wildcard apps/zerp2/*.c apps/zerp2/*.cpp apps/zerp2/*.h apps/zerp2/*.json apps/zerp2/qml/*.qml apps/zerp2/protocols/*.xml) tools/zerp2-dmabuf/apply.py rootfs/usr/bin/qt.conf $(wildcard qt_qpa/*.cpp qt_qpa/*.h) $(EXT2_MANIFEST)
+$(QT6_MANIFEST): tools/stage_qt6.sh apps/qml/qmldemo.cpp apps/qml/demo.qml $(wildcard apps/files/*.cpp apps/files/*.h apps/files/qml/*.qml apps/music/*.cpp apps/music/*.h apps/music/qml/* apps/music/*.desktop apps/term/*.cpp) zerp_layouts.h $(wildcard apps/zerp2/*.c apps/zerp2/*.cpp apps/zerp2/*.h apps/zerp2/*.json apps/zerp2/qml/*.qml apps/zerp2/protocols/*.xml) tools/zerp2-dmabuf/apply.py rootfs/usr/bin/qt.conf $(wildcard qt_qpa/*.cpp qt_qpa/*.h) $(EXT2_MANIFEST)
 	@bash tools/stage_qt6.sh
 else
 QT6_MANIFEST =
@@ -588,8 +588,15 @@ else
 WIFI_MANIFEST =
 endif
 
+# the time zone the clock is shown in (the clock runs in UTC); a
+# machine's own: make live TIMEZONE=Region/City, or `timezone` on it
+TIMEZONE ?= UTC
+
+# Chromium and Firefox in the live image (tools/stage_browsers.sh)
+WITH_BROWSERS ?= 1
+
 EXT2_MANIFEST_FULL = $(BUILD)/ext2_manifest_full.txt
-$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(BOOT_CFG)
+$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py tools/stage_browsers.sh apps/persist/persistd rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(BOOT_CFG)
 	@mkdir -p $(BUILD)
 	@cat $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) > $@
 	@python3 tools/multiarch_links.py $@ >> $@
@@ -600,11 +607,18 @@ $(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/m
 	@# counted as the system's, leaf would never install the rest)
 	@python3 tools/leaf_base.py $(BUILD)/leaf_base.txt $@ --complete $(BUILD)/leaf_complete.txt
 	@cat $(BUILD)/leaf_complete.txt >> $@
+	@# the browsers (tools/stage_browsers.sh: leaf into a staging root, against
+	@# the base above): in the live image, never in persistd's archive
+	$(if $(filter 1,$(LIVE)),$(if $(filter 1,$(WITH_BROWSERS)),@bash tools/stage_browsers.sh $(BUILD)/leaf_base.txt && cat $(BUILD)/browsers_manifest.txt >> $@))
 	@# your own wallpapers (MY_WALLS): in, and then the only ones -- the
 	@# stock photos, the generated spiral and xvlet's generated ones out
 	@$(foreach f,$(MY_WALLS),echo "F /usr/share/wynland/wallpapers/$(notdir $(f)) $(f)" >> $@;)
 	$(if $(MY_WALLS),@grep -vE '^F +/usr/share/wynland/wallpapers/(peaks|fuji|summit|spiral)\.png |^F +/usr/share/wynland/wallpapers/CREDITS |^[FD] +/usr/share/xvlet/assets/walls' $@ > $@.w && mv $@.w $@)
 	@printf 'D /etc/wynland\nF /etc/wynland/boot.cfg $(BOOT_CFG)\nF /etc/wynland/jit.allow rootfs/etc/wynland/jit.allow\n' >> $@
+	@# the time zone (TIMEZONE=Region/City; `timezone` changes it on the machine)
+	@grep -q "^[FS] /usr/share/zoneinfo/$(TIMEZONE) " $@ || { echo "no time zone $(TIMEZONE) in the image"; exit 1; }
+	@echo "$(TIMEZONE)" > $(BUILD)/timezone.txt
+	@printf 'S /etc/localtime /usr/share/zoneinfo/$(TIMEZONE)\nF /etc/timezone $(BUILD)/timezone.txt\n' >> $@
 	$(if $(filter 1,$(LIVE)),@printf 'F /usr/bin/test-wyn rootfs/usr/bin/test-wyn\nP /usr/bin/test-wyn 0 100755\n' >> $@)
 	@# the live stick: the hardware tests too (build/devhost: tests.txt and
 	@# its programs) -- test-wyn runs them from here without a network
@@ -702,10 +716,10 @@ live: $(BUILD)/livepack
 	    EXT2_MANIFEST_FULL=$(BUILD)/ext2_manifest_live.txt image
 	@$(BUILD)/livepack $(IMG_DIR)/wynland-live.img $(IMG_DIR)/wynland-live-packed.img
 	@cp $(IMG_DIR)/wynland-live-packed.img $(LIVE_IMAGE)
-	@# zeros up to the data area's two headers (1 GiB + 1 KB, apps/persist): a
+	@# zeros up to the data area's two headers (2 GiB + 1 KB, apps/persist): a
 	@# stick written with a new image starts clean -- an older image's kept
 	@# things (past the image's end) were restored into it, minutes at boot
-	@truncate -s $$(( (1 << 30) + 1024 )) $(LIVE_IMAGE)
+	@truncate -s $$(( (2 << 30) + 1024 )) $(LIVE_IMAGE)
 	@echo "  => $(LIVE_IMAGE): write it to a USB stick (dd bs=4M, or Rufus in DD mode)"
 
 .PHONY: live

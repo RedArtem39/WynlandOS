@@ -15,7 +15,7 @@
  *               (boot/boot.c SlotKernel, test-wyn k) -- in the image, so a
  *               stick written again starts with the image's own kernel;
  *               partition 4 (0x7D) is the data area a live boot keeps its
- *               things in (apps/persist): from 1 GiB on the stick, past
+ *               things in (apps/persist): from 2 GiB on the stick, past
  *               the image -- written to a stick again, the image leaves it
  *               alone. 1 MB here; persistd grows it over the stick.
  *   pack      = sector 0: "WYNPACK2", u64 bytes (disk.img from LBA 0 to the
@@ -36,7 +36,7 @@
 #define HBITS   16
 #define KLOG_SECTORS 8192u            /* 4 MB: the kernel log area, partition 3 */
 #define SLOT_SECTORS 32768u           /* 16 MB: the kernel slot, after the log in partition 3 */
-#define DATA_LBA 2097152u             /* 1 GiB: the data area, partition 4 (apps/persist) */
+#define DATA_LBA 4194304u             /* 2 GiB: the data area, partition 4 (apps/persist); the browsers took the system past 1 GiB */
 #define DATA_SECTORS 2048u            /* 1 MB until persistd grows it */
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -176,11 +176,11 @@ int main(int argc, char **argv)
     mbr[0x1DE + 4] = 0x7F;
     memcpy(mbr + 0x1DE + 8, &kstart, 4);
     memcpy(mbr + 0x1DE + 12, &kcount, 4);
-    /* partition 4: the data area (type 0x7D, apps/persist), at 1 GiB --
+    /* partition 4: the data area (type 0x7D, apps/persist), at 2 GiB --
        nothing of it in the image, so writing a new one keeps what is there.
        (The kernel slot that was partition 4 is in partition 3 now.) */
     if (kstart + kcount > DATA_LBA) {
-        fprintf(stderr, "livepack: the image reaches past 1 GiB, into the data area\n");
+        fprintf(stderr, "livepack: the image reaches past 2 GiB, into the data area\n");
         return 1;
     }
     uint32_t sstart = DATA_LBA, scount = DATA_SECTORS;
