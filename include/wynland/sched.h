@@ -140,6 +140,9 @@ typedef struct Thread {
     uint64_t spurious_addr;
     uint64_t spurious_tsc;
     uint32_t spurious_n;
+    /* the last fault failed on a memfd page past its end or with no RAM:
+       the process dies of SIGBUS, as on Linux (kernel/vma.c, idt.c) */
+    bool     fault_sigbus;
     uint8_t fx_raw[FPU_AREA_MAX + 64];
     uint8_t fx_user_raw[FPU_AREA_MAX + 64];
 } Thread;

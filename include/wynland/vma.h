@@ -23,6 +23,9 @@
                            file's page is one frame, written back to the file */
 #define VMA_MAYWRITE 0x20 /* with VMA_SHARED: the file was open for writing, so
                              mprotect() may make the mapping writable */
+#define VMA_MEMFD 0x40 /* with VMA_LAZY: a memfd's MAP_SHARED view -- `file` holds the
+                           memfd (kernel/memfd.c), a page's one frame comes from it on
+                           the first touch (memfd_page_get), as on Linux */
 
 /* A file behind lazy mappings: a private copy of the open file (the fd
    may be closed right after mmap()), shared by the VMAs split from one
@@ -61,6 +64,10 @@ VMA *vma_insert_file(struct Process *proc, uint64_t start, uint64_t end, uint32_
 /* A VmaFile holding a private copy of an open file (refs = 0 until a VMA
    takes it). NULL on OOM. */
 VmaFile *vma_file_new(const void *vfsfile);   /* a VfsFile * */
+/* The same for a memfd (no inode: a reference on the memfd); a VMA_MEMFD
+   mapping's. vma_file_discard() drops one no VMA took. */
+VmaFile *vma_file_memfd(const void *vfsfile);
+void vma_file_discard(VmaFile *f);
 
 /* Copy every VMA of `from` into `to` (fork). */
 void vma_clone_list(struct Process *to, struct Process *from);

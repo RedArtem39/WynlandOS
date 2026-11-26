@@ -689,21 +689,18 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
         proc->allow_wx = !strict || jit_listed(path, proc);
     }
     if (envp == NULL) {
-        /* g_tz_envp_line (kernel/rtc.c) is a mutable global, not a string
-           literal -- filled at boot by tz_auto_detect() (or left at its
-           "TZ=UTC0" default if that failed/no network), so every process
-           spawned this way picks up the real, currently-known timezone
-           without needing a compile-time-constant value here. */
-        extern char g_tz_envp_line[32];
+        /* no TZ: the time zone is /etc/localtime's (timezone(1)), as on
+           Linux -- a TZ=UTC0 here (the geo-IP offset came only once the
+           network was up, after the desktop had started) overrode it for
+           every process, and a fixed offset knows no summer time */
         const char *default_envp[] = {
             "XDG_RUNTIME_DIR=/tmp",
             "LD_LIBRARY_PATH=/lib64",
             "WLR_BACKENDS=headless",
             "WLR_RENDERER=pixman",
             "LIBGL_DRIVERS_PATH=/lib64/dri",
-            g_tz_envp_line,
         };
-        for (int e = 0; e < 6; e++) {
+        for (int e = 0; e < 5; e++) {
             uint32_t len = 0;
             while (default_envp[e][len] != '\0') len++;
             uint64_t addr = sp - (len + 1);

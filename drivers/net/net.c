@@ -399,6 +399,9 @@ static void handle_ipv4(const uint8_t *data, uint32_t len,
     ihl = (uint32_t)(ip_hdr->ver_ihl & 0x0F) * 4;
     if (ihl < 20 || ihl > len)
         return;
+    /* the header's own checksum (0 over a whole one): never checked before */
+    if (ip_checksum(data, ihl) != 0)
+        return;
 
     /* Use the IP header's own total_length, not the raw Ethernet frame
        length -- small packets (bare ACKs, FINs) get zero-padded by the

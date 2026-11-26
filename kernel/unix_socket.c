@@ -52,7 +52,7 @@
 
 extern uint64_t timer_get_ms(void);
 
-#define USOCK_SLOTS     256
+#define USOCK_SLOTS     4096           /* Chromium: several per process */
 #define USOCK_RCVBUF    (208 * 1024)   /* Linux's default net.core.rmem_default */
 #define USOCK_BACKLOG   64
 #define USOCK_NAME_MAX  108            /* sizeof(sun_path) */

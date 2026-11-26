@@ -332,6 +332,22 @@ static bool aml_int(const uint8_t **pp, const uint8_t *end, uint32_t *out)
     return true;
 }
 
+/* whether Name (_Sn, ...) -- the sleep state n's package -- is in a table:
+   which sleep states the firmware offers (S3 is missing on Modern Standby
+   machines) */
+static const uint8_t *g_dsdt;       /* the DSDT as read (its copy, or in place) */
+static uint32_t g_dsdt_len;
+static bool has_sleep_name(const uint8_t *t, uint32_t len, char n)
+{
+    if (!t) return false;
+    for (uint32_t i = 0; i + 6 <= len; i++) {
+        if (t[i] != 0x08) continue;
+        uint32_t at = i + 1 + (t[i + 1] == 0x5C);
+        if (at + 4 <= len && t[at] == '_' && t[at + 1] == 'S' && t[at + 2] == n && t[at + 3] == '_') return true;
+    }
+    return false;
+}
+
 /* Name (_S5, Package (2) { SLP_TYPa, SLP_TYPb }) in the DSDT -- also
    written Name (\_S5, ...): a root prefix (0x5C) before the name, as real
    firmware often has it. */
@@ -602,6 +618,7 @@ bool acpi_init(uint64_t rsdp_phys)
         if (!copy && dl >= 36 && dl <= ACPI_MAX_TABLE && acpi_map(dsdt_phys, dl))
             copy = dh;                          /* no room for a copy: read it in place */
         if (copy) {
+            g_dsdt = copy; g_dsdt_len = dl;
             g_s5_found = parse_s5(copy, dl);
             acpi_put("ACPI: DSDT ");
             acpi_put_hex(dsdt_phys);
@@ -634,6 +651,30 @@ bool acpi_init(uint64_t rsdp_phys)
 
     if (g_fadt_flags & (1u << 20))
         acpi_put("ACPI: hardware-reduced FADT, legacy PM unavailable\r\n");
+
+    /* what sleeping the firmware offers: FADT's "low power S0 idle" flag
+       (Modern Standby, S0ix), the LPIT table, and which \_Sn packages are
+       there -- and the tables' names, for the AML work to come */
+    acpi_put("ACPI: FADT flags=");
+    acpi_put_hex(g_fadt_flags);
+    acpi_put((g_fadt_flags & (1u << 21)) ? " (low power S0 idle: Modern Standby)" : " (no S0 idle flag)");
+    acpi_line();
+    acpi_put("ACPI: sleep states:");
+    for (char n = '0'; n <= '5'; n++) {
+        bool there = false;
+        for (int i = 0; i < g_ntables && !there; i++)
+            if (sig_eq(g_tables[i].sig, "SSDT")) there = has_sleep_name(g_tables[i].data, g_tables[i].len, n);
+        if (!there && g_dsdt) there = has_sleep_name(g_dsdt, g_dsdt_len, n);
+        if (there) { char c[4] = { ' ', 'S', n, 0 }; acpi_put(c); }
+    }
+    if (find_table("LPIT")) acpi_put(" + LPIT (S0ix residency)");
+    acpi_line();
+    acpi_put("ACPI: table list:");
+    for (int i = 0; i < g_ntables; i++) {
+        char sg[6] = { ' ', g_tables[i].sig[0], g_tables[i].sig[1], g_tables[i].sig[2], g_tables[i].sig[3], 0 };
+        acpi_put(sg);
+    }
+    acpi_line();
 
     if (g_reset_valid) {
         acpi_put("ACPI: reset reg ");

@@ -874,6 +874,25 @@ void tcp_handle_packet(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t *data, uint32_t len)
 {
     uint8_t ack[sizeof g_ack_buf];
+    /* the checksum (over the pseudo-header, the header and the data: 0 when
+       whole) -- it was never checked, so a frame damaged on the way in (the
+       NIC's / Wi-Fi driver's buffers under load) went into the stream as it
+       was, and TLS above it failed (Chromium's ERR_SSL_PROTOCOL_ERROR on
+       DuckDuckGo's parallel downloads). A damaged one is dropped: the peer
+       sends it again. */
+    if (tcp_checksum(src_ip, dst_ip, data, len) != 0) {
+        static uint32_t bad;
+        bad++;
+        if ((bad & (bad - 1)) == 0) {                    /* 1, 2, 4, 8...: not a flood */
+            char d[12]; int i = sizeof d - 1; uint32_t v = bad;
+            d[i] = 0;
+            do { d[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+            serial_write_string("[TCP] bad checksum: segments dropped ");
+            serial_write_string(d + i);
+            serial_write_string("\n");
+        }
+        return;
+    }
     uint64_t fl = spin_lock_irqsave(&g_tcp_lock);
     g_ack_len = 0;
     tcp_handle_packet_locked(src_ip, dst_ip, data, len);

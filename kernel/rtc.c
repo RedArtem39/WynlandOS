@@ -293,24 +293,7 @@ void tz_auto_detect(void) {
     serial_write_string(g_tz_envp_line);
     serial_write_string("\r\n");
 
-    /* /etc/timezone stores just the zone string (no "TZ=" prefix),
-       matching the real-Linux /etc/timezone convention closely enough
-       for this OS's purposes -- refreshed every boot, same reasoning as
-       /etc/resolv.conf's own "always overwrite, don't gate on first
-       creation" pattern. */
-    /* runs on the boot network thread (interrupts on): the ext2 update
-       must not interleave with a syscall's -- interrupts off around it */
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    vfs_create("/etc/timezone");
-    VfsFile *tf = vfs_open_flags("/etc/timezone", VFS_O_WRITE | VFS_O_TRUNC);
-    if (tf) {
-        char line[40];
-        int ln = 0;
-        for (const char *s = g_tz_envp_line + 3; *s; s++) line[ln++] = *s; /* skip "TZ=" */
-        line[ln++] = '\n';
-        vfs_write(tf, line, (uint32_t)ln);
-        vfs_close(tf);
-    }
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    /* (it wrote the offset to /etc/timezone, every boot: that file is the
+       zone's name now -- timezone(1) keeps it with /etc/localtime, which
+       is what the programs read; the offset only goes to the log) */
 }

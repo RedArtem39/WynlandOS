@@ -9,6 +9,9 @@
 #include <wynland/vfs.h>
 #include <wynland/swap.h>
 #include <wynland/kmutex.h>
+#include <wynland/sched.h>
+#include <wynland/unix_socket.h>
+#include <wynland/kfile.h>
 
 extern void *memcpy(void *dest, const void *src, size_t n);
 _Static_assert(sizeof(VfsFile) <= sizeof(((VmaFile *)0)->vf), "VmaFile.vf too small for a VfsFile");
@@ -17,12 +20,32 @@ static void file_ref(VmaFile *f) { if (f) f->refs++; }
 extern bool ext2_pin_inode(uint32_t inum);
 extern void ext2_unpin_inode(uint32_t inum);
 
+static void file_release(VmaFile *f)
+{
+    const VfsFile *cf = (const VfsFile *)f->vf;
+    if (cf->node.first_cluster == MEMFD_FD) memfd_unref((int)cf->current_cluster);
+    else ext2_unpin_inode(cf->node.first_cluster);
+    kfree(f);
+}
+
 static void file_unref(VmaFile *f)
 {
-    if (f && f->refs && --f->refs == 0) {
-        ext2_unpin_inode(((VfsFile *)f->vf)->node.first_cluster);
-        kfree(f);
-    }
+    if (f && f->refs && --f->refs == 0) file_release(f);
+}
+
+VmaFile *vma_file_memfd(const void *f)
+{
+    VmaFile *vf = (VmaFile *)kmalloc(sizeof(VmaFile));
+    if (!vf) return NULL;
+    memcpy(vf->vf, f, sizeof(VfsFile));
+    vf->refs = 0;
+    memfd_ref((int)((const VfsFile *)f)->current_cluster);
+    return vf;
+}
+
+void vma_file_discard(VmaFile *f)
+{
+    if (f && !f->refs) file_release(f);
 }
 
 /* NULL when the inode cannot be pinned (pin table full): the caller then
@@ -646,6 +669,7 @@ extern KMutex g_fs_mutex;
 bool vma_fault_in(Process *proc, uint64_t addr, uint32_t access)
 {
     if (!proc || !proc->pml4) return false;
+    { Thread *ct = sched_current(); if (ct) ct->fault_sigbus = false; }
     uint64_t page = addr & ~(uint64_t)(PAGE_SIZE - 1);
     bool locked = false, ok = false;
     int why = 0;   /* a failure's reason, for the log: 1 no VMA, 2 not lazy, 3 access, 4 swap in, 5 file, 6 no memory */
@@ -666,6 +690,22 @@ bool vma_fault_in(Process *proc, uint64_t addr, uint32_t access)
         if (raw & PAGE_PRESENT) { ok = true; break; }
         if (!swapped && !(v->flags & VMA_LAZY)) { why = 2; break; }
 
+        /* a memfd's shared view: its one frame for the page (taken now if
+           nobody touched it yet), held by this mapping like an eager one */
+        if (!swapped && (v->flags & VMA_MEMFD) && v->file) {
+            const VfsFile *mf = (const VfsFile *)v->file->vf;
+            uint64_t phys = memfd_page_get((int)mf->current_cluster, (v->file_off + (page - v->start)) / PAGE_SIZE);
+            if (!phys) {                         /* past its end, or no RAM: SIGBUS (Linux) */
+                Thread *ct = sched_current();
+                if (ct) ct->fault_sigbus = true;
+                why = 6;
+                break;
+            }
+            pmm_page_incref((void *)(uintptr_t)phys);
+            vmm_map_page(proc->pml4, page, phys, pte_flags_for(v) | PAGE_SHARED_MAP | PAGE_SHARED_REF);
+            ok = true;
+            break;
+        }
         bool is_file = !swapped && (v->flags & VMA_FILE) && v->file;
         if ((swapped || is_file) && !locked && !kmutex_held(&g_fs_mutex)) {
             kmutex_lock(&g_fs_mutex);

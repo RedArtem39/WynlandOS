@@ -492,6 +492,7 @@ static void exception_handler_main(InterruptRegisters *regs)
             else if (regs->int_no == 3 || regs->int_no == 1) sig = 5;  /* SIGTRAP */
             else if (regs->int_no == 17) sig = 7;                /* SIGBUS */
             Thread *ct = sched_current();
+            if (regs->int_no == 14 && ct && ct->fault_sigbus) sig = 7;   /* a memfd page it could not have */
             if (ct && ct->proc) {
                 signal_kill_process(ct->proc, sig);
                 sched_schedule();

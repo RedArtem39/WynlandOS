@@ -1014,8 +1014,12 @@ struct wl_pollfd { int fd; short events; short revents; };
    an epoll on the same fd number shared one -- and never freed.) The
    watched fds are numbers in the fd table of whoever waits, as on Linux
    for a single process. */
-#define MAX_EPOLL_INSTANCES 128
-#define MAX_EPOLL_EVENTS 64
+/* Chromium keeps one epoll per message-loop thread in every process:
+   a few tabs already need hundreds. An instance is allocated on create
+   and freed with its last holder. */
+#define MAX_EPOLL_INSTANCES 4096
+#define MAX_EPOLL_WATCHES 256          /* fds in one set */
+#define MAX_EPOLL_EVENTS 64            /* reported per epoll_wait */
 #define EPOLLONESHOT_ (1u << 30)
 #define EPOLLET_      (1u << 31)
 
@@ -1029,23 +1033,31 @@ struct epoll_event {
 } __attribute__((packed));
 
 typedef struct {
-    int refs;                       /* 0: the slot is free */
+    int refs;                       /* the instance is freed at 0 */
+    uint32_t idx;                   /* its slot in epoll_instances[] */
     struct {
         int target_fd;
         VfsFile *target_file;       /* the file it was added for (epoll_forget_fd()) */
         struct epoll_event ev;
         bool armed;                 /* EPOLLONESHOT: false once reported, until MOD */
         bool out_reported;          /* EPOLLET: EPOLLOUT already said, until it drops */
-    } watches[MAX_EPOLL_EVENTS];
+    } watches[MAX_EPOLL_WATCHES];
     int num_watches;
 } EpollInstance;
 
-static EpollInstance epoll_instances[MAX_EPOLL_INSTANCES];
+static EpollInstance *epoll_instances[MAX_EPOLL_INSTANCES];
+
+static void epoll_unref(uint32_t i) {
+    if (i >= MAX_EPOLL_INSTANCES || !epoll_instances[i]) return;
+    if (--epoll_instances[i]->refs > 0) return;
+    kfree(epoll_instances[i]);
+    epoll_instances[i] = NULL;
+}
 
 static EpollInstance *epoll_of(VfsFile *f) {
     if (!f || f->node.first_cluster != EPOLL_FD || f->current_cluster >= MAX_EPOLL_INSTANCES) return NULL;
-    EpollInstance *e = &epoll_instances[f->current_cluster];
-    return e->refs > 0 ? e : NULL;
+    EpollInstance *e = epoll_instances[f->current_cluster];
+    return e && e->refs > 0 ? e : NULL;
 }
 
 static EpollInstance *get_epoll_instance(VfsFile **fd_table, int fd) {
@@ -1072,8 +1084,8 @@ static void epoll_forget_fd(VfsFile **fd_table, int fd) {
     /* by file, not number: a set shared with a fork() child holds the
        parent's files (the child has copies), untouched by its closes */
     for (int i = 0; i < MAX_EPOLL_INSTANCES; i++) {
-        EpollInstance *inst = &epoll_instances[i];
-        if (inst->refs <= 0) continue;
+        EpollInstance *inst = epoll_instances[i];
+        if (!inst || inst->refs <= 0) continue;
         for (int w = 0; w < inst->num_watches; ) {
             if (inst->watches[w].target_file == f) inst->watches[w] = inst->watches[--inst->num_watches];
             else w++;
@@ -1733,6 +1745,32 @@ static void remember_path(VfsFile *f, const char *path) {
    realpath() decided every path was missing (Qt then found no QML
    modules, no plugins). */
 static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufsiz) {
+    /* sysfs's GPU (the DRM nodes' device, PCI 0000:00:02.0): libdrm's
+       drmGetDevices2() -- Chromium's and Electron's own copy -- takes the bus
+       from realpath(".../device/subsystem") and the device's files from
+       realpath(".../device"). glibc's realpath() readlinks every component:
+       each one here is there (-EINVAL: not a link) but for the two links;
+       ENOENT on /sys/dev/char/226:128 made it find no GPU, and Chromium drew
+       without one. */
+    {
+        static const char *const there[] = { "/sys", "/sys/dev", "/sys/dev/char", "/sys/dev/char/226:0", "/sys/dev/char/226:128",
+            "/sys/devices", "/sys/devices/pci0000:00", "/sys/devices/pci0000:00/0000:00:02.0",
+            "/sys/devices/pci0000:00/0000:00:02.0/drm", "/sys/devices/pci0000:00/0000:00:02.0/drm/card0",
+            "/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128", "/sys/devices/pci0000:00/0000:00:02.0/uevent",
+            "/sys/devices/pci0000:00/0000:00:02.0/vendor", "/sys/devices/pci0000:00/0000:00:02.0/device",
+            "/sys/devices/pci0000:00/0000:00:02.0/subsystem_vendor", "/sys/devices/pci0000:00/0000:00:02.0/subsystem_device",
+            "/sys/devices/pci0000:00/0000:00:02.0/revision", "/sys/bus", "/sys/bus/pci", "/sys/bus/pci/drivers",
+            "/sys/bus/pci/drivers/i915", "/sys/bus/pci/drivers/virtio-pci", NULL };
+        for (int k = 0; there[k]; k++)
+            if (str_compare(path, there[k]) == 0) return (uint64_t)-22;   /* -EINVAL */
+        if (str_compare(path, "/sys/devices/pci0000:00/0000:00:02.0/subsystem") == 0) {
+            static const char t[] = "../../../bus/pci";
+            uint64_t n = sizeof t - 1;
+            if (n > bufsiz) n = bufsiz;
+            if (copy_to_user((void *)ubuf, t, n) != 0) return (uint64_t)-14;
+            return n;
+        }
+    }
     const char *fdp = "/proc/self/fd/";
     int pl = 0;
     while (fdp[pl] && path[pl] == fdp[pl]) pl++;
@@ -2087,7 +2125,8 @@ void kfile_get(VfsFile *f) {
     if (fc == USOCK_FD) usock_ref((int)f->current_cluster);
     else if (fc == MEMFD_FD) memfd_ref((int)f->current_cluster);
     else if (fc == TIMERFD_FD) timerfd_ref((int)f->current_cluster);
-    else if (fc == EPOLL_FD && f->current_cluster < MAX_EPOLL_INSTANCES) epoll_instances[f->current_cluster].refs++;
+    else if (fc == EPOLL_FD && f->current_cluster < MAX_EPOLL_INSTANCES && epoll_instances[f->current_cluster])
+        epoll_instances[f->current_cluster]->refs++;
     else if (fc == NETLINK_FD) netlink_ref((int)f->current_cluster);
     else if (fc == INOTIFY_FD) inotify_ref((int)f->current_cluster);
     else if ((f->flags & VFS_F_PINNED) && fc < 0xFFFFFF00u) {   /* an ext2 file: one more holder */
@@ -2303,9 +2342,7 @@ void kfile_close(VfsFile *f) {
         inotify_unref((int)f->current_cluster);
         kfree(f);
     } else if (fc == EPOLL_FD) {
-        if (f->current_cluster < MAX_EPOLL_INSTANCES && epoll_instances[f->current_cluster].refs > 0 &&
-            --epoll_instances[f->current_cluster].refs == 0)
-            epoll_instances[f->current_cluster].num_watches = 0;
+        epoll_unref(f->current_cluster);
         kfree(f);
     } else if (fc == DRM_PRIME_FD) {
         drm_prime_put(f->current_cluster); /* never sleeps: BO freed later */
@@ -3107,6 +3144,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
    the serial log, "[strace pid] nr(a1, a2, a3) = result" (debugging) */
 static char g_strace_name[32];
 static int g_strace_state;   /* 0 not read yet, 1 off, 2 on */
+/* "strace=NAME:fail": only the calls with a path that fail -- what a
+   program looked for and did not find (a whole Chromium's trace floods the
+   network log) */
+static bool g_strace_fail;
 
 static void strace_config(void) {
     g_strace_state = 1;
@@ -3118,8 +3159,10 @@ static void strace_config(void) {
     for (int i = 0; cfg[i]; i++) {
         if ((i == 0 || cfg[i - 1] == '\n') && cfg[i] == 's' && cfg[i + 1] == 't' && cfg[i + 2] == 'r' && cfg[i + 3] == 'a' && cfg[i + 4] == 'c' && cfg[i + 5] == 'e' && cfg[i + 6] == '=') {
             int k = 0;
-            for (const char *q = cfg + i + 7; *q && *q != '\n' && *q != '\r' && k < 31; q++) g_strace_name[k++] = *q;
+            for (const char *q = cfg + i + 7; *q && *q != '\n' && *q != '\r' && *q != ':' && k < 31; q++) g_strace_name[k++] = *q;
             g_strace_name[k] = 0;
+            const char *c = cfg + i + 7 + k;
+            g_strace_fail = c[0] == ':' && c[1] == 'f' && c[2] == 'a' && c[3] == 'i' && c[4] == 'l';
             if (k) g_strace_state = 2;
         }
     }
@@ -3136,6 +3179,7 @@ static bool strace_wants(Process *p) {
    processes used to interleave mid-line in the log */
 static void sl_s(char *l, uint32_t *n, const char *s) { while (*s && *n < 250) l[(*n)++] = *s++; }
 static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t r) {
+    if (g_strace_fail && !((int64_t)r < 0 && (int64_t)r > -4096 && r != (uint64_t)-1000)) return;
     char l[256], b[24];
     uint32_t n = 0;
     sl_s(l, &n, "[strace ");
@@ -3162,6 +3206,7 @@ static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, ui
     case 269: case 280: case 322: case 332: case 437: case 439:
         pa = a2; break;
     }
+    if (g_strace_fail && !pa) return;
     if (pa) {
         char s[96];
         if (strncpy_from_user(s, (const void *)pa, sizeof(s) - 1) > 0) {
@@ -4070,31 +4115,29 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        Chromium's read-only shared memory relies on it */
                     if ((prot & 0x2 /* PROT_WRITE */) && (proc->fd_oflags[fd] & 3) == LINUX_O_RDONLY) return (uint64_t)-13;
                     if ((prot & 0x2) && !memfd_writable(mi)) return (uint64_t)-1;   /* -EPERM: write-sealed */
-                    uint64_t first = offset / PAGE_SIZE;
-                    for (uint64_t i = 0; i < pages; i++) {
-                        if (!memfd_page_phys(mi, first + i)) return (uint64_t)-6; /* -ENXIO: past EOF */
-                    }
+                    /* nothing mapped yet: each page comes on its first touch
+                       (kernel/vma.c, VMA_MEMFD) -- they were all taken here,
+                       so a big buffer cost its whole size at once */
+                    VmaFile *mfile = vma_file_memfd(fd_table[fd]);
+                    if (!mfile) return (uint64_t)-12;
                     PageTable *pml4 = vmm_get_current_pml4();
                     Process *mproc = sched_current()->proc;
                     uint64_t virt_addr = addr & ~(PAGE_SIZE - 1);
                     if (!(flags & 0x10) || virt_addr == 0) { // MAP_FIXED is 0x10
                         virt_addr = mmap_bump(MMAP_SLOT_MEMFD, size_aligned);
-                        if (!virt_addr) return (uint64_t)-12;
+                        if (!virt_addr) { vma_file_discard(mfile); return (uint64_t)-12; }
                     } else {
                         for (uint64_t off = 0; off < size_aligned; off += PAGE_SIZE)
                             user_unmap_page(pml4, virt_addr + off);
                         vma_unmap_range(mproc, virt_addr, virt_addr + size_aligned);
                     }
-                    uint64_t pflags = PAGE_USER | PAGE_SHARED_MAP | PAGE_SHARED_REF;
-                    if (prot & 0x2) pflags |= PAGE_WRITE;
-                    if (!(prot & 0x4)) pflags |= PAGE_NX;
-                    for (uint64_t i = 0; i < pages; i++) {
-                        uint64_t phys = memfd_page_phys(mi, first + i);
-                        pmm_page_incref((void *)(uintptr_t)phys);
-                        vmm_map_page(pml4, virt_addr + i * PAGE_SIZE, phys, pflags);
+                    (void)mi; (void)pages;
+                    if (!vma_insert_file(mproc, virt_addr, virt_addr + size_aligned,
+                                         (uint32_t)prot & (VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC),
+                                         VMA_LAZY | VMA_MEMFD, mfile, offset, size_aligned)) {
+                        vma_file_discard(mfile);
+                        return (uint64_t)-12;
                     }
-                    vma_insert(mproc, virt_addr, virt_addr + size_aligned,
-                               (uint32_t)prot & (VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC), 0);
                     return virt_addr;
                 }
 
@@ -4493,38 +4536,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 4: // SYS_stat (Linux standard)
-            {
-                char path[MAX_PATH];
-                struct linux_stat *user_stat = (struct linux_stat *)a2;
-                if (!a1 || !user_stat) return (uint64_t)-14; /* -EFAULT */
-                int64_t pe = user_path_at(AT_FDCWD_, a1, path);
-                if (pe < 0) return (uint64_t)pe;
-                if (!user_prepare_write(a2, sizeof(*user_stat))) return (uint64_t)-14;
-                {
-                    int64_t pr = proc_fd_stat(path, false, user_stat, regs);
-                    if (pr != 1) return (uint64_t)pr;
-                }
-
-                VfsStat vst;
-                if (!vfs_stat(path, &vst)) {
-                    return (uint64_t)-2; /* -ENOENT */
-                }
-                memset(user_stat, 0, sizeof(*user_stat));
-                user_stat->st_dev     = 1;
-                user_stat->st_ino     = (uint64_t)vst.first_cluster;
-                user_stat->st_nlink   = vst.nlink ? vst.nlink : 1;
-                user_stat->st_blksize = 4096;
-                stat_fill_owner(user_stat, &vst);
-                if (vst.is_dir) {
-                    user_stat->st_mode = S_IFDIR | (vst.mode ? vst.mode : 0755);
-                } else {
-                    user_stat->st_mode = S_IFREG | (vst.mode ? vst.mode : 0644);
-                    user_stat->st_size = (int64_t)vst.size;
-                    if (vst.is_chr) stat_chr(user_stat, &vst);   /* /dev/null & co. */
-                }
-                user_stat->st_blocks = (user_stat->st_size + 511) / 512;
-                return 0;
-            }
+            /* newfstatat's, as lstat: one answer for every stat. Its own
+               copy knew nothing of the DRM nodes -- /dev/dri/renderD128 came
+               back a regular file with rdev 0, and libdrm in Chromium and
+               Electron (whose glibc calls stat, not newfstatat) found no GPU */
+            return syscall_dispatcher(262, (uint64_t)(int64_t)AT_FDCWD_, a1, a2, 0, 0, regs);
 
         case 10: // SYS_mprotect (Linux standard)
             {
@@ -6712,7 +6728,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     fd_table[fd] = sfile;
                     return fd;
                 }
-                if (str_compare(path, "/sys/dev/char/226:0/device/uevent") == 0) {
+                if (str_compare(path, "/sys/dev/char/226:0/device/uevent") == 0 ||
+                    str_compare(path, "/sys/devices/pci0000:00/0000:00:02.0/uevent") == 0) {
                     VfsFile *sfile = kmalloc(sizeof(VfsFile));
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF6; // UEVENT_CARD
@@ -7116,6 +7133,20 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* A memfd's mapping (a Wayland client's wl_shm pool the
                    compositor grows): the same memfd mapped again at the new
                    size, the old mapping dropped. */
+                {
+                    VMA *ov = vma_find(proc, old);
+                    if (ov && (ov->flags & VMA_MEMFD) && ov->file && new_sz > old_sz && old + old_sz <= ov->end) {
+                        if (!(a4 & 1)) return (uint64_t)-12;
+                        uint64_t nw = mmap_bump(MMAP_SLOT_MEMFD, new_sz);
+                        if (!nw) return (uint64_t)-12;
+                        /* the same memfd, lazily (its pages come on first touch) */
+                        if (!vma_insert_file(proc, nw, nw + new_sz, ov->prot, VMA_LAZY | VMA_MEMFD,
+                                             ov->file, ov->file_off + (old - ov->start), new_sz))
+                            return (uint64_t)-12;
+                        syscall_dispatcher(11, old, old_sz, 0, 0, 0, regs);
+                        return nw;
+                    }
+                }
                 uint64_t opte = vmm_get_pte(pml4, old);
                 int mfd;
                 uint64_t mfirst;
@@ -8056,18 +8087,22 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 int slot = -1;
                 for (int i = 0; i < MAX_EPOLL_INSTANCES; i++)
-                    if (epoll_instances[i].refs == 0) { slot = i; break; }
+                    if (!epoll_instances[i]) { slot = i; break; }
                 if (slot < 0) return (uint64_t)-23;        /* -ENFILE */
                 int fd = get_free_fd(fd_table);
                 if (fd < 0) return (uint64_t)-24;          /* -EMFILE */
+                EpollInstance *ni = kmalloc(sizeof(EpollInstance));
+                if (!ni) return (uint64_t)-12;
                 VfsFile *efile = kmalloc(sizeof(VfsFile));
-                if (!efile) return (uint64_t)-12;
+                if (!efile) { kfree(ni); return (uint64_t)-12; }
                 memset(efile, 0, sizeof(VfsFile));
                 str_copy(efile->node.name, "[eventpoll]");
                 efile->node.first_cluster = EPOLL_FD;
                 efile->current_cluster = (uint32_t)slot;
-                epoll_instances[slot].refs = 1;
-                epoll_instances[slot].num_watches = 0;
+                ni->refs = 1;
+                ni->idx = (uint32_t)slot;
+                ni->num_watches = 0;
+                epoll_instances[slot] = ni;
                 fd_table[fd] = efile;
                 fd_set_open_flags(fd_flags, fd_oflags, fd, (num == 291 && (a1 & 02000000)) ? 02000000 : 0);
                 return fd;
@@ -8094,7 +8129,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 if (op == EPOLL_CTL_ADD) {
                     if (at >= 0) return (uint64_t)-17;     /* -EEXIST */
-                    if (inst->num_watches >= MAX_EPOLL_EVENTS) return (uint64_t)-28; /* -ENOSPC */
+                    if (inst->num_watches >= MAX_EPOLL_WATCHES) return (uint64_t)-28; /* -ENOSPC */
                     inst->watches[inst->num_watches].target_fd = fd;
                     inst->watches[inst->num_watches].target_file = fd_table[fd];
                     inst->watches[inst->num_watches].ev = event;
@@ -8151,7 +8186,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (tw && tw < nap) nap = tw;               /* a watched timerfd's expiry */
                     waitqueue_wait_ms_seq(&g_poll_any_wq, nap, seq);
                 }
-                if (--inst->refs == 0) inst->num_watches = 0;
+                epoll_unref(inst->idx);            /* inst may be gone after this */
                 if (me) wait_mask_end(got);
                 if (got > 0 && copy_to_user((void *)a2, out, (uint64_t)got * sizeof(struct epoll_event)) != 0)
                     return (uint64_t)-14;
@@ -8363,7 +8398,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (str_compare(path, "/sys/dev/char/226:0/device/driver") == 0 ||
                     str_compare(path, "/sys/dev/char/226:128/device/driver") == 0 ||
                     str_compare(path, "/sys/devices/pci0000:00/0000:00:02.0/driver") == 0) {
-                    const char *target = "../../../bus/pci/drivers/virtio_gpu";
+                    extern bool i915_ready(void);
+                    const char *target = i915_ready() ? "../../../bus/pci/drivers/i915" : "../../../bus/pci/drivers/virtio_gpu";
                     uint64_t len = 0;
                     while (target[len]) len++;
                     if (len > bufsiz) len = bufsiz;
@@ -8414,7 +8450,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (str_compare(path, "/sys/dev/char/226:0/device/driver") == 0 ||
                     str_compare(path, "/sys/dev/char/226:128/device/driver") == 0 ||
                     str_compare(path, "/sys/devices/pci0000:00/0000:00:02.0/driver") == 0) {
-                    const char *target = "../../../bus/pci/drivers/virtio_gpu";
+                    extern bool i915_ready(void);
+                    const char *target = i915_ready() ? "../../../bus/pci/drivers/i915" : "../../../bus/pci/drivers/virtio_gpu";
                     uint64_t len = 0;
                     while (target[len]) len++;
                     if (len > bufsiz) len = bufsiz;
