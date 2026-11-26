@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // WynlandOS - keyboard: the keyboard layouts, from the terminal.
 //   keyboard                     the layouts on, the one in use, the ones there are
 //   keyboard add ru              one more (Alt+Shift switches between them)
@@ -128,15 +129,24 @@ static void show(void)
         const char *e = strchr(k, '"');
         if (e) printf("in use:    %.*s\n", (int)(e - k), k);
     }
-    printf("there are: ");
-    for (int i = 0; i < ZERP_LAYOUT_COUNT; i++) printf("%s%s (%s)", i ? ", " : "", ZERP_LAYOUT_XKB[i], ZERP_LAYOUT_NAME[i]);
-    printf("\n");
+    printf("there are: %d layouts (keyboard all: each one)\n", ZERP_LAYOUT_COUNT);
+}
+
+/* every layout there is (zerp_layouts.h: xkb's), one a line; a word: only
+   the ones whose name or description has it */
+static void all(const char *word)
+{
+    for (int i = 0; i < ZERP_LAYOUT_COUNT; i++) {
+        if (word && !strcasestr(ZERP_LAYOUT_XKB[i], word) && !strcasestr(ZERP_LAYOUT_NAME[i], word)) continue;
+        printf("  %-6s %s\n", ZERP_LAYOUT_XKB[i], ZERP_LAYOUT_NAME[i]);
+    }
 }
 
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: keyboard                        the layouts and the ones there are\n"
+            "usage: keyboard                        the layouts on, the one in use\n"
+            "       keyboard all [WORD]             every layout there is (e.g. keyboard all ukr)\n"
             "       keyboard add LAYOUT...          e.g. keyboard add ru\n"
             "       keyboard remove LAYOUT...\n"
             "       keyboard switch alt-shift|super-space\n"
@@ -160,12 +170,13 @@ int main(int argc, char **argv)
     if (system || !read_conf(user)) read_conf(sys);
 
     if (a >= argc || !strcmp(argv[a], "list")) { show(); return 0; }
+    if (!strcmp(argv[a], "all")) { all(a + 1 < argc ? argv[a + 1] : NULL); return 0; }
     const char *cmd = argv[a++];
     if (!strcmp(cmd, "add") || !strcmp(cmd, "remove")) {
         if (a >= argc) { usage(); return 2; }
         for (; a < argc; a++) {
             int l = layout_of(argv[a]), at = -1;
-            if (l < 0) { fprintf(stderr, "keyboard: no layout \"%s\" (keyboard: the ones there are)\n", argv[a]); return 1; }
+            if (l < 0) { fprintf(stderr, "keyboard: no layout \"%s\" (keyboard all: the ones there are)\n", argv[a]); return 1; }
             for (int i = 0; i < g_n; i++) if (g_layouts[i] == l) at = i;
             if (cmd[0] == 'a') {
                 if (at < 0) g_layouts[g_n++] = l;

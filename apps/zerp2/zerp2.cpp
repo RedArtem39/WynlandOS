@@ -593,8 +593,18 @@ QString ZServer::layoutList() const
 // keymap (the seat sends it to each keyboard)
 void ZServer::applyLayout()
 {
-    for (ZClient *c : m_clients)
-        if (!c->wayland()) c->sendLayout(layout());
+    int told = 0;
+    for (ZClient *c : m_clients) {
+        if (c->wayland()) continue;
+        c->sendLayout(layout());
+        told++;
+        // (the layout stayed per window on the laptop: a terminal on
+        // another workspace kept the old one -- which one did not get it)
+        if (c->pendingOut())
+            fprintf(stderr, "[zerp2] client %d (ws %d): the layout waits, %d messages queued\n",
+                    c->id(), c->workspace(), c->pendingOut());
+    }
+    fprintf(stderr, "[zerp2] layout %s to %d windows\n", ZERP_LAYOUT_XKB[layout()], told);
     auto *comp = qobject_cast<QWaylandCompositor *>(m_compositor.data());
     QWaylandSeat *seat = comp ? comp->defaultSeat() : nullptr;
     if (seat && seat->keymap()) seat->keymap()->setLayout(QString::fromLatin1(ZERP_LAYOUT_XKB[layout()]));

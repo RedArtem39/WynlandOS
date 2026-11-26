@@ -165,6 +165,8 @@ void QWynlandFbInputReader::run()
 
         case ZERP_MSG_LAYOUT:
             if (msg.x < ZERP_LAYOUT_COUNT) layout = (int)msg.x;
+            fprintf(stderr, "[qpa] pid %d: layout %u -> %s\n", (int)getpid(), msg.x,
+                    msg.x < ZERP_LAYOUT_COUNT ? ZERP_LAYOUT_XKB[msg.x] : "(unknown)");
             break;
 
         default:

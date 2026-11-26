@@ -53,6 +53,7 @@ public:
 
     bool start(uint32_t shmBytes);
     int id() const { return m_id; }
+    int pendingOut() const { return m_out.size(); }   // messages the s2c pipe had no room for yet
     QString title() const { return m_title; }
     QString appId() const { return m_appId; }
     int workspace() const { return m_workspace; }
@@ -182,6 +183,7 @@ public:
     // Zerp clients hear it (ZERP_MSG_LAYOUT), Wayland ones get its xkb
     // keymap from the compositor's seat.
     void setCompositor(QObject *waylandCompositor) { m_compositor = waylandCompositor; applyLayout(); }
+    QObject *waylandCompositor() const { return m_compositor.data(); }
     void setLayouts(const QVector<int> &layouts);
     int layout() const { return m_layouts.value(m_layoutIdx, 0); }
     int layoutIndex() const { return m_layoutIdx; }

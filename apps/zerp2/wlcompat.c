@@ -104,6 +104,34 @@ static const struct wl_message *event_of(struct wl_resource *r, uint32_t opcode,
     return &iface->events[opcode];
 }
 
+/* A client with two wl_keyboards hears the keys on one only: Qt keeps one
+   "focus resource" per seat -- the client's keyboard bound last -- and
+   sends enter/leave/key/modifiers to it alone (qwaylandkeyboard.cpp:
+   resourceMap().value(client), checkFocusResource). Firefox binds a
+   keyboard of its own (its key repeat) after GTK's: the keys went to
+   Firefox's, GTK's never had the focus, and Firefox typed nothing.
+   What goes to one of a client's keyboards goes to all of them (the
+   keymap and repeat info Qt already sends to every one). */
+#define WL_KEYBOARD_ENTER 1   /* keymap 0, enter 1, leave 2, key 3, modifiers 4 */
+#define WL_KEYBOARD_MODIFIERS 4
+struct wl_client *wl_resource_get_client(struct wl_resource *resource);
+typedef int (*wl_client_for_each_resource_iterator_func_t)(struct wl_resource *, void *);
+void wl_client_for_each_resource(struct wl_client *client, wl_client_for_each_resource_iterator_func_t it, void *data);
+
+struct mirror { struct wl_resource *from; uint32_t opcode; union wl_argument *args; };
+static int mirror_one(struct wl_resource *r, void *data)
+{
+    struct mirror *m = data;
+    if (r != m->from && is(*(const struct wl_interface **)r, "wl_keyboard"))
+        wl_resource_post_event_array(r, m->opcode, m->args);
+    return 1;   /* WL_ITERATOR_CONTINUE */
+}
+static void keyboard_mirror(struct wl_resource *resource, uint32_t opcode, union wl_argument *args)
+{
+    struct mirror m = { resource, opcode, args };
+    wl_client_for_each_resource(wl_resource_get_client(resource), mirror_one, &m);
+}
+
 void wl_resource_post_event(struct wl_resource *resource, uint32_t opcode, ...)
 {
     int is_pointer = 0;
@@ -129,6 +157,8 @@ void wl_resource_post_event(struct wl_resource *resource, uint32_t opcode, ...)
     wl_resource_post_event_array(resource, opcode, args);
     if (is_pointer && opcode < WL_POINTER_FRAME && wl_resource_get_version(resource) >= 5)
         wl_resource_post_event_array(resource, WL_POINTER_FRAME, NULL);
+    if (opcode >= WL_KEYBOARD_ENTER && opcode <= WL_KEYBOARD_MODIFIERS && is(*(const struct wl_interface **)resource, "wl_keyboard"))
+        keyboard_mirror(resource, opcode, args);
 }
 
 int mkstemp(char *tmpl)

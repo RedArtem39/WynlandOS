@@ -30,6 +30,10 @@
 #include <QtGui/QScreen>
 #include <QtQml/qqml.h>
 #include <QtWaylandCompositor/QWaylandCompositor>
+#include <QtWaylandCompositor/QWaylandQuickItem>
+#include <QtWaylandCompositor/QWaylandSeat>
+#include <QtWaylandCompositor/QWaylandShellSurface>
+#include <QtWaylandCompositor/QWaylandView>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,6 +53,8 @@
 #include <functional>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <dirent.h>
 #include <unistd.h>
 
 // The input devices are root's: whoever starts the display server (the
@@ -103,6 +109,62 @@ static const int kKeys[59] = {
 
 // the demo's "snapat=key+N": run once by the first global shortcut pressed
 static std::function<void()> g_onGlobal;
+
+// A window's menus (xdg_popup) are items inside the window's item
+// (ShellSurfaceItem's autoCreatePopupItems), and Qt Quick sends a hover
+// move to every item under the pointer, the parents too. The window's
+// item answered it with sendMouseMoveEvent to its own surface, after the
+// menu's -- the pointer went back to the window under the menu, and the
+// release of a click on a menu item went there: Chromium chooses an item
+// on the release, so the click went through the menu to the page.
+// A hover over one of an item's menus is the menu's alone.
+class PopupHoverFilter : public QObject
+{
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        const QEvent::Type t = e->type();
+        // A press on a menu gave the menu the keyboard (the item's
+        // focusOnClick): the window it belongs to got wl_keyboard.leave,
+        // and Chromium closes its menus when its window loses the keyboard
+        // -- on the press, before the release that chooses the item. The
+        // keyboard stays with the window (it drives its menus itself).
+        if (t == QEvent::MouseButtonPress) {
+            if (auto *w = qobject_cast<QWaylandQuickItem *>(o))
+                if (w->focusOnClick() && isPopupItem(w)) w->setFocusOnClick(false);
+            return false;
+        }
+        if (t != QEvent::HoverMove && t != QEvent::HoverEnter) return false;
+        auto *item = qobject_cast<QWaylandQuickItem *>(o);
+        if (!item || item->childItems().isEmpty()) return false;
+        const QPointF p = static_cast<QHoverEvent *>(e)->position();
+        return overPopup(item, item, p);
+    }
+
+private:
+    // a menu's item: a surface item inside another one (a window's)
+    static bool isPopupItem(QQuickItem *it)
+    {
+        for (QQuickItem *p = it->parentItem(); p; p = p->parentItem())
+            if (qobject_cast<QWaylandQuickItem *>(p)) return true;
+        return false;
+    }
+    // a visible surface item below `it` (a menu, a submenu) whose input
+    // region takes the point (`p` in `top`'s coordinates)
+    static bool overPopup(QQuickItem *top, QQuickItem *it, const QPointF &p)
+    {
+        for (QQuickItem *k : it->childItems()) {
+            if (!k->isVisible()) continue;
+            if (auto *w = qobject_cast<QWaylandQuickItem *>(k))
+                if (w->surface() && w->inputRegionContains(w->mapFromItem(top, p))) return true;
+            if (overPopup(top, k, p)) return true;
+        }
+        return false;
+    }
+};
 
 class InputPump : public QObject
 {
@@ -179,8 +241,55 @@ private:
             QMouseEvent be((now & b) ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
                            p, p, b, m_buttons, m_mods);
             QCoreApplication::sendEvent(m_win, &be);
+            if (now & b) m_reported = pressReport(p);
+            else if (m_reported) { releaseReport(p); m_reported = false; }
         }
     }
+
+    // (for now) a press over a client's menu: every surface item under the
+    // pointer, top first -- whether it is a popup, its size, whether its
+    // input region takes the point -- and who the seat gave the pointer.
+    // Chromium's menus let clicks through to the page under them.
+    bool pressReport(const QPointF &p)
+    {
+        QList<QWaylandQuickItem *> under;
+        std::function<void(QQuickItem *)> walk = [&](QQuickItem *it) {
+            if (!it->isVisible()) return;
+            QList<QQuickItem *> kids = it->childItems();
+            for (int i = kids.size() - 1; i >= 0; i--) walk(kids[i]);   // (roughly top first)
+            if (auto *w = qobject_cast<QWaylandQuickItem *>(it))
+                if (w->surface() && w->contains(w->mapFromScene(p))) under << w;
+        };
+        walk(m_win->contentItem());
+        if (under.size() < 2) return false;           // a plain window: nothing to tell
+        auto *comp = qobject_cast<QWaylandCompositor *>(m_srv->waylandCompositor());
+        QWaylandSeat *seat = comp ? comp->defaultSeat() : nullptr;
+        QWaylandView *mf = seat ? seat->mouseFocus() : nullptr;
+        fprintf(stderr, "[zerp2] press at %.0f,%.0f over %d surface items; the pointer is with %p\n",
+                p.x(), p.y(), (int)under.size(), mf ? (void *)mf->surface() : nullptr);
+        for (QWaylandQuickItem *w : under) {
+            const QPointF l = w->mapFromScene(p);
+            QObject *ss = w->property("shellSurface").value<QObject *>();   // (a ShellSurfaceItem's)
+            const char *kind = ss ? ss->metaObject()->className() : "-";
+            fprintf(stderr, "[zerp2]   %s surface %p (%s) z %.0f item %.0fx%.0f at %.0f,%.0f, surface %dx%d, input region takes it: %d, input on: %d\n",
+                    w->metaObject()->className(), (void *)w->surface(), kind, w->z(), w->width(), w->height(),
+                    w->mapToScene(QPointF()).x(), w->mapToScene(QPointF()).y(),
+                    w->surface()->destinationSize().width(), w->surface()->destinationSize().height(),
+                    (int)w->inputRegionContains(l), (int)w->inputEventsEnabled());
+        }
+        return true;
+    }
+    // and its release: who the seat gave the pointer by then (the menu's
+    // surface, or the click went through it)
+    void releaseReport(const QPointF &p)
+    {
+        auto *comp = qobject_cast<QWaylandCompositor *>(m_srv->waylandCompositor());
+        QWaylandSeat *seat = comp ? comp->defaultSeat() : nullptr;
+        QWaylandView *mf = seat ? seat->mouseFocus() : nullptr;
+        fprintf(stderr, "[zerp2] release at %.0f,%.0f; the pointer is with %p\n",
+                p.x(), p.y(), mf ? (void *)mf->surface() : nullptr);
+    }
+    bool m_reported = false;
 
     // a configured binding's action (Hyprland's dispatchers that mean
     // something here). Globals hear both the press and the release; the
@@ -461,6 +570,44 @@ static QByteArray kmsConfig(const QByteArray &mode)
     return path;
 }
 
+// ibus, the input method GTK programs talk to (in the image with the
+// browsers; its engines -- Chinese, Japanese... -- from leaf), started before
+// the session's programs. It says where it listens in a file per display
+// (~/.config/ibus/bus/MACHINE-unix-wayland-0): up = that file is there. A
+// previous session's file goes first (not this daemon's address).
+static bool startInputMethod()
+{
+    if (access("/usr/bin/ibus-daemon", X_OK) != 0) return false;
+    QByteArray cfg = qgetenv("XDG_CONFIG_HOME");
+    if (cfg.isEmpty()) cfg = qgetenv("HOME") + "/.config";
+    const QByteArray dir = cfg + "/ibus/bus";
+    if (DIR *d = opendir(dir.constData())) {
+        while (struct dirent *e = readdir(d))
+            if (e->d_name[0] != '.') unlink((dir + "/" + e->d_name).constData());
+        closedir(d);
+    }
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        execl("/usr/bin/ibus-daemon", "ibus-daemon", "--replace", "--daemonize", (char *)nullptr);
+        _exit(127);
+    }
+    if (pid < 0) return false;
+    waitpid(pid, nullptr, 0);                 // (--daemonize: it forks and this one ends)
+    for (int i = 0; i < 50; i++) {           // up to 5 s
+        if (DIR *d = opendir(dir.constData())) {
+            bool there = false;
+            while (struct dirent *e = readdir(d))
+                if (strstr(e->d_name, "-unix-wayland-0")) there = true;
+            closedir(d);
+            if (there) return true;
+        }
+        usleep(100000);
+    }
+    fprintf(stderr, "[zerp2] ibus did not come up: GTK's own input\n");
+    return false;
+}
+
 int main(int argc, char **argv)
 {
     g_kbdFd = inputFd("WYNLAND_KBD_FD", "/dev/input/kbd");
@@ -589,6 +736,8 @@ int main(int argc, char **argv)
     if (!greeterMode)
         if (QWaylandCompositor *wc = win->findChild<QWaylandCompositor *>()) new ZPointer(wc);
     InputPump pump(win, &server, greeterMode);
+    PopupHoverFilter popupHover;
+    app.installEventFilter(&popupHover);
     if (!greeterMode) nightlightAttach(win);
     HyprIpc::setWindow(win);   // ("hyprctl dispatch zsnap FILE")   // (nightlight.cpp: warmer after sunset)
     // debugging: boot.cfg "logoutat=N" -- the session logs out after N s
@@ -633,6 +782,14 @@ int main(int argc, char **argv)
         // Qt clients read the same variable for their side: theirs is
         // wayland-egl (Mesa's EGL; it speaks linux-dmabuf to us)
         qputenv("QT_WAYLAND_CLIENT_BUFFER_INTEGRATION", "wayland-egl");
+        // GTK programs' input: ibus (other scripts, ibus engines from leaf)
+        // when it came up, else GTK's own -- an ibus GTK module talking to
+        // an ibus that was not running took every key (Firefox typed nothing)
+        const bool ime = !qEnvironmentVariableIsSet("GTK_IM_MODULE") && startInputMethod();
+        if (!qEnvironmentVariableIsSet("GTK_IM_MODULE"))
+            qputenv("GTK_IM_MODULE", ime ? "ibus" : "gtk-im-context-simple");   // ("simple" is only GTK 4's)
+        if (ime) qputenv("XMODIFIERS", "@im=ibus");
+        fprintf(stderr, "[zerp2] input method: %s\n", qgetenv("GTK_IM_MODULE").constData());
         qunsetenv("QT_WAYLAND_IGNORE_BIND_DISPLAY");
         if (software) qunsetenv("GBM_ALWAYS_SOFTWARE");
         // shells made for Hyprland (Quickshell's) talk to us as to it
@@ -641,17 +798,20 @@ int main(int argc, char **argv)
         // The shell: Zerp is the compositor, the bar, the dock and the rest
         // are a shell's (Quickshell: xvlet by default, Caelestia when the
         // account chose it on its first boot -- ~/.config/wynland/desktop;
-        // boot.cfg "desktop=NAME" over it, for screenshots). Started always,
-        // and again when it dies (five times, two seconds apart; a clean
-        // exit -- quit -- ends it).
+        // boot.cfg "desktop=NAME" only for an account that chose none -- the
+        // live account; it overrode the choice, and the first boot's pick
+        // was no choice at all). Started always, and again when it dies
+        // (five times, two seconds apart; a clean exit -- quit -- ends it).
         QByteArray desktop;
         {
             QFile df(qEnvironmentVariable("HOME") + QStringLiteral("/.config/wynland/desktop"));
             if (df.open(QIODevice::ReadOnly)) desktop = df.readAll().trimmed();
             const QByteArray bc = bootCfg();
             const int d = bc.indexOf("desktop=");
-            if (d >= 0 && (d == 0 || bc[d - 1] == '\n')) desktop = bc.mid(d + 8).split('\n').first().trimmed();
+            if (desktop.isEmpty() && d >= 0 && (d == 0 || bc[d - 1] == '\n'))
+                desktop = bc.mid(d + 8).split('\n').first().trimmed();
         }
+        fprintf(stderr, "[zerp2] desktop: %s\n", desktop.isEmpty() ? "(none chosen)" : desktop.constData());
         const bool haveQs = QFile::exists(QStringLiteral("/usr/bin/quickshell"));
         const bool haveXvlet = QFile::exists(QStringLiteral("/usr/share/xvlet/shell.qml"));
         QString shellCmd, shellLog;
