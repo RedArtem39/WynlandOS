@@ -917,7 +917,11 @@ void sys_poweroff(void)
     extern bool ext2_flush(void);
     extern void bootlog_set_state(uint32_t state);
     bootlog_set_state(2);   /* BOOTLOG_CLEAN */
+    serial_write_string("poweroff: writing the disks\r\n");
     ext2_flush();
+    serial_write_string("poweroff: disks written\r\n");
+    extern bool uacpi_poweroff(void);   /* drivers/acpi/uacpi/wynland_glue.c: when it is up */
+    if (uacpi_poweroff()) return;
     if (acpi_poweroff()) return;
     uint32_t a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
@@ -1182,6 +1186,8 @@ void kernel_main(BootInfo *boot_info_loader)
             i915_start(cfg);
             extern void iwx_start(const char *cfg);
             iwx_start(cfg);                  /* Intel Wi-Fi (drivers/net/iwx.c); boot.cfg wifi=0: off */
+            extern void uacpi_start(const char *cfg);
+            uacpi_start(cfg);                /* the AML interpreter (drivers/acpi/uacpi); uacpi=0: off */
         }
     }
 

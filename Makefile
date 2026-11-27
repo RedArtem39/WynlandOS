@@ -243,6 +243,18 @@ $(BUILD_DRIVERS)/%.o: $(SRC_DRIVERS)/%.c
 	@echo "  CC(DRV)    $<"
 	@$(CC_KERNEL) $(CFLAGS_KERNEL) -c $< -o $@
 
+# uACPI (drivers/acpi/uacpi: the AML interpreter, MIT): its own headers
+# and the compiler's <stdint.h> & co. (the kernel's types.h is not theirs);
+# its code is someone else's: warnings, not errors
+UACPI_CFLAGS = $(filter-out -I$(INC_DIR) -Werror,$(CFLAGS_KERNEL)) \
+               -isystem $(shell $(CC_KERNEL) -print-file-name=include) \
+               -I$(SRC_DRIVERS)/acpi/uacpi/include -DUACPI_USE_BUILTIN_STRING \
+               -Wno-unused-parameter
+$(BUILD_DRIVERS)/acpi/uacpi/%.o: $(SRC_DRIVERS)/acpi/uacpi/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC(ACPI)   $<"
+	@$(CC_KERNEL) $(UACPI_CFLAGS) -c $< -o $@
+
 $(BUILD_DRIVERS)/%.o: $(SRC_DRIVERS)/%.asm
 	@mkdir -p $(dir $@)
 	@echo "  AS(DRV)    $<"

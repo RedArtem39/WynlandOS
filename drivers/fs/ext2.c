@@ -224,6 +224,14 @@ static uint32_t        g_inode_size = 128;
 #define DEV_THERM      0xFFFFFFB5   /* /sys/class/thermal/thermal_zone0/temp: the CPU's (kernel/cputemp.c) */
 #define DEV_THERM_TYPE 0xFFFFFFB6   /* .../type: "x86_pkg_temp" */
 #define DEV_WIFI       0xFFFFFFB7   /* /dev/wifi: root's wifid <-> the Wi-Fi card (drivers/net/iwx.c) */
+/* what the firmware says (drivers/acpi/uacpi/wynland_power.c) */
+#define DEV_PS         0xFFFFFFB8   /* /sys/class/power_supply/<supply>/<attr>: the file's name is "<supply>/<attr>" */
+#define DEV_ACPIEV     0xFFFFFFB9   /* /dev/acpi: the events, acpid's lines; a read waits */
+#define DEV_LID        0xFFFFFFBA   /* /proc/acpi/button/lid/<LID>/state */
+#define DEV_PROFILE    0xFFFFFFBB   /* /sys/firmware/acpi/platform_profile (read, write) */
+#define DEV_PROFILES   0xFFFFFFBC   /* .../platform_profile_choices */
+#define DEV_ACPITBL    0xFFFFFFBD   /* /sys/firmware/acpi/tables/<SIG>[n]: the firmware's table, its bytes */
+#define DEV_ASUSWMI    0xFFFFFFBE   /* /sys/firmware/acpi/asus_wmi: "on"/"off"; "1" written brings it up */
 #define DEV_USB0       0xFFFFFFB0   /* USB mass storage (drivers/usb); outside 0xFFFFFFF0+, whose
                                        0xFFFFFFF4.. are sysfs's PCI files */
 
@@ -2294,6 +2302,73 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
         return alloc_device_file(mx ? "max_brightness" : "brightness", 0, false, mx ? DEV_BL_MAX : DEV_BACKLIGHT, flags);
     }
 
+    /* the firmware's power side (drivers/acpi/uacpi/wynland_power.c): the
+       battery and the charger as Linux's power_supply class, the lid, the
+       events, the platform profile. Each only there when the firmware has
+       it (a desktop: no battery, no lid). */
+    {
+        const char *ps = "/sys/class/power_supply/";
+        uint32_t i = 0;
+        while (ps[i] && path[i] == ps[i]) i++;
+        if (!ps[i]) {
+            extern int acpi_ps_attr(const char *rel, char *out, int cap);
+            char t[640];
+            const char *rel = path + i;
+            if (str_len_local(rel) >= MAX_FILENAME || acpi_ps_attr(rel, t, sizeof t) < 0) return NULL;
+            return alloc_device_file(rel, 0, false, DEV_PS, flags);
+        }
+    }
+    if (str_compare(path, "/dev/acpi") == 0) {
+        extern uint64_t acpi_event_head(void);
+        extern bool uacpi_ready(void);
+        if (!uacpi_ready()) return NULL;
+        VfsFile *f = alloc_device_file("acpi", 0, false, DEV_ACPIEV, flags);
+        if (f) f->offset = acpi_event_head();      /* (only what comes after) */
+        return f;
+    }
+    {
+        const char *lp = "/proc/acpi/button/lid/";
+        uint32_t i = 0;
+        while (lp[i] && path[i] == lp[i]) i++;
+        if (!lp[i]) {
+            extern const char *acpi_lid_name(void);
+            extern int acpi_lid_state(char *out, int cap);
+            const char *nm = acpi_lid_name();
+            uint32_t k = 0;
+            while (nm[k] && path[i + k] == nm[k]) k++;
+            char t[32];
+            if (!nm[0] || nm[k] || str_compare(path + i + k, "/state") != 0 || acpi_lid_state(t, sizeof t) < 0) return NULL;
+            return alloc_device_file("state", 0, false, DEV_LID, flags);
+        }
+    }
+    {
+        /* the firmware's tables, as Linux's (acpidump's, iasl's DSDT) */
+        const char *tp = "/sys/firmware/acpi/tables/";
+        uint32_t i = 0;
+        while (tp[i] && path[i] == tp[i]) i++;
+        if (!tp[i]) {
+            extern long long acpi_table_size(const char *name);
+            extern bool uacpi_ready(void);
+            long long n;
+            if (!uacpi_ready() || str_len_local(path + i) > 8 || (n = acpi_table_size(path + i)) < 0) return NULL;
+            return alloc_device_file(path + i, (uint32_t)n, true, DEV_ACPITBL, flags);
+        }
+    }
+    if (str_compare(path, "/sys/firmware/acpi/asus_wmi") == 0) {
+        extern int acpi_asus_wmi_get(char *out, int cap);
+        char t[48];
+        if (acpi_asus_wmi_get(t, sizeof t) < 0) return NULL;
+        return alloc_device_file("asus_wmi", 0, false, DEV_ASUSWMI, flags);
+    }
+    if (str_compare(path, "/sys/firmware/acpi/platform_profile") == 0 ||
+        str_compare(path, "/sys/firmware/acpi/platform_profile_choices") == 0) {
+        extern int acpi_platform_profile_get(char *out, int cap);
+        char t[32];
+        if (acpi_platform_profile_get(t, sizeof t) < 0) return NULL;
+        bool ch = path[35] == '_';                  /* "/sys/firmware/acpi/platform_profile" is 35 characters */
+        return alloc_device_file(ch ? "platform_profile_choices" : "platform_profile", 0, false, ch ? DEV_PROFILES : DEV_PROFILE, flags);
+    }
+
     /* the CPU's temperature (kernel/cputemp.c) as Linux's first thermal
        zone: temp in millidegrees, type. Not there without a sensor. */
     if (str_compare(path, "/sys/class/thermal/thermal_zone0/temp") == 0 ||
@@ -2516,6 +2591,50 @@ int vfs_read(VfsFile *file, void *buf, uint32_t size) {
         file->offset += c;
         return (int)c;
     }
+    if (file->node.first_cluster == DEV_PS || file->node.first_cluster == DEV_LID ||
+        file->node.first_cluster == DEV_PROFILE || file->node.first_cluster == DEV_PROFILES ||
+        file->node.first_cluster == DEV_ASUSWMI) {
+        /* the whole text made anew, the part from the offset given */
+        extern int acpi_asus_wmi_get(char *out, int cap);
+        extern int acpi_ps_attr(const char *rel, char *out, int cap);
+        extern int acpi_lid_state(char *out, int cap);
+        extern int acpi_platform_profile_get(char *out, int cap);
+        extern int acpi_platform_profile_choices(char *out, int cap);
+        char t[640];
+        uint32_t fc = file->node.first_cluster;
+        int n = fc == DEV_PS ? acpi_ps_attr(file->node.name, t, sizeof t)
+              : fc == DEV_LID ? acpi_lid_state(t, sizeof t)
+              : fc == DEV_PROFILE ? acpi_platform_profile_get(t, sizeof t)
+              : fc == DEV_ASUSWMI ? acpi_asus_wmi_get(t, sizeof t)
+              : acpi_platform_profile_choices(t, sizeof t);
+        if (n < 0) return -1;
+        if (file->offset >= (uint32_t)n) return 0;
+        uint32_t c = (uint32_t)n - file->offset;
+        if (c > size) c = size;
+        memcpy(buf, t + file->offset, c);
+        file->offset += c;
+        return (int)c;
+    }
+    if (file->node.first_cluster == DEV_ACPITBL) {
+        extern int acpi_table_read(const char *name, uint64_t off, char *buf, int size);
+        int n = acpi_table_read(file->node.name, file->offset, (char *)buf, (int)size);
+        if (n < 0) return -1;
+        file->offset += (uint32_t)n;
+        return n;
+    }
+    if (file->node.first_cluster == DEV_ACPIEV) {
+        /* the next lines; none yet: wait (a signal ends it) */
+        extern int acpi_event_read(uint64_t *pos, char *buf, int size);
+        for (;;) {
+            uint64_t pos = file->offset;
+            int n = acpi_event_read(&pos, (char *)buf, (int)size);
+            file->offset = pos;
+            if (n > 0) return n;
+            Thread *t = sched_current();
+            if (t && (t->sig_pending & ~t->sig_mask)) return -4; /* EINTR */
+            sched_sleep_ms(50);
+        }
+    }
     if (file->node.first_cluster == DEV_THERM || file->node.first_cluster == DEV_THERM_TYPE) {
         extern bool cpu_temp_mdeg(int32_t *out);
         char t[24]; int n = 0;
@@ -2672,6 +2791,17 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
         return (int)size;
     }
     if (file->node.first_cluster == DEV_BL_MAX) return -1;
+    if (file->node.first_cluster == DEV_ASUSWMI) {        /* "1": ASUS's WMI brought up (root's) */
+        extern int acpi_asus_wmi_set(const char *s, int len);
+        return acpi_asus_wmi_set((const char *)buf, (int)size) == 0 ? (int)size : -22;
+    }
+    if (file->node.first_cluster == DEV_PROFILE) {        /* "low-power", "balanced", "performance" */
+        extern int acpi_platform_profile_set(const char *s, int len);
+        return acpi_platform_profile_set((const char *)buf, (int)size) == 0 ? (int)size : -22;
+    }
+    if (file->node.first_cluster == DEV_PS || file->node.first_cluster == DEV_LID ||
+        file->node.first_cluster == DEV_PROFILES || file->node.first_cluster == DEV_ACPIEV ||
+        file->node.first_cluster == DEV_ACPITBL) return -1;
     /* Linux's crash on request (root's): the panic path -- its screen, the
        boot log marked, the warm reset -- tried without waiting for a bug */
     /* the kernel log (and with it the stick's log, kernel/sticklog.c):
@@ -3267,11 +3397,29 @@ static bool backlight_hidden(const char *path) {
     return i915_backlight_max() == 0;
 }
 
+/* /sys/class/power_supply/<X>...: in the image as BAT0 and AC0 (the usual
+   names), but only there when the firmware's battery or charger is called
+   so (drivers/acpi/uacpi/wynland_power.c) */
+static bool supply_hidden(const char *path) {
+    const char *pre = "/sys/class/power_supply/";
+    uint32_t i = 0;
+    while (pre[i] && path[i] == pre[i]) i++;
+    if (pre[i] || !path[i]) return false;
+    extern const char *acpi_ps_name(int i);
+    for (int k = 0; k < 2; k++) {
+        const char *nm = acpi_ps_name(k);
+        uint32_t j = 0;
+        while (nm[j] && path[i + j] == nm[j]) j++;
+        if (nm[0] && !nm[j] && (path[i + j] == 0 || path[i + j] == '/')) return false;
+    }
+    return true;
+}
+
 bool vfs_stat(const char *path, VfsStat *out) {
     FS_GUARD();
     if (!out) return false;
     if (proc_pid_stat(path, out, false)) return true;
-    if (backlight_hidden(path)) return false;
+    if (backlight_hidden(path) || supply_hidden(path)) return false;
     uint32_t inum;
     Ext2Inode inode;
     if (!ext2_lookup_path(path, &inum, &inode)) return false;
@@ -3283,7 +3431,7 @@ bool vfs_lstat(const char *path, VfsStat *out) {
     FS_GUARD();
     if (!out) return false;
     if (proc_pid_stat(path, out, true)) return true;
-    if (backlight_hidden(path)) return false;
+    if (backlight_hidden(path) || supply_hidden(path)) return false;
     uint32_t inum;
     Ext2Inode inode;
     if (!ext2_lookup_nofollow(path, &inum, &inode, NULL)) return false;

@@ -258,6 +258,36 @@ D  /sys/class/backlight/intel_backlight
 F  /sys/class/backlight/intel_backlight/brightness        build/sysfile
 F  /sys/class/backlight/intel_backlight/actual_brightness build/sysfile
 F  /sys/class/backlight/intel_backlight/max_brightness    build/sysfile
+# the battery and the charger, as Linux's power_supply class; the
+# platform profile (drivers/acpi/uacpi/wynland_power.c answers them; a
+# supply the firmware has not got is hidden from stat)
+D  /sys/class/power_supply
+D  /sys/class/power_supply/BAT0
+F  /sys/class/power_supply/BAT0/type                 build/sysfile
+F  /sys/class/power_supply/BAT0/present              build/sysfile
+F  /sys/class/power_supply/BAT0/status               build/sysfile
+F  /sys/class/power_supply/BAT0/capacity             build/sysfile
+F  /sys/class/power_supply/BAT0/capacity_level       build/sysfile
+F  /sys/class/power_supply/BAT0/energy_now           build/sysfile
+F  /sys/class/power_supply/BAT0/energy_full          build/sysfile
+F  /sys/class/power_supply/BAT0/energy_full_design   build/sysfile
+F  /sys/class/power_supply/BAT0/power_now            build/sysfile
+F  /sys/class/power_supply/BAT0/voltage_now          build/sysfile
+F  /sys/class/power_supply/BAT0/voltage_min_design   build/sysfile
+F  /sys/class/power_supply/BAT0/cycle_count          build/sysfile
+F  /sys/class/power_supply/BAT0/technology           build/sysfile
+F  /sys/class/power_supply/BAT0/model_name           build/sysfile
+F  /sys/class/power_supply/BAT0/manufacturer         build/sysfile
+F  /sys/class/power_supply/BAT0/serial_number        build/sysfile
+F  /sys/class/power_supply/BAT0/uevent               build/sysfile
+D  /sys/class/power_supply/AC0
+F  /sys/class/power_supply/AC0/type                  build/sysfile
+F  /sys/class/power_supply/AC0/online                build/sysfile
+F  /sys/class/power_supply/AC0/uevent                build/sysfile
+D  /sys/firmware
+D  /sys/firmware/acpi
+F  /sys/firmware/acpi/platform_profile         build/sysfile
+F  /sys/firmware/acpi/platform_profile_choices build/sysfile
 F  /dev/dri/renderD128              build/renderD128
 
 # ---- GLVND vendor config ----
@@ -299,6 +329,7 @@ P /dev/shm 0 41777
 P /dev/dri/card0 0 100666
 P /dev/dri/renderD128 0 100666
 P /sys/class/backlight/intel_backlight/brightness 0 100666
+P /sys/firmware/acpi/platform_profile 0 100666
 P /var/cache/fontconfig 0 41777
 # device nodes: the devices are the kernel's (found by their numbers);
 # the nodes exist so that they can be bind-mounted (bubblewrap's --dev)

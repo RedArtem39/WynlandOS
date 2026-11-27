@@ -488,8 +488,11 @@ static bool acpi_try_root(uint64_t phys, bool xsdt)
     return true;
 }
 
+static uint64_t g_rsdp_phys;
+
 bool acpi_init(uint64_t rsdp_phys)
 {
+    g_rsdp_phys = rsdp_phys;
     g_ready = false;
     g_ntables = 0;
     g_copied = 0;
@@ -795,5 +798,73 @@ bool acpi_pci_cfg_write(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off,
     volatile uint8_t *p = ecam_map(phys);
     if (!p) return false;
     *(volatile uint32_t *)p = val;              /* (byte writes would land as four) */
+    return true;
+}
+
+/* ---- for the AML interpreter (drivers/acpi/uacpi/wynland_glue.c) ------- */
+
+uint64_t acpi_rsdp_phys(void) { return g_rsdp_phys; }
+
+/* Physical memory for uACPI: the tables, the operation regions. What the
+   kernel half has mapped already (RAM) as it is; the rest -- ACPI NVS,
+   reserved ranges, device registers -- writable and uncached. */
+void *acpi_phys_map(uint64_t addr, uint64_t len)
+{
+    uint64_t end = addr + len;
+    if (end < addr || end > HHDM_SIZE) return NULL;
+    PageTable *k = vmm_get_kernel_pml4();
+    for (uint64_t a = addr & ~0xFFFULL; a < end; a += PAGE_SIZE) {
+        if (!vmm_get_phys(k, HHDM_BASE + a)) {
+            vmm_map_page(k, HHDM_BASE + a, a, PAGE_WRITE | PAGE_NX | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH);
+        } else {
+            /* the tables' pages were mapped read-only (acpi_map()); the
+               FACS among them takes writes: the global lock */
+            uint64_t f = vmm_get_page_flags(k, HHDM_BASE + a);
+            if (!(f & PAGE_WRITE)) vmm_protect_page(k, HHDM_BASE + a, f | PAGE_WRITE | PAGE_NX);
+        }
+    }
+    return P2V(addr);
+}
+
+static inline void pio_out32(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" :: "a"(v), "Nd"(p)); }
+static inline uint32_t pio_in32(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline void pio_out16(uint16_t p, uint16_t v) { __asm__ volatile("outw %0, %1" :: "a"(v), "Nd"(p)); }
+static inline uint16_t pio_in16(uint16_t p) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline void pio_out8(uint16_t p, uint8_t v) { __asm__ volatile("outb %0, %1" :: "a"(v), "Nd"(p)); }
+static inline uint8_t pio_in8(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+
+/* PCI configuration space at the width asked (1, 2, 4 bytes): through
+   ECAM when MCFG covers the bus, else the 0xCF8/0xCFC ports (the first
+   256 bytes). A width-exact access: a read-modify-write of a dword would
+   clear the status register's write-1-to-clear bits. */
+bool acpi_pci_cfg_rw(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off,
+                     int width, uint32_t *val, bool write)
+{
+    if (off > 0xFFF || (off & (width - 1))) return false;
+    uint64_t phys;
+    if (g_nmcfg && ecam_phys(bus, dev, fn, off & ~3u, &phys)) {
+        volatile uint8_t *p = ecam_map(phys);
+        if (p) {
+            p += off & 3;
+            if (write) {
+                if (width == 1) *p = (uint8_t)*val;
+                else if (width == 2) *(volatile uint16_t *)p = (uint16_t)*val;
+                else *(volatile uint32_t *)p = *val;
+            } else {
+                *val = width == 1 ? *p : width == 2 ? *(volatile uint16_t *)p : *(volatile uint32_t *)p;
+            }
+            return true;
+        }
+    }
+    if (seg != 0 || off > 0xFF) return false;
+    pio_out32(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (off & 0xFC));
+    uint16_t port = (uint16_t)(0xCFC + (off & 3));
+    if (write) {
+        if (width == 1) pio_out8(port, (uint8_t)*val);
+        else if (width == 2) pio_out16(port, (uint16_t)*val);
+        else pio_out32(port, *val);
+    } else {
+        *val = width == 1 ? pio_in8(port) : width == 2 ? pio_in16(port) : pio_in32(port);
+    }
     return true;
 }

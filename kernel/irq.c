@@ -324,6 +324,8 @@ static void kill_check(InterruptRegisters *regs)
 /* time accounting: whose tick, user or kernel (no lock: statistics) */
 static void tick_account(InterruptRegisters *regs)
 {
+    extern void cpupower_tick(void);   /* (kernel/cpupower.c: a new speed request, on this core) */
+    cpupower_tick();
     Thread *at = sched_current();
     /* the core's own: idle (its idle thread in hlt), in user code, in the
        kernel -- top, the shell's gauges, /proc/stat */

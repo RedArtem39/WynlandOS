@@ -31,3 +31,9 @@ bool acpi_poweroff(void);
 /* Reset the machine via FADT RESET_REG when present, else 0xCF9. Falls
    back to the caller's keyboard-controller pulse if it returns. */
 void acpi_reset(void);
+
+/* for the AML interpreter (uACPI: drivers/acpi/uacpi/wynland_glue.c) */
+uint64_t acpi_rsdp_phys(void);
+void *acpi_phys_map(uint64_t addr, uint64_t len);
+bool acpi_pci_cfg_rw(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off,
+                     int width, uint32_t *val, bool write);
