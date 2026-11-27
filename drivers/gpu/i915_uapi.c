@@ -47,6 +47,7 @@
 #include <wynland/usercopy.h>
 #include <wynland/kmutex.h>
 #include <wynland/smp.h>
+#include <wynland/sched.h>
 
 extern void serial_write_string(const char *s);
 extern void uint_to_hex(uint64_t v, char *buf);
@@ -588,9 +589,18 @@ static int64_t ctx_param(Client *c, uint64_t argp, bool set)
     case 0x6: p.value = 0; break;                     /* PRIORITY */
     case 0x5: case 0x8: case 0xb: p.value = 1; break; /* bannable, recoverable, persistence */
     case 0x4: p.value = 0; break;
-    default:
+    /* PROTECTED_CONTENT: no (Linux's answer for an ordinary context).
+       Mesa asks it of every context it makes or replaces; unknown here
+       (-EINVAL), it was asked thousands of times while the lock screen
+       after a lid close stayed black. */
+    case 0xd: p.value = 0; break;
+    default: {
+        /* (who asks: a process name on the log) */
+        Thread *t = sched_current();
         say("CONTEXT_GETPARAM not known: ", p.param);
+        if (t) { serial_write_string("i915:   asked by "); serial_write_string(t->comm); serial_write_string("\n"); }
         return -EINVAL;
+    }
     }
     return copy_to_user((void *)argp, &p, sizeof p) ? -EFAULT : 0;
 }
