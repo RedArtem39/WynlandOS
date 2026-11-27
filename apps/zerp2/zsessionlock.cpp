@@ -175,11 +175,22 @@ void ZSessionLock::ext_session_lock_manager_v1_destroy(Resource *resource)
     wl_resource_destroy(resource->handle);
 }
 
+// (the log: when the lock screen came, when it first showed something --
+// a black screen after the lid is then either "never mapped" or not ours)
+static bool s_mappedSaid;
 void ZSessionLock::surfaceMade(ZLock *lock, ZLockSurface *s)
 {
     if (lock != m_owner) return;
     m_surface = s;
-    connect(s, &ZLockSurface::changed, this, [this] { keepFocus(); });
+    s_mappedSaid = false;
+    fprintf(stderr, "[zerp2] lock surface made, configured %dx%d\n", m_output.width(), m_output.height());
+    connect(s, &ZLockSurface::changed, this, [this] {
+        if (m_surface && m_surface->mapped() && !s_mappedSaid) {
+            s_mappedSaid = true;
+            fprintf(stderr, "[zerp2] lock surface mapped: the lock screen shows\n");
+        }
+        keepFocus();
+    });
     s->configure(m_output);
     emit surfaceChanged();
 }

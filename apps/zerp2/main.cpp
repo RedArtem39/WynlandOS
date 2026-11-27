@@ -14,6 +14,7 @@
 // ("ZSNAP ..." lines), since a GL scanout can't be screendumped.
 
 #include <QtCore/QBuffer>
+#include <QtCore/QDateTime>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QTimer>
@@ -219,6 +220,16 @@ private:
         const bool locked = !m_greeter && ZPointer::instance() && ZPointer::instance()->motion(e.dx, e.dy);
         HyprIpc::setCursor(QPoint(e.x, e.y));
         m_srv->setCursor(QPoint(e.x, e.y));
+        // (while locked, now and then: the pointer still comes, and where to
+        // -- a black screen after the lid with a "dead" mouse told apart)
+        if (zerpSessionLocked()) {
+            static qint64 lastSaid;
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - lastSaid > 3000) {
+                lastSaid = now;
+                fprintf(stderr, "[zerp2] locked: the pointer at %d,%d\n", e.x, e.y);
+            }
+        }
         Qt::MouseButtons now;
         if (e.buttons & 1) now |= Qt::LeftButton;
         if (e.buttons & 2) now |= Qt::RightButton;
@@ -410,6 +421,16 @@ private:
         // shortcuts, no window -- the keys go to the lock screen alone
         const bool locked = zerpSessionLocked();
         if (!m_greeter && !locked && m_binds.key(kid, release)) return;
+        // the keyboard's sound keys with no binding of their own (a user's
+        // keybinds.conf from before they were in /etc/zerp2's): the volume
+        // all the same -- also while locked, as a laptop's keys work
+        if (!m_greeter && e0 && (code == 0x20 || code == 0x2E || code == 0x30)) {
+            if (!release)
+                m_srv->run(code == 0x20 ? QStringLiteral("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
+                         : code == 0x2E ? QStringLiteral("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
+                                        : QStringLiteral("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"));
+            return;
+        }
         if (release && m_swallow[kid]) { m_swallow[kid] = false; return; }
         if (!m_greeter && !locked && !release && (m_alt || m_altR || m_super) && binding(e0, code)) {
             m_swallow[kid] = true;   // its release must not reach the client either

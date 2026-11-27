@@ -34,6 +34,12 @@ int KeyBinds::keyFromName(const QString &raw)
             { "page_down", 128 + 0x51 }, { "next", 128 + 0x51 }, { "insert", 128 + 0x52 },
             { "delete", 128 + 0x53 }, { "super_l", 128 + 0x5B }, { "super_r", 128 + 0x5C },
             { "menu", 128 + 0x5D },
+            // the media keys (set 1, E0-prefixed), by Hyprland's (xkb's) names --
+            // a laptop's Fn+F1..F3 sound keys come as these
+            { "xf86audiomute", 128 + 0x20 }, { "xf86audiolowervolume", 128 + 0x2E },
+            { "xf86audioraisevolume", 128 + 0x30 }, { "xf86audioplay", 128 + 0x22 },
+            { "xf86audiostop", 128 + 0x24 }, { "xf86audionext", 128 + 0x19 },
+            { "xf86audioprev", 128 + 0x10 },
         };
         for (const auto &n : names) t.insert(QString::fromLatin1(n.n), n.k);
         for (int i = 1; i <= 10; i++) t.insert(QStringLiteral("f%1").arg(i), 0x3A + i);
