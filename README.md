@@ -84,6 +84,12 @@ signatures and checksums checked: `leaf install htop`.
   bubblewrap runs on it.
 - Networking: IPv4, TCP, UDP, DHCP, DNS; Unix sockets with fd passing;
   `poll`, `select`, `epoll`, `eventfd`, `timerfd`, `memfd`.
+- ACPI through [uACPI](https://github.com/uACPI/uACPI): the firmware's AML
+  run by the kernel -- the embedded controller, the battery and the charger
+  (Linux's `/sys/class/power_supply`), the lid, the power button, the
+  laptop's hotkeys, events on `/dev/acpi` in acpid's words; power profiles
+  (`/sys/firmware/acpi/platform_profile`) steering the CPU's own speed
+  control (Intel HWP).
 - Loadable kernel modules (`insmod`, `rmmod`, `lsmod`).
 - **wynrc**, an OpenRC-style init: declarative services, parallel start,
   supervision.
@@ -96,13 +102,13 @@ signatures and checksums checked: `leaf install htop`.
 | GPU | virtio-gpu, virgl (OpenGL) | Intel Gen12: an i915-compatible driver, Mesa iris (OpenGL ES 3.2) and anv (Vulkan); or the firmware framebuffer |
 | storage | AHCI, NVMe | none needed (its NVMe sits behind Intel VMD: no driver) |
 | USB | xHCI: keyboard, mouse, stick | xHCI: keyboard, mouse (no wheel yet), stick |
-| network | virtio-net | Android phone tethering (RNDIS) |
+| network | virtio-net | Wi-Fi: Intel AX201 (WPA2, 2.4 and 5 GHz); Android phone tethering (RNDIS) |
 | sound | Intel HD Audio | not checked yet |
-| power | ACPI power-off and reset | ACPI power-off and reset |
+| power | ACPI power-off and reset | uACPI: battery and charger, the lid (locks the screen), the power button, the Fn keys (sound, brightness), power profiles; power-off and reset |
 
-Not there: Wi-Fi, Bluetooth (a stand-in on D-Bus says "no adapters"),
-Ethernet cards, touchpads, sleep, battery status, IPv6, AMD and NVIDIA GPUs.
-Nothing has been tried on other real machines.
+Not there: sleep (Modern Standby is the plan), Bluetooth (a stand-in on
+D-Bus says "no adapters"), Ethernet cards, touchpads, IPv6, AMD and NVIDIA
+GPUs. A desktop PC boots it, but its USB does not work yet.
 
 ## Build and run
 
@@ -140,8 +146,9 @@ boot/          UEFI bootloader (and the live stick's reader)
 kernel/        the Canopy kernel: memory, scheduler, syscalls, signals,
                ELF loader, PTYs, Unix sockets, futexes, procfs, swap, modules
 drivers/       AHCI, NVMe, ext2; xHCI and USB (HID, storage, RNDIS);
-               virtio-net and TCP/IP; virtio-gpu and Intel i915; HD Audio;
-               ACPI, PCI, PS/2 input
+               virtio-net, Intel Wi-Fi (iwx) and TCP/IP; virtio-gpu and Intel
+               i915; HD Audio; ACPI (uACPI, the embedded controller, power),
+               PCI, PS/2 input
 apps/zerp2/    Zerp 2.0, the compositor (and the built-in login screen)
 apps/accounts/ wynlogin, chkpwd, useradd/userdel/passwd
 apps/ary/      ary, root for administrators
@@ -162,12 +169,15 @@ rootfs/        files copied into the image (services, configs, wallpapers)
 - [docs/syscalls.md](docs/syscalls.md): the system calls the kernel
   implements, Linux's and our own.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to contribute, and the terms.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability (a GitHub issue).
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): the Contributor Covenant.
 
 ## Next
 
-The mouse wheel on real USB mice, a Chromium-based browser, more of the
-kernel out of the big lock, and more real hardware: Wi-Fi, the touchpad,
-sleep and battery.
+Sleep (Modern Standby: the CPU's deep idle states first, then the devices
+one by one), a Chromium-based browser, more of the kernel out of the big
+lock, and more real hardware: the desktop PC's USB and its Ethernet
+(RTL8125), the touchpad.
 
 <p align="center">
   <img src="docs/brand/mascot.png" alt="the WynlandOS snail" width="200">
