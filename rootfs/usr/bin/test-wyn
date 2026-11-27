@@ -98,7 +98,9 @@ R=/tmp/test-wyn.$N.sh
     echo '[ "$OFF" = 1 ] && printf "== test-wyn report %s end: exit %s\r\n" "$N" "$(cat "$OUT.rc")" > /dev/kmsg'
     echo 'exit 0'
 } > "$R"
-tail -n +2 -f "$OUT" 2>/dev/null &     # shown as it comes (ary may ask a password: the run itself in front)
+# (polling, not inotify: ours does not hear /tmp being written -- with
+# it nothing showed until the end)
+tail ---disable-inotify -s 0.5 -n +2 -f "$OUT" 2>/dev/null &     # shown as it comes (ary may ask a password: the run itself in front)
 TAILER=$!
 if [ "$(id -u)" = 0 ]; then
     sh "$R" "$OUT" "$OFFLINE" "$N" "/tmp/$P" "$@"
