@@ -48,6 +48,7 @@
 #include <wynland/kmutex.h>
 #include <wynland/smp.h>
 #include <wynland/sched.h>
+#include <wynland/process.h>
 
 extern void serial_write_string(const char *s);
 extern void uint_to_hex(uint64_t v, char *buf);
@@ -132,6 +133,10 @@ typedef struct {
     uint32_t map_vm[MAX_HANDLES];                     /* VM index + 1; 0: not mapped */
     uint32_t busy;                                    /* its requests queued, not done yet */
     bool     dying;                                   /* the last fd closed meanwhile: freed by the last of them */
+    /* whose it is, and its share of the GPU in the 5-s line (eng_run) */
+    int      pid;
+    char     name[24];
+    uint64_t st_n, st_ns;
 } Client;
 
 static Bo g_bos[MAX_BOS];
@@ -309,6 +314,17 @@ static uint32_t open_client_locked(void)
     if (!vm_new(c, &vm)) { kfree(c); return 0; }
     c->used = true;
     c->refs = 1;
+    {   /* the opener: its pid and argv[0]'s last part, for the GPU line */
+        Thread *ct = (Thread *)sched_current();
+        if (ct && ct->proc) {
+            c->pid = (int)ct->proc->pid;
+            const char *a = ct->proc->cmdline, *b = a;
+            for (uint32_t i = 0; i < sizeof ct->proc->cmdline && a[i]; i++) if (a[i] == '/') b = a + i + 1;
+            uint32_t k = 0;
+            while (k < sizeof c->name - 1 && b[k]) { c->name[k] = b[k]; k++; }
+            c->name[k] = 0;
+        }
+    }
     c->ctxs[0].used = true;                           /* the default context: render, the client's VM */
     c->ctxs[0].vm = vm;
     c->ctxs[0].nengines = 0;
@@ -762,7 +778,8 @@ static void eng_run(Req *r)
             static uint64_t n_eb, busy_ns, since;
             uint64_t w1 = sched_clock_ns();
             n_eb++;
-            if (w1 > w0 && w1 - w0 < 10000000000ull) busy_ns += w1 - w0;   /* (the clock of another core may run behind) */
+            if (w1 > w0 && w1 - w0 < 10000000000ull) { busy_ns += w1 - w0; c->st_ns += w1 - w0; }   /* (the clock of another core may run behind) */
+            c->st_n++;
             if (!since) since = w1;
             if (w1 - since > 5000000000ull) {
                 extern uint64_t i915_irq_count(void);
@@ -781,6 +798,28 @@ static void eng_run(Req *r)
                     say("  their memory, MB ", bytes >> 20);
                     say("  clients ", ncl);
                     say("  free RAM, MB ", pmm_get_free_memory() >> 20);
+                    /* each client's share: who keeps the GPU busy */
+                    for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
+                        Client *k = g_clients[i];
+                        if (!k || !k->st_n) continue;
+                        /* "i915:   client zerp2 pid 45: 149 batches, 1769 ms" (decimal) */
+                        char ln[96]; uint32_t n = 0;
+                        const char *parts[2] = { "i915:   client ", k->name[0] ? k->name : "?" };
+                        for (int pi = 0; pi < 2; pi++)
+                            for (const char *q = parts[pi]; *q && n < 60; q++) ln[n++] = *q;
+                        uint64_t vals[3] = { (uint64_t)k->pid, k->st_n, k->st_ns / 1000000 };
+                        const char *seps[3] = { " pid ", ": ", " batches, " };
+                        for (int vi = 0; vi < 3; vi++) {
+                            for (const char *q = seps[vi]; *q; q++) ln[n++] = *q;
+                            char d[24]; int dn = 0; uint64_t v = vals[vi];
+                            do { d[dn++] = (char)('0' + v % 10); v /= 10; } while (v && dn < 20);
+                            while (dn) ln[n++] = d[--dn];
+                        }
+                        for (const char *q = " ms\r\n"; *q; q++) ln[n++] = *q;
+                        ln[n] = 0;
+                        serial_write_string(ln);
+                        k->st_n = k->st_ns = 0;
+                    }
                 }
                 n_eb = busy_ns = 0;
                 since = w1;
