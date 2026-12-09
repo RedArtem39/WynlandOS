@@ -119,6 +119,8 @@ public:
     // locked (no ordinary motion goes out)
     bool motion(int dx, int dy);
     bool locked() const { return m_on && m_on->active && m_on->lock; }
+    // the seat (a locked pointer's buttons go straight to it: InputPump)
+    QWaylandSeat *seat() const { return m_seat; }
     // look at the constraints again (focus changed, a window moved)
     void update();
 

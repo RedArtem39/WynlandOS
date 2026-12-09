@@ -230,12 +230,21 @@ private:
                 fprintf(stderr, "[zerp2] locked: the pointer at %d,%d\n", e.x, e.y);
             }
         }
+        // locked: the buttons and the wheel straight to the seat (the
+        // locked client has its pointer focus). Through Qt Quick every
+        // press went out after a wl_pointer.motion -- which a locked
+        // pointer must never send -- and SDL in relative mode took that
+        // absolute position for a jump: each shot in Doom spun the view
+        // back towards where the cursor was locked.
+        QWaylandSeat *lockSeat = locked ? ZPointer::instance()->seat() : nullptr;
+        const QPointF at = locked ? m_pos : p;
         Qt::MouseButtons now;
         if (e.buttons & 1) now |= Qt::LeftButton;
         if (e.buttons & 2) now |= Qt::RightButton;
         if (e.buttons & 4) now |= Qt::MiddleButton;
         if (const int wheel = (int8_t)((e.buttons >> 8) & 0xFF)) {   // + = down
-            QWheelEvent we(p, p, QPoint(), QPoint(0, -wheel * 120), m_buttons, m_mods,
+            if (lockSeat) { lockSeat->sendMouseWheelEvent(Qt::Vertical, -wheel * 120); return; }
+            QWheelEvent we(at, at, QPoint(), QPoint(0, -wheel * 120), m_buttons, m_mods,
                            Qt::NoScrollPhase, false);
             QCoreApplication::sendEvent(m_win, &we);
             return;
@@ -249,11 +258,16 @@ private:
         for (Qt::MouseButton b : { Qt::LeftButton, Qt::RightButton, Qt::MiddleButton }) {
             if (!(changed & b)) continue;
             m_buttons ^= b;
+            if (lockSeat) {
+                if (now & b) lockSeat->sendMousePressEvent(b);
+                else lockSeat->sendMouseReleaseEvent(b);
+                continue;
+            }
             QMouseEvent be((now & b) ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
-                           p, p, b, m_buttons, m_mods);
+                           at, at, b, m_buttons, m_mods);
             QCoreApplication::sendEvent(m_win, &be);
-            if (now & b) m_reported = pressReport(p);
-            else if (m_reported) { releaseReport(p); m_reported = false; }
+            if (now & b) m_reported = pressReport(at);
+            else if (m_reported) { releaseReport(at); m_reported = false; }
         }
     }
 
