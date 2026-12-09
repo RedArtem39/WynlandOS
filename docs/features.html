@@ -4,106 +4,110 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>WynlandOS · Возможности / Features</title>
-<link rel="stylesheet" href="styles.css?v=8">
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="theme.css?v=9">
+<link rel="stylesheet" href="styles.css?v=9">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&display=swap">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto+Flex:wdth,wght@25..151,100..1000&family=JetBrains+Mono:wght@500;600&display=swap">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:FILL,wght@1,500&display=block">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
 </head>
 <body>
-<div class="progress" aria-hidden="true"><i></i></div>
-
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
 <header class="top">
-  <div class="wrap">
-    <a class="brand" href="index.html"><img src="icon.png" alt="" aria-hidden="true"><span>WynlandOS</span></a>
-    <nav class="nav" aria-label="Pages">
-      <a href="index.html"><span data-l="ru">Главная</span><span data-l="en">Overview</span></a>
-      <a href="features.html" aria-current="page"><span data-l="ru">Возможности</span><span data-l="en">Features</span></a>
-      <a href="hardware.html"><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a>
-    </nav>
-    <div class="hues"><div class="swatches"><button type="button" style="--sw:262" data-hue="262" data-shape="cookie9" aria-pressed="true" aria-label="hue 262"></button><button type="button" style="--sw:25" data-hue="25" data-shape="sunny" aria-pressed="false" aria-label="hue 25"></button><button type="button" style="--sw:55" data-hue="55" data-shape="flower" aria-pressed="false" aria-label="hue 55"></button><button type="button" style="--sw:150" data-hue="150" data-shape="clover" aria-pressed="false" aria-label="hue 150"></button><button type="button" style="--sw:195" data-hue="195" data-shape="burst" aria-pressed="false" aria-label="hue 195"></button><button type="button" style="--sw:330" data-hue="330" data-shape="pentagon" aria-pressed="false" aria-label="hue 330"></button><button type="button" style="--sw:300" data-hue="300" data-shape="gem" aria-pressed="false" aria-label="hue 300"></button></div><button type="button" class="huebtn" aria-label="Colour" aria-expanded="false"><span class="ms" aria-hidden="true">palette</span></button></div>
-    <div class="lang" role="group" aria-label="Language">
-      <button type="button" data-setlang="ru" aria-pressed="true">RU</button>
-      <button type="button" data-setlang="en" aria-pressed="false">EN</button>
+  <div class="wrap bar">
+    <a class="brand rip" href="index.html"><img src="icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="features.html" aria-current="page"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
     </div>
   </div>
 </header>
 
 <main class="wrap">
-  <section class="s pagehero reveal">
-    <span class="blob" data-morph="cookie9 circle triangle cookie9" data-dwell="3000"></span><span class="blob two" data-morph="cookie12 burst gem circle" data-dwell="2400"></span>
-    <h1><span data-l="ru">Что работает сейчас</span><span data-l="en">What works today</span></h1>
-    <p class="lede"><span data-l="ru">Рабочий стол, оболочки, учётные записи, браузер с видео, звук, инструменты и ядро, которое запускает программы Linux без изменений.</span><span data-l="en">A desktop, shells, accounts, a browser that plays video, sound, tools, and a kernel that runs Linux programs unmodified.</span></p>
+  <section class="pagehero">
+    <div>
+      <h1 class="display-m split"><span data-l="ru">Что работает сейчас</span><span data-l="en">What works today</span></h1>
+      <p class="lede rise"><span data-l="ru">Рабочий стол, оболочки, учётные записи, браузер с видео, звук, инструменты и ядро, которое запускает программы Linux без изменений.</span><span data-l="en">A desktop, shells, accounts, a browser that plays video, sound, tools, and a kernel that runs Linux programs unmodified.</span></p>
+    </div>
+    <span class="mark" aria-hidden="true"><span data-shape="cookie9 cookie12 cookie7" data-dwell="3800" data-spring="slow"></span><span class="ms">bolt</span></span>
+    <span class="deco c" data-shape="cookie12" aria-hidden="true"></span>
   </section>
 
-  <section class="s reveal">
-    <h2><span data-l="ru">Рабочий стол</span><span data-l="en">Desktop</span></h2>
-    <p class="lede"><span data-l="ru">Zerp 2.0 рисует только окна. Панели, запуск программ и уведомления рисует оболочка. Окна раскладываются плиткой или на бесконечном холсте для каждого рабочего стола (Alt+G).</span><span data-l="en">Zerp 2.0 draws only windows. Panels, launchers and notices are drawn by the shell. Windows tile, or sit on an infinite canvas per workspace (Alt+G).</span></p>
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Рабочий стол</span><span data-l="en">Desktop</span></h2>
+    <p class="lede reveal"><span data-l="ru">Zerp 2.0 рисует только окна. Панели, запуск программ и уведомления рисует оболочка. Окна раскладываются плиткой или на бесконечном холсте для каждого рабочего стола (Alt+G).</span><span data-l="en">Zerp 2.0 draws only windows. Panels, launchers and notices are drawn by the shell. Windows tile, or sit on an infinite canvas per workspace (Alt+G).</span></p>
+    <div class="list reveal">
     <div class="spec"><div><span data-l="ru">Протоколы</span><span data-l="en">Protocols</span></div><div><span data-l="ru">xdg-shell, layer-shell, linux-dmabuf, глобальные горячие клавиши</span><span data-l="en">xdg-shell, layer-shell, linux-dmabuf, global shortcuts</span></div></div>
     <div class="spec"><div>X11</div><div><span data-l="ru">через Xwayland: <code>xrun xterm</code></span><span data-l="en">via Xwayland: <code>xrun xterm</code></span></div></div>
     <div class="spec"><div>IPC</div><div><span data-l="ru">отвечает на IPC Hyprland, поэтому оболочки для Hyprland могут работать</span><span data-l="en">answers Hyprland's IPC, so Hyprland shells can run</span></div></div>
     <div class="spec"><div><span data-l="ru">Графика</span><span data-l="en">Graphics</span></div><div><span data-l="ru">virtio-gpu с virgl в QEMU; Intel GPU на ноутбуке</span><span data-l="en">virtio-gpu with virgl in QEMU; Intel GPU on the laptop</span></div></div>
     <div class="spec"><div><span data-l="ru">Анимации</span><span data-l="en">Motion</span></div><div><span data-l="ru">появление и исчезновение окон по кривой Hyprland, скруглённые углы, тени, градиентная рамка активного окна</span><span data-l="en">windows animate in and out on Hyprland's curve; rounded corners, shadows, gradient border on the focused window</span></div></div>
+    </div>
   </section>
 
-  <section class="s reveal">
-    <h2><span data-l="ru">Оболочки и вход</span><span data-l="en">Shells and accounts</span></h2>
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Оболочки и вход</span><span data-l="en">Shells and accounts</span></h2>
+    <div class="list reveal">
     <div class="spec"><div>xvlet</div><div><span data-l="ru">панель, док, запуск, дашборд, быстрые настройки, уведомления, обои с динамическими цветами, виджеты, экран блокировки. Исходники: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span><span data-l="en">bar, dock, launcher, dashboard, quick settings, notifications, wallpapers with dynamic colours, widgets, lock screen. Source: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span></div></div>
     <div class="spec"><div>Caelestia</div><div><span data-l="ru">Linux-оболочка, портированная на WynlandOS; работает на Zerp</span><span data-l="en">Linux shell ported to WynlandOS; runs on Zerp</span></div></div>
     <div class="spec"><div>wynlogin</div><div><span data-l="ru">вход в систему: настоящие учётные записи в <code>/etc/passwd</code>, хеши yescrypt, скины в <code>/etc/wynland/login.conf</code></span><span data-l="en">login: real accounts in <code>/etc/passwd</code>, yescrypt hashes, skins in <code>/etc/wynland/login.conf</code></span></div></div>
     <div class="spec"><div>ary</div><div><span data-l="ru">члены группы <code>wheel</code> становятся root по своему паролю; экраны блокировки проверяют его через <code>chkpwd</code></span><span data-l="en">members of the <code>wheel</code> group become root with their own password; lock screens check it with <code>chkpwd</code></span></div></div>
+    </div>
   </section>
 
-  <section class="s reveal">
-    <h2><span data-l="ru">Браузер, звук, инструменты</span><span data-l="en">Browser, sound, tools</span></h2>
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Браузер, звук, инструменты</span><span data-l="en">Browser, sound, tools</span></h2>
+    <div class="list reveal">
     <div class="spec"><div><span data-l="ru">Браузер</span><span data-l="en">Browser</span></div><div><span data-l="ru">WPE WebKit 2.54 с JIT JavaScriptCore в оболочке на Qt Quick: вертикальные вкладки, HTTPS, YouTube с видео (H.264 через GStreamer)</span><span data-l="en">WPE WebKit 2.54 with the JavaScriptCore JIT in a Qt Quick shell: vertical tabs, HTTPS, YouTube video (H.264 through GStreamer)</span></div></div>
     <div class="spec"><div><span data-l="ru">Звук</span><span data-l="en">Sound</span></div><div><span data-l="ru">PipeWire 1.6 с WirePlumber и pipewire-pulse на нашем драйвере Intel HD Audio; GStreamer 1.28</span><span data-l="en">PipeWire 1.6 with WirePlumber and pipewire-pulse on our Intel HD Audio driver; GStreamer 1.28</span></div></div>
     <div class="spec"><div><span data-l="ru">Оболочка</span><span data-l="en">Shell</span></div><div><span data-l="ru">fish 4.2 по умолчанию, dash как <code>/bin/sh</code>, GNU coreutils, текстовая консоль <code>wynvt</code></span><span data-l="en">fish 4.2 by default, dash as <code>/bin/sh</code>, GNU coreutils, the <code>wynvt</code> text console</span></div></div>
     <div class="spec"><div><span data-l="ru">Разработка</span><span data-l="en">Development</span></div><div><span data-l="ru">Python 3.14 с pip и venv, Node.js 22 с npm, clang, make, CMake, git, curl, nano</span><span data-l="en">Python 3.14 with pip and venv, Node.js 22 with npm, clang, make, CMake, git, curl, nano</span></div></div>
     <div class="spec"><div>leaf</div><div><span data-l="ru">установка программ из архива Ubuntu с проверкой подписей и контрольных сумм: <code>leaf install htop</code></span><span data-l="en">installs programs from Ubuntu's archive with signatures and checksums verified: <code>leaf install htop</code></span></div></div>
+    </div>
   </section>
 
-  <section class="s reveal">
-    <h2><span data-l="ru">Ядро</span><span data-l="en">Kernel</span></h2>
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Ядро</span><span data-l="en">Kernel</span></h2>
+    <div class="list reveal">
     <div class="spec"><div><span data-l="ru">Загрузка</span><span data-l="en">Boot</span></div><div><span data-l="ru">UEFI через собственный загрузчик, higher-half ядро, SMP на всех ядрах с планировщиком EEVDF</span><span data-l="en">UEFI through our own loader, higher-half kernel, SMP on every core with an EEVDF scheduler</span></div></div>
     <div class="spec"><div><span data-l="ru">Память</span><span data-l="en">Memory</span></div><div><span data-l="ru">demand paging, copy-on-write <code>fork()</code>, общие и файловые <code>mmap</code>, кэш страниц, swap, W^X с исключением для JIT</span><span data-l="en">demand paging, copy-on-write <code>fork()</code>, shared and file-backed <code>mmap</code>, page cache, swap, W^X with an opt-in for JITs</span></div></div>
     <div class="spec"><div><span data-l="ru">Процессы</span><span data-l="en">Processes</span></div><div><span data-l="ru">потоки, futex с наследованием приоритета, сигналы POSIX, группы и сессии, PTY с настоящей дисциплиной линии, <code>/proc</code> для процессов</span><span data-l="en">threads, futexes with priority inheritance, POSIX signals, process groups and sessions, PTYs with a real line discipline, <code>/proc</code> per process</span></div></div>
     <div class="spec"><div><span data-l="ru">Файлы и песочница</span><span data-l="en">Files and sandbox</span></div><div><span data-l="ru">ext2 с кэшем записи. Песочница как у браузеров: seccomp-bpf, capabilities, chroot и пространства имён, поэтому работает bubblewrap из Ubuntu</span><span data-l="en">ext2 with a write-back cache. Browser-style sandboxing: seccomp-bpf, capabilities, chroot and namespaces, so Ubuntu's bubblewrap runs</span></div></div>
     <div class="spec"><div><span data-l="ru">Сеть</span><span data-l="en">Network</span></div><div><span data-l="ru">IPv4, TCP, UDP, DHCP, DNS, Unix-сокеты с передачей fd, <code>epoll</code>, <code>eventfd</code>, <code>timerfd</code>, <code>memfd</code></span><span data-l="en">IPv4, TCP, UDP, DHCP, DNS, Unix sockets with fd passing, <code>epoll</code>, <code>eventfd</code>, <code>timerfd</code>, <code>memfd</code></span></div></div>
     <div class="spec"><div><span data-l="ru">Модули и init</span><span data-l="en">Modules and init</span></div><div><span data-l="ru">загружаемые модули (<code>insmod</code>, <code>rmmod</code>, <code>lsmod</code>); <code>wynrc</code> — init в стиле OpenRC с наблюдением за сервисами</span><span data-l="en">loadable modules (<code>insmod</code>, <code>rmmod</code>, <code>lsmod</code>); <code>wynrc</code> is an OpenRC-style init with supervision</span></div></div>
+    </div>
   </section>
 </main>
 
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
 <footer>
   <div class="wrap">
-    <span class="loader" aria-hidden="true"><i data-morph="softburst pentagon flower circle" data-dwell="700"></i></span>
+    <img src="icon.png" alt="" width="28" height="28">
     <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
-    <a href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-
-<script>
-(function () {
-  var root = document.documentElement;
-  var saved = null;
-  try { saved = localStorage.getItem('wynland-lang'); } catch (e) {}
-  var start = saved || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
-  function setLang(l) {
-    root.setAttribute('data-lang', l);
-    root.lang = l;
-    document.querySelectorAll('[data-setlang]').forEach(function (b) {
-      b.setAttribute('aria-pressed', String(b.getAttribute('data-setlang') === l));
-    });
-    try { localStorage.setItem('wynland-lang', l); } catch (e) {}
-  }
-  document.querySelectorAll('[data-setlang]').forEach(function (b) {
-    b.addEventListener('click', function () { setLang(b.getAttribute('data-setlang')); });
-  });
-  setLang(start);
-})();
-</script>
-<script src="site.js?v=8"></script>
+<script src="site.js?v=9"></script>
 </body>
 </html>
