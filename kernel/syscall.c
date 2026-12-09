@@ -1,4 +1,5 @@
 #include <wynland/types.h>
+#include "sysargs32.h"
 #include <wynland/sched.h>
 #include <wynland/vfs.h>
 #include <wynland/auth.h>
@@ -2515,9 +2516,55 @@ static int64_t kobj_readv(VfsFile *f, uint32_t oflags, const UIoVecW *iov, int i
     return -9;
 }
 
+/* /proc/PID/oom_score_adj and oom_adj, opened for writing: a memfd copy
+   tagged in fields regular files use and these do not (dir_entry_offset:
+   which file, dir_entry_sector: whose) */
+#define OOM_ADJ_TAG     0x0A0D0001u
+#define OOM_ADJ_TAG_OLD 0x0A0D0002u
+
+/* a write to /proc/PID/oom_score_adj (or oom_adj): a decimal number into
+   the process, checked as Linux does -- out of range EINVAL, lowering it
+   below what it was only for root (EACCES) */
+static int64_t oom_adj_write(VfsFile *f, const UIoVecR *iov, int iovcnt) {
+    char b[24];
+    uint32_t n = 0;
+    for (int i = 0; i < iovcnt && n < sizeof(b) - 1; i++) {
+        uint64_t c = iov[i].len < sizeof(b) - 1 - n ? iov[i].len : sizeof(b) - 1 - n;
+        if (c && copy_from_user(b + n, iov[i].base, c) != 0) return -14;   /* EFAULT */
+        n += (uint32_t)c;
+    }
+    int64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) total += (int64_t)iov[i].len;
+    b[n] = 0;
+    uint32_t k = 0;
+    while (b[k] == ' ' || b[k] == '\t') k++;
+    bool neg = false;
+    if (b[k] == '-' || b[k] == '+') neg = b[k++] == '-';
+    if (b[k] < '0' || b[k] > '9') return -22;
+    int64_t v = 0;
+    while (b[k] >= '0' && b[k] <= '9' && v < 100000) v = v * 10 + (b[k++] - '0');
+    while (b[k] == ' ' || b[k] == '\t' || b[k] == '\n') k++;
+    if (b[k]) return -22;
+    if (neg) v = -v;
+    if (f->dir_entry_offset == OOM_ADJ_TAG_OLD) {
+        if (v < -17 || v > 15) return -22;
+        v = v == 15 ? 1000 : v * 1000 / 17;
+        if (v < -1000) v = -1000;
+    } else if (v < -1000 || v > 1000) return -22;
+    Process *t = process_find_by_pid(f->dir_entry_sector);
+    if (!t || t->exited) return -3;                                       /* ESRCH */
+    Process *me = sched_current()->proc;
+    if (v < t->oom_score_adj && me->uid != 0) return -13;                 /* EACCES */
+    t->oom_score_adj = (int16_t)v;
+    f->offset += (uint32_t)total;
+    return total;
+}
+
 static int64_t kobj_writev(VfsFile *f, uint32_t oflags, const UIoVecR *iov, int iovcnt) {
     uint32_t fc = f->node.first_cluster;
     bool nonblock = (oflags & LINUX_O_NONBLOCK) != 0;
+    if (fc == MEMFD_FD && (f->dir_entry_offset == OOM_ADJ_TAG || f->dir_entry_offset == OOM_ADJ_TAG_OLD))
+        return oom_adj_write(f, iov, iovcnt);
     if (fc == USOCK_FD) {
         return usock_send((int)f->current_cluster, iov, iovcnt, NULL, 0, 0, nonblock, NULL, 0);
     }
@@ -2859,6 +2906,12 @@ static int64_t usock_sendmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
                     memcpy(&pfd, ctrl + off + sizeof(ch) + k * sizeof(int), sizeof(int));
                     VfsFile *copy = NULL;
                     int64_t err = 0;
+                    /* an unopened 0-2 is the console all the same: a real
+                       file of it to pass (Wine hands a console program's
+                       stdin/stdout/stderr to its server this way -- EBADF
+                       here and "wine cmd" died: "sendmsg: Bad file
+                       descriptor", while GUI programs ran) */
+                    if (pfd >= 0 && pfd <= 2) std_materialize(proc, (uint64_t)pfd);
                     if (nfds >= USOCK_MAX_MSG_FDS) err = -22;           /* EINVAL (SCM_MAX_FD) */
                     else if (pfd < 0 || pfd >= MAX_OPEN_FILES || !proc->fd_table[pfd]) err = -9; /* EBADF */
                     else if (!(copy = kfile_dup(proc->fd_table[pfd]))) err = -12; /* ENOMEM */
@@ -3293,6 +3346,11 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
             if (seccomp_filter_syscall(num, sa, regs->rip, &sr)) return sr;
         }
     }
+    /* the 32-bit arguments (an fd, flags, a mode, a timeout) cut to their
+       type, as Linux does: the register's upper half is not the caller's
+       (sysargs32.h). After seccomp, which sees the registers as they are,
+       as on Linux. */
+    sysargs32_fix(num, &a1, &a2, &a3, &a4, &a5);
     if (!g_strace_state) strace_config();
     bool tr = g_strace_state == 2 && strace_wants(sched_current()->proc);
     uint64_t tpid = tr ? sched_current()->proc->pid : 0;
@@ -3802,6 +3860,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 436: // SYS_close_range(first, last, flags): glib closes a child's fds with it
             {
+                /* (first, last, flags: unsigned ints -- the low 32 bits, as Linux) */
+                a1 &= 0xFFFFFFFFull; a2 &= 0xFFFFFFFFull; a3 &= 0xFFFFFFFFull;
                 if (a1 > a2) return (uint64_t)-22;                      /* -EINVAL */
                 if (a3 & ~(uint64_t)(2 | 4)) return (uint64_t)-22;      /* only UNSHARE (no-op), CLOEXEC */
                 uint64_t last = a2 < MAX_OPEN_FILES - 1 ? a2 : MAX_OPEN_FILES - 1;
@@ -4449,8 +4509,36 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 pe = user_path_at(num == 82 ? AT_FDCWD_ : (int)a3, un, np);
                 if (pe < 0) return (uint64_t)pe;
                 VfsStat rst, nst;
+                /* (flags is an unsigned int: the register's upper half is not the
+                   caller's -- all 64 bits were checked, and an EINVAL here may
+                   have looped a program that renames to save) */
+                const uint64_t rflags = (num == 316) ? (a5 & 0xFFFFFFFFull) : 0;
+                if ((rflags & 2) && (rflags & 1)) return (uint64_t)-22;   /* EXCHANGE with NOREPLACE: -EINVAL */
+                if (rflags & ~(uint64_t)7) return (uint64_t)-22;
                 if (!vfs_lstat(op, &rst)) return (uint64_t)-2;
                 if (str_compare(op, np) == 0) return 0;
+                /* RENAME_EXCHANGE: the two swap places -- it was taken for a
+                   plain rename, which deleted the other one (Claude Code's
+                   "task output swap refused (tasks dir moved or linked)").
+                   Through a third name: not atomic, but both stay. */
+                if (rflags & 2) {
+                    if (!vfs_lstat(np, &nst)) return (uint64_t)-2;
+                    char tp[MAX_PATH];
+                    int tl = 0;
+                    while (np[tl] && tl < MAX_PATH - 16) { tp[tl] = np[tl]; tl++; }
+                    const char *suf = ".~xchg";
+                    for (int i = 0; suf[i]; i++) tp[tl++] = suf[i];
+                    tp[tl] = 0;
+                    VfsStat tst;
+                    for (char c = 'a'; vfs_lstat(tp, &tst); c++) {
+                        if (c > 'z') return (uint64_t)-17;
+                        tp[tl - 1] = c;
+                    }
+                    if (!vfs_rename(np, tp)) return (uint64_t)-13;
+                    if (!vfs_rename(op, np)) { vfs_rename(tp, np); return (uint64_t)-13; }
+                    if (!vfs_rename(tp, op)) return (uint64_t)-13;
+                    return 0;
+                }
                 if (vfs_lstat(np, &nst)) {
                     if (nst.first_cluster == rst.first_cluster) return 0;  /* hard links of one file */
                     if (nst.is_dir && !rst.is_dir) return (uint64_t)-21;   /* -EISDIR */
@@ -5005,7 +5093,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         child->fd_oflags[i] = parent->fd_oflags[i];
                     }
                 }
-                child->std_closed = parent->std_closed; memcpy(child->cmdline, parent->cmdline, sizeof(child->cmdline)); child->cmdline_len = parent->cmdline_len;
+                child->std_closed = parent->std_closed; child->oom_score_adj = parent->oom_score_adj; memcpy(child->cmdline, parent->cmdline, sizeof(child->cmdline)); child->cmdline_len = parent->cmdline_len;
 
                 /* Heap copy of the parent's exact syscall-entry register
                    state -- the child resumes execution from HERE (same RIP,
@@ -6660,9 +6748,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             f->current_cluster = (uint32_t)mi;
                             fd_table[fd] = f;
                             fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
-                            /* oom_score_adj takes writes (into the copy: dropped) */
+                            /* oom_score_adj / oom_adj take writes: the value goes to
+                               the process (kobj_writev -> oom_adj_write) */
                             bool wr_ok = str_compare(leaf, "oom_score_adj") == 0 || str_compare(leaf, "oom_adj") == 0;
                             fd_oflags[fd] = wr_ok ? (uint32_t)(linux_flags & 3) : LINUX_O_RDONLY;
+                            if (wr_ok) {
+                                f->dir_entry_offset = str_compare(leaf, "oom_adj") == 0 ? OOM_ADJ_TAG_OLD : OOM_ADJ_TAG;
+                                f->dir_entry_sector = (uint32_t)tp->pid;
+                            }
                             return (uint64_t)fd;
                         }
                     }
@@ -7128,7 +7221,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    own readable memory, not a kernel address */
                 if (!user_map_range_ok(old, old_sz ? old_sz : PAGE_SIZE) ||
                     (old_sz && !user_check_read(old, old_sz))) return (uint64_t)-14; /* -EFAULT */
-                if (a4 & ~1ULL) return (uint64_t)-22; /* only MREMAP_MAYMOVE */
+                if ((a4 & 0xFFFFFFFFull) & ~1ULL) return (uint64_t)-22; /* only MREMAP_MAYMOVE (flags: an int) */
                 PageTable *pml4 = vmm_get_current_pml4();
                 /* A memfd's mapping (a Wayland client's wl_shm pool the
                    compositor grows): the same memfd mapped again at the new
@@ -7378,7 +7471,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 282: // SYS_signalfd(fd, mask, sizemask)
         case 289: // SYS_signalfd4(fd, mask, sizemask, flags): SFD_NONBLOCK, SFD_CLOEXEC
             {
-                uint64_t flags = num == 289 ? a4 : 0;
+                uint64_t flags = num == 289 ? (a4 & 0xFFFFFFFFull) : 0;   /* (an int) */
                 if (flags & ~(uint64_t)(04000 | 02000000)) return (uint64_t)-22;
                 if (a3 != 8) return (uint64_t)-22;
                 uint64_t umask;
@@ -8747,7 +8840,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 253: // SYS_inotify_init
         case 294: // SYS_inotify_init1(flags)
             {
-                uint64_t fl = num == 253 ? 0 : a1;
+                uint64_t fl = num == 253 ? 0 : (a1 & 0xFFFFFFFFull);     /* (an int) */
                 if (fl & ~(uint64_t)(04000 | 02000000)) return (uint64_t)-22;
                 int fd = get_free_fd(fd_table);
                 if (fd < 0) return (uint64_t)-24;

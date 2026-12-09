@@ -156,6 +156,9 @@ typedef struct Process {
     char       cmdline[256];         /* argv as /proc/self/cmdline has it ('\0' after each), cut at 256 */
     uint16_t   cmdline_len;
     uint64_t   start_ms;             /* when it was made (ms since boot): /proc/PID/stat's starttime */
+    int16_t    oom_score_adj;        /* /proc/PID/oom_score_adj, -1000..1000: kept,
+                                        inherited, read back (no OOM killer acts
+                                        on it; LTP's library checks it took) */
     uint8_t    std_closed;           /* bit i: fd i (0-2) closed by the process -- free for the
                                         next open/dup, not the console an unopened 0-2 is */
     uint64_t   alarm_at_ms;          /* ITIMER_REAL (alarm, setitimer): when SIGALRM is due, 0 off */

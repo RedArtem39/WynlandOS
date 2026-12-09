@@ -215,12 +215,18 @@ bool procfs_file(Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t
     }
     int nice = 0;   /* (per thread here; main_thread may be gone already) */
 
-    /* the OOM killer's knobs: none here -- 0, and what is written is
-       dropped (Chromium's browser sets its renderers' and complained) */
-    if (same(leaf, "oom_score_adj") || same(leaf, "oom_adj") || same(leaf, "oom_score")) {
-        o_s(&o, "0\n");
-        *len = o.n;
-        return true;
+    /* the OOM killer's knobs: no OOM killer acts on them, but the value
+       written is kept and read back (Chromium sets its renderers'; LTP's
+       library sets -1000 on itself and checks). oom_adj is the old scale
+       (-17..15), oom_score what the killer would weigh (0..2000) */
+    if (same(leaf, "oom_score_adj")) { o_si(&o, p->oom_score_adj); o_c(&o, '\n'); *len = o.n; return true; }
+    if (same(leaf, "oom_adj")) {
+        int a = p->oom_score_adj == 1000 ? 15 : p->oom_score_adj * 17 / 1000;
+        o_si(&o, a); o_c(&o, '\n'); *len = o.n; return true;
+    }
+    if (same(leaf, "oom_score")) {
+        int s = p->oom_score_adj > 0 ? p->oom_score_adj : 0;
+        o_u(&o, (uint64_t)s); o_c(&o, '\n'); *len = o.n; return true;
     }
     if (same(leaf, "cmdline")) {
         uint32_t n = p->cmdline_len < cap ? p->cmdline_len : cap;
