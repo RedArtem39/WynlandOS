@@ -1134,7 +1134,7 @@ static inline uint32_t gop_px(uint32_t v, bool swap)
 static bool simple_swap(uint32_t fmt)
 {
     bool fb_rgba = fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_ABGR8888;
-    return fb_rgba != (g_boot_info->fb_format == PIXEL_FORMAT_RGBA);
+    return fb_rgba != (g_boot_info->fb_format == PIXEL_FORMAT_RGBX);
 }
 
 /* rows [y0, y1), columns [x0, x1) of the scanned-out BO onto the screen;

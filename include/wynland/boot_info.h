@@ -27,9 +27,14 @@ typedef struct PACKED {
 } MemoryRegion;
 
 /* Framebuffer pixel format */
+/* fb_format as the loader writes it (boot/boot.c): 1 when the GOP says
+   PixelBlueGreenRedReserved (bytes B,G,R,x: DRM's XRGB8888, the common
+   one), 0 for PixelRedGreenBlueReserved (R,G,B,x: XBGR8888). (The names
+   here once said the opposite: the firmware framebuffer path showed red
+   and blue swapped on a desktop's NVIDIA GOP.) */
 typedef enum {
-    PIXEL_FORMAT_BGRA = 0,  /* Blue-Green-Red-Alpha (most common) */
-    PIXEL_FORMAT_RGBA = 1,  /* Red-Green-Blue-Alpha */
+    PIXEL_FORMAT_RGBX = 0,
+    PIXEL_FORMAT_BGRX = 1,
 } PixelFormat;
 
 /* Information passed from bootloader to kernel */
