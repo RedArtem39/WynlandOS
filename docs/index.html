@@ -2,11 +2,13 @@
 <title>WynlandOS</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
-<link rel="stylesheet" href="styles.css?v=5">
+<link rel="stylesheet" href="styles.css?v=6">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600&family=Roboto+Flex:wght@400;500;600&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..800&family=Roboto+Flex:wght@400..700&family=JetBrains+Mono:wght@500;600&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..500,1,0&display=swap">
+
+<div class="progress" aria-hidden="true"><i></i></div>
 
 <header class="top">
   <div class="wrap">
@@ -25,42 +27,55 @@
 
 <main>
   <div class="band">
-    <div class="wrap hero">
-      <div>
-        <span class="kicker"><span data-l="ru">x86_64 · написана с нуля</span><span data-l="en">x86_64 · written from scratch</span></span>
-        <h1><span data-l="ru">Операционная система с собственным ядром. Программы Linux запускаются без изменений.</span><span data-l="en">An operating system with its own kernel. Linux programs run on it unmodified.</span></h1>
-        <p class="lead"><span data-l="ru">Свой загрузчик UEFI, своё ядро Canopy, свой init и свой GPU-рабочий стол. Программы из Ubuntu и Debian запускаются без изменений, вместе с glibc.</span><span data-l="en">Its own UEFI bootloader, Canopy kernel, init and GPU desktop. Programs from Ubuntu and Debian run unmodified, glibc and all.</span></p>
-        <div class="btns">
-          <a class="btn solid" href="https://github.com/RedArtem39/WynlandOS"><span data-l="ru">Исходники на GitHub</span><span data-l="en">Source on GitHub</span></a>
-          <a class="btn" href="hardware.html"><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a>
+    <div class="wrap">
+      <div class="hero">
+        <div>
+          <span class="kicker"><span data-l="ru">x86_64 · написана с нуля</span><span data-l="en">x86_64 · written from scratch</span></span>
+          <h1><span data-l="ru">Своё ядро. Программы Linux без изменений.</span><span data-l="en">Its own kernel. Linux programs, unmodified.</span></h1>
+          <p class="lead"><span data-l="ru">Свой загрузчик UEFI, своё ядро Canopy, свой init и свой GPU-рабочий стол. Программы из Ubuntu и Debian запускаются без изменений, вместе с glibc.</span><span data-l="en">Its own UEFI bootloader, Canopy kernel, init and GPU desktop. Programs from Ubuntu and Debian run unmodified, glibc and all.</span></p>
+          <div class="btns">
+            <a class="btn solid" href="https://github.com/RedArtem39/WynlandOS"><span class="ms" aria-hidden="true">arrow_outward</span><span data-l="ru">Исходники на GitHub</span><span data-l="en">Source on GitHub</span></a>
+            <a class="btn" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a>
+          </div>
         </div>
+        <div class="mascot" data-morph="cookie9 sunny cookie12 flower"><img src="mascot.png" alt="WynlandOS mascot: a glossy blue snail" width="1133" height="935"></div>
+        <span class="deco a" data-morph="sunny burst clover"></span>
+        <span class="deco b" data-shape="cookie9"></span>
+        <span class="deco c" data-morph="flower cookie12"></span>
       </div>
-      <figure>
-        <img src="shot2.jpg" alt="xvlet shell on WynlandOS on an ASUS VivoBook" width="1140" height="610">
-        <figcaption><span data-l="ru">Оболочка xvlet на ASUS VivoBook 15 (фото с телефона)</span><span data-l="en">The xvlet shell on an ASUS VivoBook 15 (phone photo)</span></figcaption>
-      </figure>
     </div>
   </div>
 
   <div class="wrap">
-    <section class="s">
+    <div class="ticker reveal" aria-hidden="true"><div>
+      <span class="chip">Canopy</span><span class="chip">x86_64</span><span class="chip">UEFI</span><span class="chip">EEVDF</span><span class="chip">Wayland</span><span class="chip">Zerp 2.0</span><span class="chip">xvlet</span><span class="chip">Qt Quick</span><span class="chip">WebKit</span><span class="chip">PipeWire</span><span class="chip">glibc</span><span class="chip">leaf</span><span class="chip">Canopy</span><span class="chip">x86_64</span><span class="chip">UEFI</span><span class="chip">EEVDF</span><span class="chip">Wayland</span><span class="chip">Zerp 2.0</span><span class="chip">xvlet</span><span class="chip">Qt Quick</span><span class="chip">WebKit</span><span class="chip">PipeWire</span><span class="chip">glibc</span><span class="chip">leaf</span>
+    </div></div>
+
+    <section class="s reveal">
       <h2><span data-l="ru">Ядро Canopy, а не Linux</span><span data-l="en">The Canopy kernel, not Linux</span></h2>
       <p class="lede"><span data-l="ru">Ядро Canopy написано с нуля и понимает системные вызовы Linux x86_64, поэтому готовые программы из Ubuntu и Debian работают без пересборки. Автотесты запускают систему в QEMU, виртуальной машине, и проверяют программы. Загружается и на ноутбуке ASUS с USB-флешки.</span><span data-l="en">The Canopy kernel is written from scratch and understands the Linux x86_64 system calls, so prebuilt programs from Ubuntu and Debian run without rebuilding. Automatic tests run the system in QEMU, a virtual machine, and check the programs. It also boots on an ASUS laptop from a USB stick.</span></p>
       <div class="tiles">
-        <div><h3>Canopy</h3><p><span data-l="ru">Ядро: SMP, планировщик EEVDF, адресные пространства процессов.</span><span data-l="en">Kernel: SMP, EEVDF scheduler, per-process address spaces.</span></p></div>
-        <div><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick. Как Hyprland, рисует только окна.</span><span data-l="en">Tiling Wayland compositor in Qt Quick. Like Hyprland, it draws only windows.</span></p></div>
-        <div><h3><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h3><p><span data-l="ru">xvlet (Material 3 Expressive) и Caelestia, Linux-оболочка, портированная на WynlandOS.</span><span data-l="en">xvlet (Material 3 Expressive) and Caelestia, a Linux shell ported to WynlandOS.</span></p></div>
-        <div><h3>leaf</h3><p><span data-l="ru">Ставит пакеты из архива Ubuntu и проверяет подписи и контрольные суммы: leaf install htop</span><span data-l="en">Installs packages from Ubuntu's archive and checks signatures and checksums: leaf install htop</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="cookie9"><span class="ms" aria-hidden="true">deployed_code</span></span><h3>Canopy</h3><p><span data-l="ru">Ядро: SMP, планировщик EEVDF, адресные пространства процессов.</span><span data-l="en">Kernel: SMP, EEVDF scheduler, per-process address spaces.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="sunny"><span class="ms" aria-hidden="true">grid_view</span></span><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick. Как Hyprland, рисует только окна.</span><span data-l="en">Tiling Wayland compositor in Qt Quick. Like Hyprland, it draws only windows.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="flower"><span class="ms" aria-hidden="true">palette</span></span><h3><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h3><p><span data-l="ru">xvlet (Material 3 Expressive) и Caelestia, Linux-оболочка, портированная на WynlandOS.</span><span data-l="en">xvlet (Material 3 Expressive) and Caelestia, a Linux shell ported to WynlandOS.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="clover"><span class="ms" aria-hidden="true">package_2</span></span><h3>leaf</h3><p><span data-l="ru">Ставит пакеты из архива Ubuntu и проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">Installs packages from Ubuntu's archive and checks signatures and checksums: <code>leaf install htop</code></span></p></div>
       </div>
     </section>
 
+    <section class="s reveal">
+      <figure class="stage">
+        <img src="shot2.jpg" alt="xvlet shell on WynlandOS on an ASUS VivoBook" width="1140" height="610">
+        <figcaption><span data-l="ru">Оболочка xvlet на ASUS VivoBook 15 (фото с телефона)</span><span data-l="en">The xvlet shell on an ASUS VivoBook 15 (phone photo)</span></figcaption>
+      </figure>
+    </section>
+
     <section class="s">
-      <h2><span data-l="ru">Ноутбук ASUS VivoBook 15</span><span data-l="en">ASUS VivoBook 15</span></h2>
-      <p class="lede"><span data-l="ru">Снимки с ноутбука Intel i3-1115G4. Интернет пока работает только через USB-модем телефона.</span><span data-l="en">Photos from an Intel i3-1115G4 laptop. For now the internet works only through a phone's USB modem.</span></p>
+      <h2 class="reveal"><span data-l="ru">Ноутбук ASUS VivoBook 15</span><span data-l="en">ASUS VivoBook 15</span></h2>
+      <p class="lede reveal"><span data-l="ru">Снимки с ноутбука Intel i3-1115G4. Интернет пока работает только через USB-модем телефона.</span><span data-l="en">Photos from an Intel i3-1115G4 laptop. For now the internet works only through a phone's USB modem.</span></p>
       <div class="shots">
-        <figure><img src="shot1.jpg" alt="Login screen asking to create the first account" loading="lazy"><figcaption><span data-l="ru">Вход: первый аккаунт создаётся при загрузке</span><span data-l="en">Login: the first account is created on boot</span></figcaption></figure>
-        <figure><img src="shot3.jpg" alt="System monitor with CPU, memory and disk gauges" loading="lazy"><figcaption><span data-l="ru">Системный монитор</span><span data-l="en">System monitor</span></figcaption></figure>
-        <figure><img src="shot4.jpg" alt="Quick settings panel" loading="lazy"><figcaption><span data-l="ru">Быстрые настройки и уведомления</span><span data-l="en">Quick settings and notifications</span></figcaption></figure>
+        <figure class="reveal"><img src="shot1.jpg" alt="Login screen asking to create the first account" loading="lazy"><figcaption><span data-l="ru">Вход: первый аккаунт создаётся при загрузке</span><span data-l="en">Login: the first account is created on boot</span></figcaption></figure>
+        <figure class="reveal"><img src="shot3.jpg" alt="System monitor with CPU, memory and disk gauges" loading="lazy"><figcaption><span data-l="ru">Системный монитор</span><span data-l="en">System monitor</span></figcaption></figure>
+        <figure class="reveal"><img src="shot4.jpg" alt="Quick settings panel" loading="lazy"><figcaption><span data-l="ru">Быстрые настройки и уведомления</span><span data-l="en">Quick settings and notifications</span></figcaption></figure>
       </div>
     </section>
   </div>
@@ -93,3 +108,4 @@
   setLang(start);
 })();
 </script>
+<script src="site.js?v=6"></script>
