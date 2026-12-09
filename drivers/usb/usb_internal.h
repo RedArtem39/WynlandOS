@@ -8,9 +8,11 @@
 #include <wynland/spinlock.h>
 
 #define USB_TRBS        256u
-#define USB_MAX_SLOTS   8u
-#define USB_MAX_DEVS    8u
-#define USB_MAX_PORTS   16u
+#define USB_MAX_HCS     8u      /* xHCI controllers (a Ryzen desktop has 3-5) */
+#define USB_MAX_SLOTS   32u     /* per controller; slot ids 1..31 */
+#define USB_MAX_DEVS    32u     /* all controllers, hubs included */
+#define USB_MAX_PORTS   32u     /* root ports per controller looked at */
+#define USB_MAX_DEPTH   5u      /* hubs below the root (USB 2.0 11.1.2.1) */
 
 typedef struct {
     uint64_t param;
@@ -25,11 +27,50 @@ typedef struct {
     uint8_t  ccs;
 } UsbRing;
 
+/* one xHCI controller */
+typedef struct UsbHc {
+    int      idx;
+    uint8_t  bus, dev, func;
+    uint16_t vendor, device;
+    volatile uint8_t *mmio, *op, *rt, *db;
+    uint32_t ctx_stride;                     /* 32 or 64 bytes        */
+    bool     ac64;
+    uint32_t max_ports, max_slots;
+    UsbRing  cmd_ring;
+    UsbRing  ev_ring;
+    uint64_t *dcbaa;
+    uint64_t erst_phys;
+    volatile bool     cmd_done;
+    volatile uint8_t  cmd_slot;
+    volatile uint32_t cmd_code;
+    uint8_t  port_major[USB_MAX_PORTS + 1];  /* 2 or 3 (Supported Protocol), 0: unknown */
+    bool     up;
+} UsbHc;
+
 typedef struct UsbDev {
     bool     used;
-    uint8_t  slot, port, speed;
+    UsbHc   *hc;
+    uint8_t  slot, port, speed;              /* port: the ROOT port it is under */
     uint8_t  max_ep;                         /* the highest endpoint id configured */
-    uint8_t  ep0_maxp;
+    uint16_t ep0_maxp;
+    uint16_t vid, pid;
+
+    /* where it sits: on a root port (parent NULL) or a hub's port */
+    struct UsbDev *parent;
+    uint8_t  hub_port;                       /* its port on the parent hub */
+    uint8_t  depth;                          /* hubs above it */
+    uint32_t route;                          /* xHCI route string */
+    uint8_t  tt_slot, tt_port;               /* LS/FS behind a HS hub: its transaction translator */
+
+    /* a hub */
+    bool     is_hub, hub_ss;
+    uint8_t  hub_nports, hub_ttt;
+    uint8_t  hub_ep;                         /* its status-change endpoint id, 0: polled */
+    uint16_t hub_maxp;
+    UsbRing  hub_ring;
+    uint8_t *hub_buf;   uint64_t hub_buf_phys;
+    volatile uint32_t hub_bits;              /* ports that changed (bit n: port n) */
+    volatile bool hub_pending;               /* hub_bits filled, transfer not resubmitted */
 
     UsbRing  ep0;
     uint8_t *ctx;       uint64_t ctx_phys;   /* device context       */
@@ -65,12 +106,6 @@ typedef struct UsbDev {
 extern UsbDev  g_usb_devs[USB_MAX_DEVS];
 extern Spinlock g_usb_lock;
 extern UsbDev *g_usb_storage;
-extern uint32_t g_usb_max_ports;
-
-extern volatile uint8_t *g_usb_op;
-extern volatile uint8_t *g_usb_rt;
-extern volatile uint8_t *g_usb_db;
-extern uint32_t g_usb_ctx_stride;            /* 32 or 64 bytes        */
 
 /* ---- xhci.c ------------------------------------------------------- */
 void *usb_pages(uint32_t count, uint64_t *phys);
@@ -81,11 +116,11 @@ void usb_drain(void);
 
 void usb_ring_init(UsbRing *r, uint64_t phys);
 void usb_ring_push(UsbRing *r, uint64_t param, uint32_t status, uint32_t control);
-void usb_db(uint8_t slot, uint32_t target, uint32_t value);
-void usb_enqueue(UsbRing *r, uint64_t param, uint32_t status, uint32_t control,
-                 uint8_t slot, uint32_t target);
+void usb_db(UsbDev *d, uint32_t target);
+void usb_enqueue(UsbDev *d, UsbRing *r, uint64_t param, uint32_t status, uint32_t control,
+                 uint32_t target);
 
-uint32_t usb_cmd(uint32_t type, uint32_t slot, uint64_t ptr, uint32_t *out_slot);
+uint32_t usb_cmd(UsbHc *hc, uint32_t type, uint32_t slot, uint64_t ptr, uint32_t *out_slot);
 bool usb_control(UsbDev *d, uint8_t rt, uint8_t req, uint16_t val, uint16_t idx,
                  void *buf, uint16_t len, bool in);
 bool usb_get_desc(UsbDev *d, uint8_t type, uint8_t index, void *buf, uint16_t len);
@@ -110,7 +145,7 @@ typedef struct {
     uint16_t in_maxp, out_maxp;
 } UsbNetInfo;
 bool usb_net_setup(UsbDev *d, const UsbNetInfo *ni);
-bool usb_net_event(uint8_t slot, uint8_t ep, uint32_t code, uint32_t resid);
+bool usb_net_event(UsbDev *d, uint8_t ep, uint32_t code, uint32_t resid);
 void usb_net_gone(UsbDev *d);
 
 /* ---- usb_storage.c ------------------------------------------------ */

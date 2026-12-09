@@ -67,9 +67,9 @@ static void rx_submit(uint32_t i)
 }
 
 /* a transfer event of ours (drain_locked, the USB lock held) */
-bool usb_net_event(uint8_t slot, uint8_t ep, uint32_t code, uint32_t resid)
+bool usb_net_event(UsbDev *d, uint8_t ep, uint32_t code, uint32_t resid)
 {
-    if (!g_un.d || slot != g_un.d->slot) return false;
+    if (!g_un.d || d != g_un.d) return false;
     if (ep == g_un.out_id) {
         if (g_un.tx_busy) g_un.tx_busy--;
         return true;
@@ -94,7 +94,7 @@ bool usb_net_event(uint8_t slot, uint8_t ep, uint32_t code, uint32_t resid)
         }
     }
     rx_submit(i);
-    usb_db(g_un.d->slot, g_un.in_id, 0);
+    usb_db(g_un.d, g_un.in_id);
     return true;
 }
 
@@ -137,7 +137,7 @@ bool usb_net_send(const void *data, uint32_t len)
     if (n % maxp == 0) b[n++] = 0;
     g_un.tx_busy++;
     usb_ring_push(&g_un.rout, g_un.tx_phys[i], n, (1u << 10) | (1u << 5));
-    usb_db(g_un.d->slot, g_un.out_id, 0);
+    usb_db(g_un.d, g_un.out_id);
     spin_unlock_irqrestore(&g_usb_lock, fl);
     return true;
 }
@@ -273,7 +273,7 @@ bool usb_net_setup(UsbDev *d, const UsbNetInfo *ni)
     uint64_t fl = spin_lock_irqsave(&g_usb_lock);
     g_un.d = d;
     for (uint32_t i = 0; i < USBNET_RX; i++) rx_submit(i);
-    usb_db(d->slot, g_un.in_id, 0);
+    usb_db(d, g_un.in_id);
     spin_unlock_irqrestore(&g_usb_lock, fl);
     g_up = true;
     usb_log(ni->kind == 1 ? "network: RNDIS (a phone's USB tethering) up" : "network: CDC Ethernet up");

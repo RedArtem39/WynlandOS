@@ -214,7 +214,7 @@ static void hid_resubmit(UsbDev *d)
 {
     usb_ring_push(&d->hid_ring, d->hid_buf_phys, d->hid_maxp,
                   (1u << 10) | (1u << 5));
-    usb_db(d->slot, d->hid_ep, d->hid_ring.enq);
+    usb_db(d, d->hid_ep);
 }
 
 void usb_hid_event(UsbDev *d, uint32_t code, uint32_t resid)
@@ -307,7 +307,7 @@ bool usb_hid_setup(UsbDev *d, uint8_t iface, uint8_t proto, uint8_t ep_addr,
     d->hid_started = true;
 
     /* Submit the first IN transfer; the poll thread drains the report. */
-    usb_enqueue(&d->hid_ring, d->hid_buf_phys, maxp,
-                (1u << 10) | (1u << 5), d->slot, d->hid_ep);
+    usb_enqueue(d, &d->hid_ring, d->hid_buf_phys, maxp,
+                (1u << 10) | (1u << 5), d->hid_ep);
     return true;
 }

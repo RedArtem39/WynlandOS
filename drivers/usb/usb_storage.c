@@ -263,6 +263,12 @@ bool usb_storage_setup(UsbDev *d, uint8_t ep_in_addr, uint8_t ep_out_addr,
     uint8_t out_id = (uint8_t)((ep_out_addr & 0x0F) << 1);
     if (!maxp_in) maxp_in = 64;
     if (!maxp_out) maxp_out = 64;
+    /* one stick is driven: the first found (several controllers and hubs
+       make a second likelier; it would take over the first's buffers) */
+    if (g_ready) {
+        usb_log("a second mass storage device: left alone");
+        return false;
+    }
 
     void *rin = usb_pages(1, &d->st_ring_in.phys);
     void *rout = usb_pages(1, &d->st_ring_out.phys);
