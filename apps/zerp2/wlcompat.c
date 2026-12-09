@@ -13,6 +13,8 @@
  *    wl_seat.release, gets Qt's generated default, which keeps the
  *    resource until the client disconnects (a small leak per release;
  *    clients release once).
+ *    wl_output goes out as version 4 (grim, wf-recorder and the portal
+ *    want 3 and 4).
  *  - wl_resource_create() is interposed: Qt makes data devices, sources and
  *    offers at version 1 whatever the client bound, and a version 3
  *    request on them (wl_data_source.set_actions, wl_data_offer.finish) was
@@ -79,6 +81,11 @@ struct wl_global *wl_global_create(struct wl_display *display, const struct wl_i
     if (!real) real = dlsym(RTLD_NEXT, "wl_global_create");
     if (is(interface, "wl_seat") && version < 5) version = 5;
     else if (is(interface, "wl_data_device_manager") && version < 3) version = 3;
+    /* grim wants wl_output 3, wf-recorder and xdg-desktop-portal-wlr 4:
+       3 adds wl_output.release (it reaches Qt's generated default: the
+       resource kept until the client goes), 4 the name and description
+       events (Qt sends none; the clients do without) */
+    else if (is(interface, "wl_output") && version < 4) version = 4;
     return real(display, interface, version, data, bind);
 }
 

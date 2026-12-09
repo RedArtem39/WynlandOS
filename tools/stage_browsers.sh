@@ -19,7 +19,10 @@ CACHE=${BROWSERS_CACHE:-$HOME/.cache/wynland-browsers}
 ROOT=$CACHE/root
 OUT=$REPO/build
 MAN=$OUT/browsers_manifest.txt
-PKGS="chromium firefox ibus"   # (ibus: the input method GTK programs talk to; zerp2 starts it)
+PKGS="chromium firefox ibus grim slurp wf-recorder xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk"
+# (ibus: the input method GTK programs talk to; zerp2 starts it. grim, slurp,
+# wf-recorder: screenshots and recordings over Zerp's wlr-screencopy; the
+# portals: the same for browsers and OBS, and GTK's file chooser)
 
 # the image's base changes what leaf would pull in: stage again then
 SUM=$( (cat "$BASE" apps/leaf/leaf apps/leaf/shims/sources; echo "$PKGS") | md5sum | cut -d' ' -f1)
@@ -77,6 +80,11 @@ for d, dirs, files in os.walk(root):
         p = os.path.join(d, x)
         r = os.path.join(rel, x)
         if r.startswith(skip):
+            continue
+        # (the manifest splits on spaces: such a name cannot be listed --
+        # OpenAL's "Default HRTF.mhr", wf-recorder's, is only 3D sound data)
+        if any(c.isspace() for c in r):
+            print("  BROWSERS   left out (a space in the name): %s" % r)
             continue
         if os.path.islink(p):
             out.append("S %s %s" % (r, os.readlink(p)))

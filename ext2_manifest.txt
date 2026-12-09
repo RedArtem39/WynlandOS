@@ -134,6 +134,10 @@ F  /usr/share/wynland/qs-smoke/gcc.sh       tests/qs-smoke/gcc.sh
 D /etc/xdg
 D /etc/xdg/fastfetch
 F  /etc/xdg/fastfetch/config.jsonc          rootfs/etc/xdg/fastfetch/config.jsonc
+D /etc/xdg/xdg-desktop-portal
+F  /etc/xdg/xdg-desktop-portal/hyprland-portals.conf rootfs/etc/xdg/xdg-desktop-portal/hyprland-portals.conf
+D /etc/xdg/xdg-desktop-portal-wlr
+F  /etc/xdg/xdg-desktop-portal-wlr/config     rootfs/etc/xdg/xdg-desktop-portal-wlr/config
 
 # ---- staged application regression binaries ----
 # Real musl-static programs exercising distinct syscall mixes; the

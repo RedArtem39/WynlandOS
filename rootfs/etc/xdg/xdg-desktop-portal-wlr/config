@@ -1,0 +1,4 @@
+# WynlandOS: one screen -- shared without a chooser
+[screencast]
+chooser_type=none
+max_fps=30

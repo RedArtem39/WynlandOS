@@ -126,8 +126,10 @@ EOF
 # what SDL2 opens itself (dlopen: ldd does not see it)
 DLOPEN=""
 # (Ubuntu's SDL2 is sdl2-compat: SDL3 underneath, opened at run time)
+# (libpulse-simple: the rest of libpulse0, which leaf then counts as the
+# system's -- wf-recorder links it, and could not start)
 for so in libSDL3.so.0 libwayland-client.so.0 libwayland-egl.so.1 libwayland-cursor.so.0 libxkbcommon.so.0 libdecor-0.so.0 \
-          libEGL.so.1 libGL.so.1 libGLESv2.so.2 libpipewire-0.3.so.0 libpulse.so.0 libasound.so.2; do
+          libEGL.so.1 libGL.so.1 libGLESv2.so.2 libpipewire-0.3.so.0 libpulse.so.0 libpulse-simple.so.0 libasound.so.2; do
     for d in "$LIB" /usr/lib/x86_64-linux-gnu; do
         if [ -e "$d/$so" ]; then DLOPEN="$DLOPEN $d/$so"; break; fi
     done

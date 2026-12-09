@@ -98,6 +98,19 @@ Item {
 
     readonly property real outerRadius: cornerRadius > 0 ? cornerRadius + borderWidth : 0
 
+    // A Wayland client whose buffer has no alpha (XRGB: Wine, most shm
+    // clients): its alpha bytes are not to be read -- but the corner mask
+    // below renders the window into a layer and takes the alpha from there.
+    // Wine's ClearType text leaves 0 in them: the letters came out see-
+    // through (the white border plate showed in them). Such a window gets
+    // its corners capped in the border colour instead, without the layer
+    // (one pass less, too); clients with real alpha keep the mask.
+    // (Qt's isOpaque is the client's opaque region -- Wine sets none --
+    // so the format comes from Zerp: ZClient.xrgb)
+    readonly property bool opaqueBuffer: !!(client && client.wayland &&
+                                             (client.xrgb || (client.shellSurface && client.shellSurface.surface &&
+                                                              client.shellSurface.surface.isOpaque)))
+
     // ---- the shadow (an SDF shader: cheap, no pass of its own)
     RectangularShadow {
         anchors.fill: parent
@@ -153,7 +166,7 @@ Item {
         id: surface
         anchors { fill: parent; margins: tile.flat ? 0 : tile.borderWidth }
         sourceComponent: tile.client && tile.client.wayland ? waylandSurface : zerpSurface
-        layer.enabled: tile.fx && !tile.flat && tile.cornerRadius > 0
+        layer.enabled: tile.fx && !tile.flat && tile.cornerRadius > 0 && !tile.opaqueBuffer
         layer.effect: MultiEffect {
             maskEnabled: true
             maskSource: cornerMask
@@ -197,10 +210,11 @@ Item {
         }
     }
 
-    // without a GPU: corners capped in the border colour (no mask pass)
+    // without a GPU, or an opaque buffer: corners capped in the border
+    // colour (no mask pass)
     Item {
         anchors.fill: surface
-        visible: !tile.fx && !tile.flat && tile.cornerRadius > 0
+        visible: (!tile.fx || tile.opaqueBuffer) && !tile.flat && tile.cornerRadius > 0
         readonly property color edge: tile.active ? tile.accentA : tile.idle
         Corner { width: tile.cornerRadius; height: width; corner: 0; fill: parent.edge; x: 0; y: 0 }
         Corner { width: tile.cornerRadius; height: width; corner: 1; fill: parent.edge; x: parent.width - width; y: 0 }

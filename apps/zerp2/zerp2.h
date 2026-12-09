@@ -44,6 +44,9 @@ class ZClient : public QObject
     Q_PROPERTY(bool fullscreen READ fullscreen WRITE setFullscreen NOTIFY fullscreenChanged)
     /* the client draws with alpha (ZERP_MSG_ALPHA): blended, glass behind */
     Q_PROPERTY(bool alpha READ alpha NOTIFY alphaChanged)
+    /* a Wayland client's shm buffer is XRGB8888: its alpha bytes mean
+       nothing (Wine's GDI leaves 0 under text) and must not be read */
+    Q_PROPERTY(bool xrgb READ xrgb NOTIFY xrgbChanged)
     /* gone, but still drawn a moment (its last frame) while it closes */
     Q_PROPERTY(bool closing READ closing NOTIFY closingChanged)
 public:
@@ -62,6 +65,7 @@ public:
     void setFocused(bool f);
     bool fullscreen() const { return m_fullscreen; }
     bool alpha() const { return m_alpha; }
+    bool xrgb() const { return m_xrgb; }
     bool closing() const { return m_closing; }
     void setClosing() { if (!m_closing) { m_closing = true; emit closingChanged(); } }
     void setFullscreen(bool f);
@@ -102,6 +106,7 @@ signals:
     void focusedChanged();
     void fullscreenChanged();
     void alphaChanged();
+    void xrgbChanged();
     void closingChanged();
     void damaged();
     void fullscreenRequested(ZClient *self, bool on);   // a Wayland client asked
@@ -129,6 +134,7 @@ private:
     QRect m_damage;
     // Wayland
     bool m_wayland = false;
+    bool m_xrgb = false;
     QPointer<QObject> m_xdg;         // QWaylandXdgSurface; gone with the client
     QPointer<QObject> m_top;         // its QWaylandXdgToplevel: a client may destroy it first
     QWaylandXdgToplevel *toplevel() const;

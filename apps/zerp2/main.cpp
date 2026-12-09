@@ -45,6 +45,8 @@
 #include "zlayershell.h"
 #include "zpointer.h"
 #include "zsessionlock.h"
+#include "zscreencopy.h"
+#include "zhover.h"
 #include "zglobalshortcuts.h"
 #include "keybinds.h"
 
@@ -253,6 +255,8 @@ private:
             m_pos = p;
             QMouseEvent mv(QEvent::MouseMove, p, p, Qt::NoButton, m_buttons, m_mods);
             QCoreApplication::sendEvent(m_win, &mv);
+            // the clients' hover: Zerp's own (zhover.h -- Qt Quick delivers none)
+            if (m_buttons == Qt::NoButton) zerpHover(m_win, p);
         }
         const Qt::MouseButtons changed = now ^ m_buttons;
         for (Qt::MouseButton b : { Qt::LeftButton, Qt::RightButton, Qt::MiddleButton }) {
@@ -443,6 +447,14 @@ private:
                 m_srv->run(code == 0x20 ? QStringLiteral("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
                          : code == 0x2E ? QStringLiteral("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
                                         : QStringLiteral("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"));
+            return;
+        }
+        // Print with no binding of its own (an older keybinds.conf): the
+        // screenshot all the same (grim; with Shift a part, slurp's)
+        if (!m_greeter && !locked && e0 && code == 0x37) {
+            if (!release)
+                m_srv->run(m_shift ? QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && R=$(slurp) && grim -g "$R" "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')")
+                                   : QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && grim "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')"));
             return;
         }
         if (release && m_swallow[kid]) { m_swallow[kid] = false; return; }
@@ -769,7 +781,10 @@ int main(int argc, char **argv)
     server.setCompositor(win->findChild<QWaylandCompositor *>());
     // relative motion and pointer locks: games (zpointer.h)
     if (!greeterMode)
-        if (QWaylandCompositor *wc = win->findChild<QWaylandCompositor *>()) new ZPointer(wc);
+        if (QWaylandCompositor *wc = win->findChild<QWaylandCompositor *>()) {
+            new ZPointer(wc);
+            new ZScreencopy(wc, win);    // pictures of the screen: grim, recorders, the portal (zscreencopy.h)
+        }
     InputPump pump(win, &server, greeterMode);
     PopupHoverFilter popupHover;
     app.installEventFilter(&popupHover);
@@ -829,6 +844,16 @@ int main(int argc, char **argv)
         if (software) qunsetenv("GBM_ALWAYS_SOFTWARE");
         // shells made for Hyprland (Quickshell's) talk to us as to it
         new HyprIpc(&server, outputName, scr, &app);
+        // the session bus came up before us (wynlogin): what it starts on
+        // demand -- the portals' backends -- would not know where the
+        // display is (xdg-desktop-portal-wlr left at once: no Screenshot,
+        // no ScreenCast). Told now, as Hyprland users do with
+        // dbus-update-activation-environment.
+        server.run(QStringLiteral("dbus-send --session --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus "
+                                  "org.freedesktop.DBus.UpdateActivationEnvironment "
+                                  "dict:string:string:WAYLAND_DISPLAY,wayland-0,XDG_CURRENT_DESKTOP,") +
+                   QString::fromLocal8Bit(qgetenv("XDG_CURRENT_DESKTOP")) +
+                   QStringLiteral(",QT_QPA_PLATFORM,wayland,XDG_SESSION_TYPE,wayland"));
         server.spawn(QStringLiteral("/usr/bin/term"));   // a terminal to start with
         // The shell: Zerp is the compositor, the bar, the dock and the rest
         // are a shell's (Quickshell: xvlet by default, Caelestia when the

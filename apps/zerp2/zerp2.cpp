@@ -20,9 +20,13 @@
 #include <QtWaylandCompositor/QWaylandKeymap>
 #include <QtWaylandCompositor/QWaylandSeat>
 #include <QtWaylandCompositor/QWaylandSurface>
+#include <QtWaylandCompositor/QWaylandBufferRef>
+#include <QtWaylandCompositor/QWaylandView>
 #include <QtWaylandCompositor/QWaylandXdgSurface>
 #include <QtWaylandCompositor/QWaylandXdgToplevel>
 #include <rhi/qrhi.h>
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
 
 #include <cerrno>
 #include <csignal>
@@ -78,6 +82,32 @@ ZClient::ZClient(int id, QObject *xdgSurface, QObject *parent)
         // the client asks: full screen or back (F11 in a browser, a video)
         connect(top, &QWaylandXdgToplevel::setFullscreen, this, [this] { emit fullscreenRequested(this, true); });
         connect(top, &QWaylandXdgToplevel::unsetFullscreen, this, [this] { emit fullscreenRequested(this, false); });
+    }
+    // the buffer's format, at every frame: XRGB8888 shm (Wine, most shm
+    // clients) -> xrgb. Qt calls a surface opaque only when the client set
+    // an opaque region (Wine sets none), so its alpha bytes were read: the
+    // corner mask's layer took Wine's 0s under ClearType text and the
+    // letters came out white.
+    if (QWaylandSurface *surf = xdg ? xdg->surface() : nullptr) {
+        QPointer<QWaylandSurface> ps(surf);
+        auto check = [this, ps] {
+            QWaylandView *v = ps ? ps->primaryView() : nullptr;
+            if (!v) return;
+            const QWaylandBufferRef ref = v->currentBuffer();
+            if (!ref.hasBuffer() || !ref.wl_buffer()) return;
+            bool x = false;
+            if (ref.isSharedMemory())
+                if (struct wl_shm_buffer *shm = wl_shm_buffer_get(ref.wl_buffer()))
+                    x = wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_XRGB8888;
+            if (x != m_xrgb) { m_xrgb = x; emit xrgbChanged(); }
+        };
+        // at redraw the view may still hold the frame before (it takes the
+        // new one when the scene renders): once more a moment later -- a
+        // window that draws once (a dialog) has no next frame to wait for
+        connect(surf, &QWaylandSurface::redraw, this, [this, check] {
+            check();
+            QTimer::singleShot(100, this, check);
+        });
     }
 }
 

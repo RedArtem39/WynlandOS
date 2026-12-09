@@ -2,6 +2,7 @@
 #include "hypripc.h"
 #include "zglobalshortcuts.h"
 #include "zerp2.h"
+#include "zhover.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
@@ -12,6 +13,16 @@
 #include <QtNetwork/QLocalSocket>
 #include <QtGui/QImage>
 #include <QtQuick/QQuickWindow>
+#include <QtGui/QMouseEvent>
+#include <QtQuick/QQuickItem>
+#include <QtWaylandCompositor/QWaylandQuickItem>
+#include <qpa/qwindowsysteminterface.h>
+#include <functional>
+#include <QtWaylandCompositor/QWaylandClient>
+#include <QtWaylandCompositor/QWaylandCompositor>
+#include <QtWaylandCompositor/QWaylandSeat>
+#include <QtWaylandCompositor/QWaylandSurface>
+#include <QtWaylandCompositor/QWaylandView>
 
 #include <algorithm>
 #include <cstdio>
@@ -372,7 +383,107 @@ QByteArray HyprIpc::dispatch(const QByteArray &line)
     if (d == "zsnap") {
         const QString f = QString::fromUtf8(arg.trimmed());
         if (!s_window || f.isEmpty()) return "no window";
-        return s_window->grabWindow().save(f, "PNG") ? "ok" : "not saved";
+        // the screen's plane is XRGB: alpha bytes left in the scene (an
+        // XRGB client drawn unblended) are not shown, so not saved either
+        QImage g = s_window->grabWindow();
+        if (g.format() == QImage::Format_RGBA8888_Premultiplied || g.format() == QImage::Format_RGBA8888)
+            g.reinterpretAsFormat(QImage::Format_RGBX8888);
+        else if (g.format() == QImage::Format_ARGB32_Premultiplied || g.format() == QImage::Format_ARGB32)
+            g.reinterpretAsFormat(QImage::Format_RGB32);
+        return g.save(f, "PNG") ? "ok" : "not saved";
+    }
+    // movecursor X Y (Hyprland's): the pointer there, as the mouse moves it
+    // (a MouseMove with no buttons into the scene); the answer says which
+    // client the seat's pointer is now over -- tests check hover with it
+    // (debugging hover) zexp X Y CLASS what: to every visible item under
+    // X,Y whose class name holds CLASS -- hoveroff / hoveron / disable / enable
+    // (debugging hover) zmove X Y qpa|direct: the pointer moved through the
+    // platform (QWindowSystemInterface, as a QPA plugin's mouse) -- or the
+    // seat told directly about the window item under X,Y (no Qt Quick)
+    if (d == "zmove") {
+        const QList<QByteArray> a = arg.simplified().split(' ');
+        if (!s_window || a.size() < 3) return "usage: zmove X Y qpa|direct";
+        const QPointF p(a[0].toDouble(), a[1].toDouble());
+        if (a[2] == "qpa") {
+            QWindowSystemInterface::handleMouseEvent(s_window, p, s_window->mapToGlobal(p), Qt::NoButton, Qt::NoButton, QEvent::MouseMove);
+            QWindowSystemInterface::flushWindowSystemEvents();
+        } else {
+            QWaylandQuickItem *hit = nullptr;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *it) {
+                for (QQuickItem *k : it->childItems()) {
+                    if (!k->isVisible()) continue;
+                    if (auto *w = qobject_cast<QWaylandQuickItem *>(k))
+                        if (QByteArray(k->metaObject()->className()).contains("ShellSurfaceItem") && k->contains(k->mapFromScene(p))) hit = w;
+                    walk(k);
+                }
+            };
+            walk(s_window->contentItem());
+            if (!hit || !hit->view()) return "no window item there";
+            QWaylandSeat *seat = hit->compositor()->defaultSeat();
+            seat->sendMouseMoveEvent(hit->view(), hit->mapToSurface(hit->mapFromScene(p)), p);
+        }
+        QByteArray who = "none";
+        if (auto *wc = s_window->findChild<QWaylandCompositor *>())
+            if (QWaylandView *v = wc->defaultSeat()->mouseFocus())
+                if (v->surface() && v->surface()->client())
+                    who = "pid " + QByteArray::number(v->surface()->client()->processId());
+        return "ok, the pointer over: " + who;
+    }
+    if (d == "zexp") {
+        const QList<QByteArray> a = arg.simplified().split(' ');
+        if (!s_window || a.size() < 4) return "usage: zexp X Y CLASS hoveroff|hoveron|disable|enable";
+        const QPointF p(a[0].toDouble(), a[1].toDouble());
+        int n = 0;
+        std::function<void(QQuickItem *)> walk = [&](QQuickItem *it) {
+            for (QQuickItem *k : it->childItems()) {
+                if (!k->isVisible()) continue;
+                if (k->contains(k->mapFromScene(p)) && QByteArray(k->metaObject()->className()).contains(a[2])) {
+                    if (a[3] == "hoveroff") k->setAcceptHoverEvents(false);
+                    else if (a[3] == "hoveron") k->setAcceptHoverEvents(true);
+                    else if (a[3] == "disable") k->setEnabled(false);
+                    else if (a[3] == "enable") k->setEnabled(true);
+                    n++;
+                }
+                walk(k);
+            }
+        };
+        walk(s_window->contentItem());
+        return "zexp: " + QByteArray::number(n) + " items";
+    }
+    if (d == "movecursor") {
+        const QList<QByteArray> xy = arg.simplified().split(' ');
+        if (!s_window || xy.size() < 2) return "usage: movecursor X Y";
+        const QPointF p(xy[0].toDouble(), xy[1].toDouble());
+        QMouseEvent mv(QEvent::MouseMove, p, p, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(s_window, &mv);
+        zerpHover(s_window, p);
+        QByteArray who = "none";
+        if (auto *wc = s_window->findChild<QWaylandCompositor *>())
+            if (QWaylandSeat *seat = wc->defaultSeat())
+                if (QWaylandView *v = seat->mouseFocus())
+                    if (v->surface() && v->surface()->client())
+                        who = "pid " + QByteArray::number(v->surface()->client()->processId());
+        // (and every item under it, top first: which take hover)
+        QByteArray items;
+        std::function<void(QQuickItem *, int)> walk = [&](QQuickItem *it, int depth) {
+            QList<QQuickItem *> kids = it->childItems();
+            std::stable_sort(kids.begin(), kids.end(), [](QQuickItem *a, QQuickItem *b) { return a->z() > b->z(); });
+            std::reverse(kids.begin(), kids.end());
+            for (int i = int(kids.size()) - 1; i >= 0; i--) {
+                QQuickItem *k = kids[i];
+                if (!k->isVisible()) continue;
+                const QPointF lp = k->mapFromScene(p);
+                const bool in = k->contains(lp);
+                if (in && (k->acceptHoverEvents() || k->acceptedMouseButtons()))
+                        items += "\n    " + QByteArray(depth, ' ') + k->metaObject()->className() +
+                                 (k->objectName().isEmpty() ? QByteArray() : " " + k->objectName().toUtf8()) +
+                                 " hover=" + (k->acceptHoverEvents() ? "1" : "0") + " buttons=" + QByteArray::number(int(k->acceptedMouseButtons())) +
+                                 " enabled=" + (k->isEnabled() ? "1" : "0") + " z=" + QByteArray::number(k->z());
+                if (in || !k->clip()) walk(k, depth + 1);
+            }
+        };
+        walk(s_window->contentItem(), 0);
+        return "ok, the pointer over: " + who + items;
     }
     if (d == "exit") { m_srv->logout(); return "ok"; }
     // WynlandOS's own: the session again (resolution(1) after a new mode);
