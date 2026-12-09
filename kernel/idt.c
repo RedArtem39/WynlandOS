@@ -359,6 +359,25 @@ static void exception_handler_main(InterruptRegisters *regs)
 
     if (uaccess_fault_fixup(regs)) return;   /* a lock-free copy: -EFAULT */
 
+    if ((regs->cs & 0x03) == 3) {
+        /* int $0x80, a 32-bit syscall: none here -- -ENOSYS, as from a
+           kernel without IA32 emulation, not a #GP that kills. (Wine asks
+           for a 32-bit TLS selector this way, for WoW64, and does without.) */
+        if (regs->int_no == 13 && regs->err_code == ((0x80 << 3) | 2)) {
+            extern int copy_from_user(void *dst, const void *src, uint64_t n);
+            uint8_t ins[2];
+            if (copy_from_user(ins, (const void *)(uintptr_t)regs->rip, 2) == 0 &&
+                ins[0] == 0xCD && ins[1] == 0x80) {
+                regs->rax = (uint64_t)-38;
+                regs->rip += 2;
+                return;
+            }
+        }
+        /* the process's handler for the signal this fault means */
+        extern bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2);
+        if (signal_deliver_fault(regs, pf_cr2)) return;
+    }
+
     /* Check if the exception happened in user mode (Ring 3) */
     if ((regs->cs & 0x03) == 3) {
         serial_write_string("\r\n======================================\r\n");

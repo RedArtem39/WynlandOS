@@ -78,6 +78,10 @@ typedef struct Thread {
     uint64_t alt_sp, alt_size; /* sigaltstack(): the signal stack (size 0: none) */
     uint64_t sig_saved_mask;  /* rt_sigsuspend(): the mask to go back to ... */
     bool sig_restore_mask;    /* ... once the signal it waited for is handled */
+    bool sig_iret;            /* rt_sigreturn put back a whole context (RCX and R11
+                                 too: a fault's, or one a handler rewrote): the
+                                 syscall leaves by iretq, not sysret */
+    uint64_t sig_rcx;         /* ... and the RCX that goes with it */
     /* Two FPU register images (x87/SSE/AVX: XSAVE, or FXSAVE on a CPU
        without it; FPU_AREA_MAX bytes, 64-byte aligned via the accessors
        below). Kernel C code uses SSE too (it is NOT built

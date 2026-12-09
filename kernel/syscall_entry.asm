@@ -3,6 +3,7 @@ extern syscall_dispatcher
 extern signal_deliver_check
 extern syscall_lock
 extern bkl_release_mine
+extern signal_take_iret
 %include "fpu.inc"
 %include "percpu.inc"
 
@@ -100,6 +101,18 @@ syscall_entry:
     ; CPL 0) -- corrupting live user data. sysret reloads RFLAGS from R11.
     cli
 
+    ; 3b'. A whole context rt_sigreturn put back (a fault's: RCX and R11
+    ; are live there, sysret would overwrite them): out by iretq below.
+    ; R12 says which way (it is popped back from the frame either way);
+    ; the RCX to leave with waits in the core's syscall scratch slot.
+    mov rbx, rax
+    sub rsp, 8
+    call signal_take_iret    ; RAX: 1 = iretq, RDX: its RCX
+    add rsp, 8
+    mov r12, rax
+    mov [gs:CPU_USER_RSP], rdx
+    mov rax, rbx
+
     ; 3c. The kernel lock goes back (before the FPU state: C code may use
     ; SSE), then the user's x87/SSE state (possibly replaced by
     ; rt_sigreturn or reset by execve). RDI is restored from the stack below.
@@ -110,6 +123,9 @@ syscall_entry:
     mov rdi, [gs:CPU_FX_USER]
     FPU_RESTORE rdi
     mov rax, rbx
+
+    test r12, r12
+    jnz .iret_exit
 
     ; 4. Restore all registers
     pop r15
@@ -142,3 +158,32 @@ syscall_entry:
     ; 6. Return to User Mode (Ring 3), with the user's GS base
     swapgs
     o64 sysret
+
+    ; the whole-context way out: an iretq frame built under SyscallRegs,
+    ; every register from it, RCX from the scratch slot
+.iret_exit:
+    mov rcx, rsp
+    push qword 0x1B                  ; SS
+    push qword [rcx + 15*8]          ; RSP
+    mov r11, [rcx + 14*8]
+    and r11, ~0x3000                 ; IOPL 0
+    or r11, 0x200                    ; interrupts on
+    push r11                         ; RFLAGS
+    push qword 0x23                  ; CS
+    push qword [rcx + 13*8]          ; RIP
+    mov r15, [rcx + 0]
+    mov r14, [rcx + 8]
+    mov r13, [rcx + 16]
+    mov r12, [rcx + 24]
+    mov r11, [rcx + 32]
+    mov r10, [rcx + 40]
+    mov r9,  [rcx + 48]
+    mov r8,  [rcx + 56]
+    mov rdx, [rcx + 64]
+    mov rsi, [rcx + 72]
+    mov rdi, [rcx + 80]
+    mov rbx, [rcx + 88]
+    mov rbp, [rcx + 96]
+    mov rcx, [gs:CPU_USER_RSP]
+    swapgs
+    iretq
