@@ -2,7 +2,7 @@
 <title>WynlandOS</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
-<link rel="stylesheet" href="styles.css?v=7">
+<link rel="stylesheet" href="styles.css?v=8">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -32,7 +32,7 @@
     <div class="wrap">
       <div class="hero">
         <div>
-          <span class="kicker"><span class="loader" aria-hidden="true"><i data-morph="softburst pentagon sunny cookie9 circle gem" data-dwell="650"></i></span><span data-l="ru">x86_64 · написана с нуля</span><span data-l="en">x86_64 · written from scratch</span></span>
+          <span class="kicker"><span class="loader" aria-hidden="true"><i data-morph="softburst pentagon flower circle" data-dwell="700"></i></span><span data-l="ru">x86_64 · написана с нуля</span><span data-l="en">x86_64 · written from scratch</span></span>
           <h1><span data-l="ru">Своё ядро. Программы Linux без изменений.</span><span data-l="en">Its own kernel. Linux programs, unmodified.</span></h1>
           <p class="lead"><span data-l="ru">Свой загрузчик UEFI, своё ядро Canopy, свой init и свой GPU-рабочий стол. Программы из Ubuntu и Debian запускаются без изменений, вместе с glibc.</span><span data-l="en">Its own UEFI bootloader, Canopy kernel, init and GPU desktop. Programs from Ubuntu and Debian run unmodified, glibc and all.</span></p>
           <div class="btns">
@@ -40,11 +40,11 @@
             <a class="btn" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a>
           </div>
         </div>
-        <div class="mascot" data-morph="cookie9 sunny cookie12 flower softburst" data-dwell="3000"><img src="mascot.png" alt="WynlandOS mascot: a glossy blue snail" width="1133" height="935"></div>
-        <span class="deco a" data-morph="sunny burst clover pentagon" data-dwell="2200"></span>
-        <span class="deco b" data-morph="cookie9 gem flower" data-dwell="1900"></span>
-        <span class="deco c" data-morph="flower cookie12 softburst" data-dwell="3400"></span>
-        <span class="deco d" data-morph="clover diamond sunny" data-dwell="2600"></span>
+        <div class="mascot" data-morph="cookie9 circle triangle cookie9 sunny" data-dwell="2600"><img src="mascot.png" alt="WynlandOS mascot: a glossy blue snail" width="1133" height="935"></div>
+        <span class="deco a" data-morph="sunny clover circle diamond" data-dwell="2300"></span>
+        <span class="deco b" data-morph="pentagon flower softburst circle" data-dwell="2000"></span>
+        <span class="deco c" data-shape="flower"></span>
+        <span class="deco d" data-morph="clover diamond circle sunny" data-dwell="2700"></span>
       </div>
     </div>
   </div>
@@ -58,10 +58,10 @@
       <h2><span data-l="ru">Ядро Canopy, а не Linux</span><span data-l="en">The Canopy kernel, not Linux</span></h2>
       <p class="lede"><span data-l="ru">Ядро Canopy написано с нуля и понимает системные вызовы Linux x86_64, поэтому готовые программы из Ubuntu и Debian работают без пересборки. Автотесты запускают систему в QEMU, виртуальной машине, и проверяют программы. Загружается и на ноутбуке ASUS с USB-флешки.</span><span data-l="en">The Canopy kernel is written from scratch and understands the Linux x86_64 system calls, so prebuilt programs from Ubuntu and Debian run without rebuilding. Automatic tests run the system in QEMU, a virtual machine, and check the programs. It also boots on an ASUS laptop from a USB stick.</span></p>
       <div class="tiles">
-        <div class="reveal"><span class="badge" data-morph="cookie9 sunny" data-dwell="2500"><span class="ms" aria-hidden="true">deployed_code</span></span><h3>Canopy</h3><p><span data-l="ru">Ядро: SMP, планировщик EEVDF, адресные пространства процессов.</span><span data-l="en">Kernel: SMP, EEVDF scheduler, per-process address spaces.</span></p></div>
-        <div class="reveal"><span class="badge" data-morph="sunny flower" data-dwell="2700"><span class="ms" aria-hidden="true">grid_view</span></span><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick. Как Hyprland, рисует только окна.</span><span data-l="en">Tiling Wayland compositor in Qt Quick. Like Hyprland, it draws only windows.</span></p></div>
-        <div class="reveal"><span class="badge" data-morph="flower clover" data-dwell="2300"><span class="ms" aria-hidden="true">palette</span></span><h3><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h3><p><span data-l="ru">xvlet (Material 3 Expressive) и Caelestia, Linux-оболочка, портированная на WynlandOS.</span><span data-l="en">xvlet (Material 3 Expressive) and Caelestia, a Linux shell ported to WynlandOS.</span></p></div>
-        <div class="reveal"><span class="badge" data-morph="clover pentagon" data-dwell="2900"><span class="ms" aria-hidden="true">package_2</span></span><h3>leaf</h3><p><span data-l="ru">Ставит пакеты из архива Ubuntu и проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">Installs packages from Ubuntu's archive and checks signatures and checksums: <code>leaf install htop</code></span></p></div>
+        <div class="reveal"><span class="badge" data-shape="cookie9"><span class="ms" aria-hidden="true">deployed_code</span></span><h3>Canopy</h3><p><span data-l="ru">Ядро: SMP, планировщик EEVDF, адресные пространства процессов.</span><span data-l="en">Kernel: SMP, EEVDF scheduler, per-process address spaces.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="sunny"><span class="ms" aria-hidden="true">grid_view</span></span><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick. Как Hyprland, рисует только окна.</span><span data-l="en">Tiling Wayland compositor in Qt Quick. Like Hyprland, it draws only windows.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="flower"><span class="ms" aria-hidden="true">palette</span></span><h3><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h3><p><span data-l="ru">xvlet (Material 3 Expressive) и Caelestia, Linux-оболочка, портированная на WynlandOS.</span><span data-l="en">xvlet (Material 3 Expressive) and Caelestia, a Linux shell ported to WynlandOS.</span></p></div>
+        <div class="reveal"><span class="badge" data-shape="clover"><span class="ms" aria-hidden="true">package_2</span></span><h3>leaf</h3><p><span data-l="ru">Ставит пакеты из архива Ubuntu и проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">Installs packages from Ubuntu's archive and checks signatures and checksums: <code>leaf install htop</code></span></p></div>
       </div>
     </section>
 
@@ -83,7 +83,7 @@
 
 <footer>
   <div class="wrap">
-    <span class="loader" aria-hidden="true"><i data-morph="softburst pentagon sunny cookie9 circle gem" data-dwell="650"></i></span>
+    <span class="loader" aria-hidden="true"><i data-morph="softburst pentagon flower circle" data-dwell="700"></i></span>
     <span><span data-l="ru">WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span><span data-l="en">WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span></span>
     <a href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
@@ -109,4 +109,4 @@
   setLang(start);
 })();
 </script>
-<script src="site.js?v=7"></script>
+<script src="site.js?v=8"></script>

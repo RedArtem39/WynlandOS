@@ -5,63 +5,87 @@
 (function () {
   var root = document.documentElement;
   var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var N = 120, TAU = Math.PI * 2;
+  var N = 160, TAU = Math.PI * 2;
 
-  /* ---------- shapes ---------- */
-  function radial(verts) {
-    var r = new Float32Array(N);
+  /* ---------- shapes ----------
+     Each shape is a rounded polygon or star: straight edges, corners rounded by a tangent curve whose cut is
+     clamped to half of the adjacent edges (the same rule as Material's RoundedPolygon). The outline is sampled
+     densely, then ray-cast from the centre into N radii, so any two shapes can be morphed by interpolating
+     their radii, and spun by shifting the sampling angle. */
+  function outline(verts, round) {
+    var n = verts.length, pts = [];
+    for (var i = 0; i < n; i++) {
+      var p = verts[(i + n - 1) % n], v = verts[i], q = verts[(i + 1) % n];
+      var ax = p[0] - v[0], ay = p[1] - v[1], bx = q[0] - v[0], by = q[1] - v[1];
+      var la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+      var ang = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb))));
+      var cut = Math.min(round / Math.tan(ang / 2), la / 2, lb / 2);
+      var p1 = [v[0] + ax / la * cut, v[1] + ay / la * cut], p2 = [v[0] + bx / lb * cut, v[1] + by / lb * cut];
+      for (var k = 0; k <= 14; k++) { var t = k / 14, u = 1 - t; pts.push([u * u * p1[0] + 2 * u * t * v[0] + t * t * p2[0], u * u * p1[1] + 2 * u * t * v[1] + t * t * p2[1]]); }
+    }
+    return pts;
+  }
+  function radial(pts) {
+    var r = new Float32Array(N), m = pts.length;
     for (var j = 0; j < N; j++) {
       var th = (j / N) * TAU, dx = Math.cos(th), dy = Math.sin(th), best = 0;
-      for (var i = 0; i < verts.length; i++) {
-        var a = verts[i], b = verts[(i + 1) % verts.length];
-        var ex = b[0] - a[0], ey = b[1] - a[1], den = dx * ey - dy * ex;
-        if (Math.abs(den) < 1e-9) continue;
+      for (var i = 0; i < m; i++) {
+        var a = pts[i], b = pts[(i + 1) % m], ex = b[0] - a[0], ey = b[1] - a[1], den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-12) continue;
         var s = (a[0] * ey - a[1] * ex) / den, u = (a[0] * dy - a[1] * dx) / den;
-        if (s > 0 && u >= -1e-9 && u <= 1 + 1e-9 && s > best) best = s;
+        if (s > 0 && u >= 0 && u <= 1 && s > best) best = s;
       }
-      r[j] = best || 1;
+      r[j] = best;
     }
+    var mx = 0; for (j = 0; j < N; j++) mx = Math.max(mx, r[j]);
+    for (j = 0; j < N; j++) r[j] /= mx;
     return r;
   }
-  function smooth(r, w, passes) {
-    for (var p = 0; p < passes; p++) {
-      var o = new Float32Array(N);
-      for (var j = 0; j < N; j++) { var s = 0; for (var k = -w; k <= w; k++) s += r[(j + k + N) % N]; o[j] = s / (2 * w + 1); }
-      r = o;
-    }
-    return r;
-  }
-  function norm(r) { var m = 0; for (var j = 0; j < N; j++) m = Math.max(m, r[j]); for (j = 0; j < N; j++) r[j] /= m; return r; }
   function star(n, inner, round, rot) {
     var v = [];
-    for (var i = 0; i < n * 2; i++) { var a = (rot || 0) + i * Math.PI / n, d = i % 2 ? inner : 1; v.push([d * Math.cos(a), d * Math.sin(a)]); }
-    return norm(smooth(radial(v), Math.max(1, Math.round(round * N / n / 2)), 3));
+    for (var i = 0; i < n * 2; i++) { var a = (rot === undefined ? -Math.PI / 2 : rot) + i * Math.PI / n, d = i % 2 ? inner : 1; v.push([d * Math.cos(a), d * Math.sin(a)]); }
+    return radial(outline(v, round));
   }
   function poly(n, round, rot) {
     var v = [];
-    for (var i = 0; i < n; i++) { var a = (rot || 0) + i * TAU / n; v.push([Math.cos(a), Math.sin(a)]); }
-    return norm(smooth(radial(v), Math.max(1, Math.round(round * N / n / 2)), 3));
+    for (var i = 0; i < n; i++) { var a = (rot === undefined ? -Math.PI / 2 : rot) + i * TAU / n; v.push([Math.cos(a), Math.sin(a)]); }
+    return radial(outline(v, round));
+  }
+  /* fully rounded lobes (cookie, flower, clover): corner-cutting turns the star into a smooth spline */
+  function lobes(n, inner, rot) {
+    var v = [], a0 = rot === undefined ? -Math.PI / 2 : rot;
+    for (var i = 0; i < n * 2; i++) { var a = a0 + i * Math.PI / n, d = i % 2 ? inner : 1; v.push([d * Math.cos(a), d * Math.sin(a)]); }
+    for (var it = 0; it < 4; it++) {
+      var o = [];
+      for (i = 0; i < v.length; i++) { var p = v[i], q = v[(i + 1) % v.length]; o.push([.75 * p[0] + .25 * q[0], .75 * p[1] + .25 * q[1]], [.25 * p[0] + .75 * q[0], .25 * p[1] + .75 * q[1]]); }
+      v = o;
+    }
+    return radial(v);
   }
   var SHAPES = {
     circle: (function () { var r = new Float32Array(N); r.fill(1); return r; })(),
-    cookie9: star(9, .8, .9), cookie12: star(12, .86, .9), sunny: star(8, .72, .35), burst: star(12, .66, .2),
-    softburst: star(10, .7, .55), clover: star(4, .46, .9), flower: star(5, .6, .8),
-    pentagon: poly(5, .7, -Math.PI / 2), gem: poly(6, .5, 0), diamond: poly(4, .45, 0), square: poly(4, .6, Math.PI / 4), triangle: poly(3, .8, -Math.PI / 2), arch: star(2, .6, .7)
+    cookie9: lobes(9, .7), cookie12: lobes(12, .76), sunny: star(8, .68, .1), burst: star(12, .72, .1),
+    softburst: lobes(10, .7), clover: lobes(4, .42), flower: lobes(5, .56),
+    pentagon: poly(5, .28), gem: poly(6, .22), diamond: poly(4, .3), square: poly(4, .34, Math.PI / 4), triangle: poly(3, .3)
   };
-  function clip(r) {
-    var p = [];
-    for (var j = 0; j < N; j++) { var th = (j / N) * TAU, v = Math.max(.12, r[j]); p.push((50 + 50 * v * Math.cos(th)).toFixed(1) + '% ' + (50 + 50 * v * Math.sin(th)).toFixed(1) + '%'); }
+  function clip(r, rot) {
+    var p = [], sh = Math.round(((rot || 0) / TAU) * N);
+    for (var j = 0; j < N; j++) {
+      var th = (j / N) * TAU, v = r[((j - sh) % N + N) % N];
+      p.push((50 + 50 * v * Math.cos(th)).toFixed(2) + '% ' + (50 + 50 * v * Math.sin(th)).toFixed(2) + '%');
+    }
     return 'polygon(' + p.join(',') + ')';
   }
+  window.WynShapes = { SHAPES: SHAPES, clip: clip };
   document.querySelectorAll('[data-shape]').forEach(function (el) { el.style.clipPath = clip(SHAPES[el.dataset.shape] || SHAPES.circle); });
 
   /* ---------- spring-driven morphing ---------- */
   var morphs = [];
   document.querySelectorAll('[data-morph]').forEach(function (el) {
     var names = el.dataset.morph.split(' ');
-    var m = { el: el, list: names.map(function (n) { return SHAPES[n] || SHAPES.circle; }), i: 0, from: null, to: null, x: 1, v: 0, t: 0, dwell: +(el.dataset.dwell || 2800), on: true, buf: new Float32Array(N) };
+    var m = { el: el, list: names.map(function (n) { return SHAPES[n] || SHAPES.circle; }), i: 0, x: 1, v: 0, t: 0, rot: 0, spin: +(el.dataset.spin || 0), dwell: +(el.dataset.dwell || 2600), on: true, buf: new Float32Array(N) };
     m.from = m.to = m.list[0]; m.buf.set(m.list[0]);
-    el.style.clipPath = clip(m.list[0]);
+    el.style.clipPath = clip(m.buf);
     morphs.push(m);
   });
   if (morphs.length && !still) {
@@ -69,21 +93,22 @@
       var vis = new IntersectionObserver(function (es) { es.forEach(function (e) { morphs.forEach(function (m) { if (m.el === e.target) m.on = e.isIntersecting; }); }); });
       morphs.forEach(function (m) { vis.observe(m.el); });
     }
-    var last = performance.now(), K = 150, C = 11; /* underdamped: overshoots like the Expressive spatial spring */
+    var last = performance.now(), K = 190, C = 15; /* a little under critical damping: one soft overshoot */
     (function frame(now) {
-      var dt = Math.min(.034, (now - last) / 1000); last = now;
-      morphs.forEach(function (m, idx) {
+      var dt = Math.min(.033, (now - last) / 1000); last = now;
+      morphs.forEach(function (m) {
         if (!m.on) return;
+        var dirty = false;
         m.t += dt * 1000;
-        if (m.t > m.dwell + idx * 37 % 400) {
-          m.t = 0; m.from = m.buf.slice(); m.i = (m.i + 1) % m.list.length; m.to = m.list[m.i]; m.x = 0; m.v = 0;
-          if (m.el.dataset.first !== 'done') m.el.dataset.first = 'done';
+        if (m.t > m.dwell) { m.t = 0; m.from = m.buf.slice(); m.i = (m.i + 1) % m.list.length; m.to = m.list[m.i]; m.x = 0; m.v = 0; }
+        if (m.x !== 1 || m.v !== 0) {
+          for (var s = 0; s < 4; s++) { var a = -K * (m.x - 1) - C * m.v; m.v += a * dt / 4; m.x += m.v * dt / 4; }
+          if (Math.abs(m.x - 1) < .0006 && Math.abs(m.v) < .003) { m.x = 1; m.v = 0; }
+          for (var j = 0; j < N; j++) m.buf[j] = Math.min(1.04, m.from[j] + (m.to[j] - m.from[j]) * m.x);
+          dirty = true;
         }
-        if (m.x === 1 && m.v === 0) return;
-        for (var s = 0; s < 3; s++) { var a = -K * (m.x - 1) - C * m.v; m.v += a * dt / 3; m.x += m.v * dt / 3; }
-        if (Math.abs(m.x - 1) < .0008 && Math.abs(m.v) < .002) { m.x = 1; m.v = 0; }
-        for (var j = 0; j < N; j++) m.buf[j] = m.from[j] + (m.to[j] - m.from[j]) * m.x;
-        m.el.style.clipPath = clip(m.buf);
+        if (m.spin) { m.rot = (m.rot + dt * m.spin) % TAU; dirty = true; }
+        if (dirty) m.el.style.clipPath = clip(m.buf, m.rot);
       });
       requestAnimationFrame(frame);
     })(last);
