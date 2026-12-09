@@ -1,22 +1,22 @@
-/* WynlandOS site v4: Material 3 Expressive. Tonal colour roles from one seed (#2456E0), big rounded shapes, pill controls, springy motion. */
+/* WynlandOS site v4: Material 3 Expressive. Tonal colour roles taken from the spiral logo (#062EA8, #185FE7, #5DC6F9), big rounded shapes, pill controls, springy motion. */
 :root {
   color-scheme: light dark;
-  --surface: #faf8ff;
-  --on-surface: #1a1b21;
-  --on-surface-variant: #45464f;
-  --outline: #757680;
-  --outline-variant: #c5c6d0;
-  --sc-low: #f3f3fa;
-  --sc: #edecf4;
-  --sc-high: #e7e7ee;
-  --primary: #3a5bc7;
+  --surface: #f8f9ff;
+  --on-surface: #181c24;
+  --on-surface-variant: #424857;
+  --outline: #727889;
+  --outline-variant: #c3cadb;
+  --sc-low: #eff3fd;
+  --sc: #e9eef9;
+  --sc-high: #e3e8f4;
+  --primary: #185fe7;
   --on-primary: #ffffff;
-  --primary-container: #dce1ff;
-  --on-primary-container: #00164e;
-  --secondary-container: #dee1f9;
-  --on-secondary-container: #171b2c;
-  --tertiary-container: #fbd7fc;
-  --on-tertiary-container: #2a122e;
+  --primary-container: #d9e5ff;
+  --on-primary-container: #001a5c;
+  --secondary-container: #dde3ff;
+  --on-secondary-container: #0a1a5e;
+  --tertiary-container: #b9e6ff;
+  --on-tertiary-container: #00263a;
   --code-bg: #1a1b21;
   --code-ink: #e3e1e9;
   --sans: "Google Sans Flex", "Google Sans", "Roboto Flex", "Roboto", system-ui, sans-serif;
@@ -27,22 +27,22 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --surface: #121318;
-    --on-surface: #e3e1e9;
-    --on-surface-variant: #c5c6d0;
-    --outline: #8f909a;
-    --outline-variant: #45464f;
-    --sc-low: #1a1b21;
-    --sc: #1e1f25;
-    --sc-high: #292a2f;
-    --primary: #b7c4ff;
-    --on-primary: #002683;
-    --primary-container: #1e3a9a;
-    --on-primary-container: #dce1ff;
-    --secondary-container: #41465b;
-    --on-secondary-container: #dee1f9;
-    --tertiary-container: #573e5c;
-    --on-tertiary-container: #fbd7fc;
+    --surface: #0e1320;
+    --on-surface: #e1e5f2;
+    --on-surface-variant: #c2c8da;
+    --outline: #8c92a5;
+    --outline-variant: #434a5c;
+    --sc-low: #151a27;
+    --sc: #1a2030;
+    --sc-high: #252b3b;
+    --primary: #a9c7ff;
+    --on-primary: #002e6d;
+    --primary-container: #0b3fb5;
+    --on-primary-container: #d9e5ff;
+    --secondary-container: #2a3a7a;
+    --on-secondary-container: #dde3ff;
+    --tertiary-container: #0b4f73;
+    --on-tertiary-container: #c8ebff;
     --code-bg: #0c0d12;
   }
 }
@@ -79,10 +79,10 @@ pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
 
 /* hero */
 .band { padding-block: 16px 8px; }
-.hero { position: relative; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 36px; align-items: center; padding: clamp(24px, 4vw, 52px); background: var(--primary-container); color: var(--on-primary-container); border-radius: 48px 48px 48px 120px; isolation: isolate; }
-.hero::before, .hero::after { content: ""; position: absolute; z-index: -1; background: color-mix(in srgb, var(--primary) 22%, transparent); }
-.hero::before { width: 340px; height: 340px; right: -90px; top: -110px; border-radius: 42% 58% 63% 37% / 41% 44% 56% 59%; animation: morph 14s ease-in-out infinite alternate; }
-.hero::after { width: 190px; height: 190px; left: -60px; bottom: -70px; border-radius: 50%; background: color-mix(in srgb, var(--tertiary-container) 70%, transparent); }
+.hero { position: relative; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 36px; align-items: center; padding: clamp(24px, 4vw, 52px); background: linear-gradient(135deg, var(--primary-container) 0%, color-mix(in srgb, var(--tertiary-container) 85%, var(--primary-container)) 100%); color: var(--on-primary-container); border-radius: 48px 48px 48px 120px; isolation: isolate; }
+.hero::before, .hero::after { content: ""; position: absolute; z-index: -1; }
+.hero::before { width: 520px; height: 520px; right: -150px; top: -190px; background: url("icon.png") center / contain no-repeat; opacity: .5; animation: spin 80s linear infinite; }
+.hero::after { width: 190px; height: 190px; left: -60px; bottom: -70px; border-radius: 50%; background: color-mix(in srgb, var(--primary) 16%, transparent); }
 .hero .lead { font-size: 17.5px; max-width: 54ch; margin: 18px 0 26px; opacity: .88; }
 .hero h1 { font-size: clamp(1.9rem, 4vw, 3.1rem); }
 .hero figure { margin: 0; border-radius: 32px 32px 32px 88px; overflow: hidden; background: var(--sc); box-shadow: 0 10px 30px color-mix(in srgb, var(--on-primary-container) 18%, transparent); }
@@ -167,7 +167,7 @@ html[data-lang="en"] [data-l="ru"] { display: none !important; }
 
 /* motion: one springy entrance on load, then still. Ends at full opacity. */
 @keyframes rise { from { opacity: 0; transform: translateY(16px) scale(.98); } to { opacity: 1; transform: none; } }
-@keyframes morph { to { border-radius: 63% 37% 41% 59% / 55% 59% 41% 45%; transform: rotate(40deg); } }
+@keyframes spin { to { transform: rotate(360deg); } }
 .hero { animation: rise .6s var(--ease) both; }
 .hero .kicker, .hero h1 { animation: rise .6s .05s var(--spring) both; }
 .hero .lead { animation: rise .6s .12s var(--spring) both; }
