@@ -286,7 +286,8 @@ L=$REPO/apps/leaf
     echo "F /var/lib/leaf/base $OUT/leaf_base.txt"
     echo "F /usr/bin/dpkg $L/shims/dpkg"
     echo "F /usr/bin/update-alternatives $L/shims/update-alternatives"
-    for n in deb-systemd-helper deb-systemd-invoke systemctl invoke-rc.d update-rc.d dpkg-trigger dpkg-maintscript-helper; do
+    echo "F /usr/bin/dpkg-trigger $L/shims/dpkg-trigger"     # (a queue leaf runs the "triggered" postinsts from)
+    for n in deb-systemd-helper deb-systemd-invoke systemctl invoke-rc.d update-rc.d dpkg-maintscript-helper; do
         echo "F /usr/bin/$n $L/shims/noop"
     done
     echo "F /usr/sbin/ldconfig $L/shims/noop"

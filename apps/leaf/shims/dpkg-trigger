@@ -1,0 +1,15 @@
+#!/bin/sh
+# WynlandOS - leaf's dpkg-trigger: a maintainer script asking for a trigger
+# (libwine's postinst: "dpkg-trigger libwine", so that its own postinst runs
+# again as "triggered libwine" -- that run makes /usr/bin/wine, wine64 and
+# the rest through update-alternatives). The name goes into a queue that
+# leaf works through after the packages are configured, as dpkg does.
+Q=/var/lib/leaf/triggers-pending
+for a in "$@"; do
+    case "$a" in
+        --check-supported) exit 0 ;;
+        -*) ;;                                  # --no-await, --await, --by-package...: all the same here
+        *) mkdir -p /var/lib/leaf && printf '%s\n' "$a" >> "$Q" ;;
+    esac
+done
+exit 0

@@ -610,37 +610,63 @@ def resolve(index, state, names, upgrade=False, recommends=True):
 
 # ------------------------------------------------------------------ .deb
 
-def ar_members(path):
+def ar_index(path):
+    """a .deb's members: (name, offset, size) -- nothing read but the headers"""
+    out = []
     with open(path, "rb") as f:
         if f.read(8) != b"!<arch>\n":
             raise ValueError("not a .deb")
         while True:
             hdr = f.read(60)
             if len(hdr) < 60:
-                return
+                return out
             name = hdr[:16].decode().strip().rstrip("/")
             size = int(hdr[48:58].decode().strip())
-            data = f.read(size)
-            if size % 2:
-                f.read(1)
-            yield name, data
+            out.append((name, f.tell(), size))
+            f.seek(size + (size % 2), 1)
 
 
-def open_tar(name, data):
-    if name.endswith(".zst"):
-        import compression.zstd
-        data = compression.zstd.decompress(data)
-        return tarfile.open(fileobj=io.BytesIO(data), mode="r:")
-    return tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+class Window(io.RawIOBase):
+    """size bytes of a file from offset on, read as a file of their own"""
+    def __init__(self, path, offset, size):
+        self.f, self.left = open(path, "rb"), size
+        self.f.seek(offset)
+    def readable(self):
+        return True
+    def readinto(self, b):
+        n = min(len(b), self.left)
+        if n <= 0:
+            return 0
+        got = self.f.readinto(memoryview(b)[:n])
+        self.left -= got
+        return got
+    def close(self):
+        self.f.close()
+        super().close()
+
+
+def open_tar(path, name, offset, size):
+    """a member's tar, read as a stream straight from the .deb: a package of a
+    gigabyte unpacked (libwine) is never held in memory -- it was, twice
+    (the member, then all of it decompressed), and a live system with 3 GB
+    ran out of it mid-install"""
+    w = io.BufferedReader(Window(path, offset, size), 1 << 20)
+    for ext, mode in ((".zst", "r|zst"), (".xz", "r|xz"), (".gz", "r|gz"), (".bz2", "r|bz2")):
+        if name.endswith(ext):
+            if ext == ".zst" and not hasattr(tarfile, "ZstandardError") and "zst" not in getattr(tarfile.TarFile, "OPEN_METH", {}):
+                import compression.zstd               # (a Python whose tarfile knows no zstd)
+                return tarfile.open(fileobj=compression.zstd.ZstdFile(w), mode="r|")
+            return tarfile.open(fileobj=w, mode=mode)
+    return tarfile.open(fileobj=w, mode="r|")
 
 
 def unpack(deb):
     """(control dict, scripts dict, data tarfile)"""
     control, scripts, data = {}, {}, None
-    for name, blob in ar_members(deb):
+    for name, off, size in ar_index(deb):
         if name.startswith("control.tar"):
-            t = open_tar(name, blob)
-            for m in t.getmembers():
+            t = open_tar(deb, name, off, size)
+            for m in t:                            # (a stream: in order, each read as it comes)
                 base = m.name.lstrip("./")
                 if not m.isfile():
                     continue
@@ -650,10 +676,10 @@ def unpack(deb):
                         if line and line[0] not in " \t" and ":" in line:
                             k, _, v = line.partition(":")
                             control[k] = v.strip()
-                elif base in ("preinst", "postinst", "prerm", "postrm", "conffiles"):
+                elif base in ("preinst", "postinst", "prerm", "postrm", "conffiles", "triggers"):
                     scripts[base] = content
         elif name.startswith("data.tar"):
-            data = open_tar(name, blob)
+            data = open_tar(deb, name, off, size)
     return control, scripts, data
 
 
@@ -675,6 +701,49 @@ def run_script(pkg, which, scripts, *args):
              + (r.stderr.strip()[-600:] if r.stderr else ""))
 
 
+TRIGGERS_PENDING = "/var/lib/leaf/triggers-pending"
+
+
+def run_triggers(done, state):
+    """dpkg's explicit triggers, as far as one install goes: a maintainer
+    script's "dpkg-trigger NAME" (the dpkg-trigger shim queues it) runs the
+    postinst, as "triggered NAME...", of every package just installed whose
+    triggers file has an interest in NAME. libwine's makes /usr/bin/wine,
+    wine64, winecfg... this way -- without it, wine-stable found no wine.
+    A path interest fires too when this install put that path in place
+    (libwine's on /usr/bin/wine64-stable, the zlib dlls)."""
+    if ROOT != "/":
+        return
+    placed = set()
+    for r, _s, _o in done:
+        placed.update(state.db.get(r["Package"], {}).get("files", []))
+    first = True
+    for _ in range(4):                       # (a triggered postinst may trigger again)
+        names = []
+        try:
+            names = [l.strip() for l in open(TRIGGERS_PENDING) if l.strip()]
+            os.unlink(TRIGGERS_PENDING)
+        except OSError:
+            pass
+        if first:
+            names += sorted(placed)          # (the paths: once, with the first round)
+            first = False
+        if not names:
+            return
+        for r, scripts, old in done:
+            spec = scripts.get("triggers")
+            if not spec:
+                continue
+            wants = set()
+            for line in spec.decode("utf-8", "replace").splitlines():
+                f = line.split()
+                if len(f) >= 2 and f[0] in ("interest", "interest-await", "interest-noawait"):
+                    wants.add(f[1])
+            hit = sorted(wants.intersection(names))
+            if hit:
+                run_script(r["Package"], "postinst", scripts, "triggered", " ".join(hit))
+
+
 def install_deb(state, rec, path, conffiles_keep=True):
     pkg = rec["Package"]
     control, scripts, data = unpack(path)
@@ -687,7 +756,7 @@ def install_deb(state, rec, path, conffiles_keep=True):
         conffiles = {l.strip() for l in scripts["conffiles"].decode().splitlines() if l.strip().startswith("/")}
     files = []
     dirs = []
-    for m in data.getmembers():
+    for m in data:                         # (a stream from the .deb: each file written as it comes)
         name = m.name if m.name.startswith("./") else "./" + m.name
         if name == "./" or name.startswith(SKIP_PREFIXES):
             continue
@@ -906,6 +975,7 @@ def do_install(index, state, recs, explicit):
         done.append((r, scripts, old))
     for r, scripts, old in done:
         run_script(r["Package"], "postinst", scripts, "configure", *([old["version"]] if old else []))
+    run_triggers(done, state)
     for name in explicit:
         if name in state.db:
             state.db[name]["auto"] = False
