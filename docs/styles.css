@@ -74,17 +74,20 @@ h3, .title-l { font-size: 22px; line-height: 28px; font-weight: 650; margin: 0 0
 .nav a[aria-current="page"] .ms, .nav a:hover .ms { font-variation-settings: "FILL" 1, "wght" 600; }
 
 .actions { display: flex; align-items: center; gap: 6px; position: relative; }
-.icon-btn { width: 48px; height: 48px; border: 0; padding: 0; display: grid; place-items: center; background: transparent; color: var(--md-on-surface-variant); border-radius: var(--r-full); cursor: pointer; transition: border-radius var(--spatial-fast-dur) var(--spatial-fast); }
+.icon-btn { width: 48px; height: 48px; border: 0; padding: 0; display: grid; place-items: center; background: transparent; color: var(--md-on-surface-variant); border-radius: 24px; cursor: pointer; transition: border-radius var(--spatial-fast-dur) var(--spatial-fast); }
 .icon-btn:active, .icon-btn[aria-expanded="true"] { border-radius: var(--r-md); }
 .icon-btn[aria-expanded="true"] { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
 
 /* connected button group (M3 Expressive): inner corners small, the selected button turns round */
 .cgroup { display: inline-flex; gap: 2px; }
 .cgroup button { height: 40px; min-width: 48px; padding: 0 14px; border: 0; cursor: pointer; background: var(--md-surface-container-highest); color: var(--md-on-surface-variant); font-size: 14px; font-weight: 600; border-radius: var(--r-sm); transition: border-radius var(--spatial-fast-dur) var(--spatial-fast), background-color var(--effects-dur) var(--effects), color var(--effects-dur) var(--effects); }
-.cgroup button:first-child { border-radius: var(--r-full) var(--r-sm) var(--r-sm) var(--r-full); }
-.cgroup button:last-child { border-radius: var(--r-sm) var(--r-full) var(--r-full) var(--r-sm); }
-.cgroup button[aria-pressed="true"] { background: var(--md-secondary); color: var(--md-on-secondary); border-radius: var(--r-full); }
+.cgroup button { --full: 20px; }
+.menu .cgroup button { --full: 22px; }
+.cgroup button:first-child { border-radius: var(--full) var(--r-sm) var(--r-sm) var(--full); }
+.cgroup button:last-child { border-radius: var(--r-sm) var(--full) var(--full) var(--r-sm); }
+.cgroup button[aria-pressed="true"] { background: var(--md-secondary); color: var(--md-on-secondary); border-radius: var(--full); }
 .cgroup button:active { border-radius: var(--r-xs); }
+.cgroup button[aria-pressed="true"]:active { border-radius: var(--r-md); }
 
 /* menu */
 .menu { position: absolute; right: 0; top: calc(100% + 10px); width: 300px; padding: 16px; z-index: 40; background: var(--md-surface-container); color: var(--md-on-surface); border-radius: var(--r-lg); box-shadow: var(--elev-2); transform-origin: top right; opacity: 0; transform: scale(.86) translateY(-8px); visibility: hidden; transition: opacity var(--effects-dur) var(--effects), transform var(--spatial-fast-dur) var(--spatial-fast), visibility 0s linear var(--spatial-fast-dur); }
@@ -100,7 +103,7 @@ h3, .title-l { font-size: 22px; line-height: 28px; font-weight: 650; margin: 0 0
 
 /* ---------- buttons ---------- */
 .btns { display: flex; flex-wrap: wrap; gap: 10px; }
-.btn { display: inline-flex; align-items: center; gap: 10px; height: 56px; padding: 0 26px 0 22px; border: 0; border-radius: var(--r-full); font-size: 16px; font-weight: 650; text-decoration: none; cursor: pointer; transition: border-radius var(--spatial-fast-dur) var(--spatial-fast); }
+.btn { display: inline-flex; align-items: center; gap: 10px; height: 56px; padding: 0 26px 0 22px; border: 0; border-radius: 28px; font-size: 16px; font-weight: 650; text-decoration: none; cursor: pointer; transition: border-radius var(--spatial-fast-dur) var(--spatial-fast); }
 .btn:active { border-radius: var(--r-lg); }
 .btn.filled { background: var(--md-primary); color: var(--md-on-primary); }
 .btn.tonal { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
