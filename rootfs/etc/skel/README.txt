@@ -9,12 +9,13 @@ the system belongs to root.
 
 Administrators (the "wheel" group) become root with their own password:
   ary <cmd>     run one command as root
-  ary su        a root shell ('exit' to leave)
+  ary -s        a root shell ('exit' to leave)
+  su            the same with root's own password (first: ary passwd root)
 
 Accounts:
   passwd                    change your password
-  ary useradd -a NAME       a new administrator (without -a: a plain user)
+  useradd -a NAME           a new administrator (without -a: a plain user)
   ary passwd NAME           set someone's password
-  ary userdel -r NAME       remove an account and its home
+  userdel -r NAME           remove an account and its home
 
-Software: ary leaf install NAME (Ubuntu's packages), leaf search WORD.
+Software: leaf install NAME (Ubuntu's packages), leaf search WORD.

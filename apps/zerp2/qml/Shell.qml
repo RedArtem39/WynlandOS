@@ -757,6 +757,7 @@ Window {
     // ---- tiles
     Item {
         id: tiles
+        objectName: "tiles"     // (hypripc.cpp: where a window is on the screen)
         anchors.fill: parent
         z: 1   // over the background and bottom layers
         Repeater {

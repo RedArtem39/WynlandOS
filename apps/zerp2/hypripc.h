@@ -43,6 +43,7 @@ private:
     QByteArray command(QByteArray cmd, bool json);
     QByteArray dispatch(const QByteArray &args);
 
+    QRect onScreen(ZClient *c) const;
     QJsonObject clientJson(ZClient *c) const;
     QJsonObject workspaceJson(int ws) const;
     QJsonObject monitorJson() const;

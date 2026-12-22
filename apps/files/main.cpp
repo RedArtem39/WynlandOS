@@ -83,7 +83,7 @@ bool Fs::fail(const QString &what)
     const int e = errno;
     m_error = what;
     if (e == EACCES || e == EPERM)
-        m_error += QStringLiteral(": permission denied") + (::getuid() ? QStringLiteral(" (ary su in a terminal for root)") : QString());
+        m_error += QStringLiteral(": permission denied") + (::getuid() ? QStringLiteral(" (as root: ary, in a terminal)") : QString());
     else if (e)
         m_error += QStringLiteral(": ") + QString::fromLocal8Bit(strerror(e));
     emit lastErrorChanged();

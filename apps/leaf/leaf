@@ -19,6 +19,9 @@
 #   leaf files PKG               the files of an installed package
 #   leaf owner PATH              which installed package a file is from
 #
+# What changes the system (update, install, remove, upgrade) asks for the
+# administrator's password itself (ary).
+#
 # Sources: Ubuntu's archive first; other repositories (Mozilla's, a PPA)
 # beside it, each with its own key and a priority -- a package another
 # source also has comes from the higher one, whatever its version, so a
@@ -481,9 +484,27 @@ class State:
         os.replace(tmp, DB)
 
 
+# what the system does its own way (wynrc, not systemd): on the base list,
+# so that nothing installs them -- at any version a package asks for
+OWN_WAY = {"systemd", "systemd-sysv", "libpam-systemd", "dbus-user-session", "init-system-helpers"}
+
+
+def base_meets(name, v, op, ver):
+    """does the image's own package meet a dependency it is too old for? Yes,
+    when only Ubuntu's revision is newer (1.16.2-2ubuntu4 for >= or =
+    1.16.2-2ubuntu4.1): the image's packages stay as they were built, and
+    each security update of Ubuntu's otherwise made what needs the updated
+    one impossible to install (all of GTK, 2026-12-09)"""
+    if name in OWN_WAY:
+        return True
+    return op in ("=", ">=") and _split_version(v)[:2] == _split_version(ver)[:2]
+
+
 def dep_met(state, plan, name, op, ver):
     v = plan[name]["Version"] if name in plan else state.version(name)
     if v is not None and (op is None or satisfies(v, op, ver)):
+        return True
+    if v is not None and name not in plan and name not in state.db and base_meets(name, v, op, ver):
         return True
     if state.provided(name, op, ver) or any(
             a[0] == name and prov_ok(a[2], op, ver)
@@ -954,8 +975,15 @@ def sha256_file(path):
 
 
 def need_root():
-    if ROOT == "/" and os.geteuid() != 0:
-        die("this changes the system: run it as root (ary)")
+    """this changes the system: not root, it starts again through ary, which
+    asks for the password -- "leaf install X" is enough, no "ary" before it"""
+    if ROOT != "/" or os.geteuid() == 0:
+        return
+    sys.stdout.flush()
+    try:
+        os.execv("/usr/bin/ary", ["ary", os.path.abspath(__file__)] + sys.argv[1:])
+    except OSError as e:
+        die(f"this changes the system, and ary did not start: {e.strerror}")
 
 
 def do_install(index, state, recs, explicit):

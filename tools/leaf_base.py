@@ -139,6 +139,11 @@ if host_files:
 # them through gnupg -> dirmngr -> adduser).
 OWN = ["base-files", "base-passwd", "passwd", "adduser", "login.defs", "dpkg",
        "init-system-helpers", "systemd", "systemd-sysv"]
+# (and what only ties the session bus and logins to systemd: units and a PAM
+# module. The session bus is wynrc's; leaf takes any version of these as met)
+pkgs["libpam-systemd"] = pkgs["dbus-user-session"] = "0"
+provides["libpam-systemd"] = "default-logind, logind"
+provides["dbus-user-session"] = "default-dbus-session-bus, dbus-session-bus"
 q = subprocess.run(["dpkg-query", "-W", "-f", "${Package} ${Version}\n", *OWN], capture_output=True, text=True)
 for line in q.stdout.splitlines():
     n, v = line.split()

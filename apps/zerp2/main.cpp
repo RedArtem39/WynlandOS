@@ -320,6 +320,13 @@ private:
     }
     bool m_reported = false;
 
+    // a picture of the screen (a part of it: slurp's) with no shell to say so
+    void plainShot(bool part)
+    {
+        m_srv->run(part ? QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && R=$(slurp) && grim -g "$R" "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')")
+                        : QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && grim "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')"));
+    }
+
     // a configured binding's action (Hyprland's dispatchers that mean
     // something here). Globals hear both the press and the release; the
     // rest act on the press.
@@ -327,7 +334,10 @@ private:
     {
         const QString &a = b.args;
         if (b.dispatcher == QLatin1String("global")) {
-            if (ZGlobalShortcuts *g = ZGlobalShortcuts::instance()) g->fire(a, pressed);
+            ZGlobalShortcuts *g = ZGlobalShortcuts::instance();
+            // (a screenshot without the shell that takes it: grim, quietly)
+            if (!(g && g->fire(a, pressed)) && pressed && a.startsWith(QLatin1String("caelestia:screenshot")))
+                plainShot(a != QLatin1String("caelestia:screenshotFull"));
             if (pressed && g_onGlobal) { auto f = std::move(g_onGlobal); g_onGlobal = nullptr; f(); }
             return;
         }
@@ -450,11 +460,12 @@ private:
             return;
         }
         // Print with no binding of its own (an older keybinds.conf): the
-        // screenshot all the same (grim; with Shift a part, slurp's)
+        // screenshot all the same
         if (!m_greeter && !locked && e0 && code == 0x37) {
-            if (!release)
-                m_srv->run(m_shift ? QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && R=$(slurp) && grim -g "$R" "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')")
-                                   : QStringLiteral(R"(sh -c 'mkdir -p "$HOME/Pictures/Screenshots" && grim "$HOME/Pictures/Screenshots/$(date +%Y-%m-%d_%H-%M-%S).png"')"));
+            KeyBinds::Bind b;
+            b.dispatcher = QStringLiteral("global");
+            b.args = m_shift ? QStringLiteral("caelestia:screenshot") : QStringLiteral("caelestia:screenshotFull");
+            run(b, !release);
             return;
         }
         if (release && m_swallow[kid]) { m_swallow[kid] = false; return; }

@@ -3,9 +3,12 @@
 #include "zglobalshortcuts.h"
 #include "zerp2.h"
 #include "zhover.h"
+#include "zclip.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QTimer>
@@ -114,9 +117,20 @@ QList<int> HyprIpc::workspaces() const
     return ws;
 }
 
+// where a window is on the screen now: on the infinite canvas the layout's
+// place (c->geometry()) is seen through the camera
+QRect HyprIpc::onScreen(ZClient *c) const
+{
+    if (QQuickItem *tiles = s_window ? s_window->findChild<QQuickItem *>(QStringLiteral("tiles")) : nullptr)
+        for (QQuickItem *t : tiles->childItems())
+            if (t->property("client").value<QObject *>() == c)
+                return t->mapRectToScene(QRectF(0, 0, t->width(), t->height())).toRect();
+    return c->geometry();
+}
+
 QJsonObject HyprIpc::clientJson(ZClient *c) const
 {
-    const QRect g = c->geometry();
+    const QRect g = c->geometry(), s = onScreen(c);
     const int focusRank = c == m_srv->focused() ? 0 : 1;
     return QJsonObject{
         { "address", address(c) }, { "mapped", true }, { "hidden", c->workspace() != m_srv->workspace() },
@@ -129,6 +143,7 @@ QJsonObject HyprIpc::clientJson(ZClient *c) const
         { "fullscreen", c->fullscreen() ? 2 : 0 }, { "fullscreenClient", c->fullscreen() ? 2 : 0 },
         { "grouped", QJsonArray() }, { "tags", QJsonArray() }, { "swallowing", "0x0" },
         { "focusHistoryID", focusRank }, { "inhibitingIdle", false },
+        { "zscreen", QJsonArray{ s.x(), s.y(), s.width(), s.height() } },   // Zerp's own
         { "xdgTag", "" }, { "xdgDescription", "" }, { "contentType", "none" },
     };
 }
@@ -392,6 +407,22 @@ QByteArray HyprIpc::dispatch(const QByteArray &line)
             g.reinterpretAsFormat(QImage::Format_RGB32);
         return g.save(f, "PNG") ? "ok" : "not saved";
     }
+    // a global shortcut, as its key would fire it (Hyprland's "global")
+    if (d == "global") {
+        ZGlobalShortcuts *g = ZGlobalShortcuts::instance();
+        const QString key = QString::fromUtf8(arg.trimmed());
+        if (!g || !g->fire(key, true)) return "nobody registered it";
+        g->fire(key, false);
+        return "ok";
+    }
+    // WynlandOS's own: a picture file into the clipboard (the compositor
+    // holds it: whoever copied may be gone)
+    if (d == "zcopy") {
+        QFile f(QString::fromUtf8(arg.trimmed()));
+        auto *wc = s_window ? s_window->findChild<QWaylandCompositor *>() : nullptr;
+        if (!wc || QFileInfo(f).size() > 64 * 1024 * 1024 || !f.open(QIODevice::ReadOnly)) return "not copied";
+        return zerpCopy(wc, QStringLiteral("image/png"), f.readAll()) ? "ok" : "not copied";
+    }
     // movecursor X Y (Hyprland's): the pointer there, as the mouse moves it
     // (a MouseMove with no buttons into the scene); the answer says which
     // client the seat's pointer is now over -- tests check hover with it
@@ -492,7 +523,7 @@ QByteArray HyprIpc::dispatch(const QByteArray &line)
         QTimer::singleShot(300, m_srv, [srv = m_srv] { srv->restartSession(); });
         return "ok";
     }
-    // no counterpart in Zerp: special workspaces, floating, pinning, dpms, global shortcuts
+    // no counterpart in Zerp: special workspaces, floating, pinning, dpms
     return "ok";
 }
 

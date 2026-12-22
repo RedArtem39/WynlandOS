@@ -173,6 +173,8 @@ gcc -O2 -fPIC -Wall -c -o "$B/wlcompat.o" apps/zerp2/wlcompat.c
 g++ -std=c++17 -O2 -fPIC -DQT_NO_DEBUG $Z2INC -I$INC/QtWaylandCompositor/$QTVER -I$INC/QtWaylandCompositor/$QTVER/QtWaylandCompositor \
     -I$INC/QtCore/$QTVER -I$INC/QtCore/$QTVER/QtCore -I$INC/QtGui/$QTVER -I$INC/QtGui/$QTVER/QtGui -Iapps/zerp2 \
     -c -o "$B/zhover.o" apps/zerp2/zhover.cpp
+# the clipboard Zerp fills itself (zclip.h): Qt's private data device
+g++ -std=c++17 -O2 -fPIC -DQT_NO_DEBUG $Z2INC -I$INC/QtWaylandCompositor/$QTVER -I$INC/QtWaylandCompositor/$QTVER/QtWaylandCompositor     -I$INC/QtWaylandGlobal -I$INC/QtWaylandGlobal/$QTVER -I$INC/QtWaylandGlobal/$QTVER/QtWaylandGlobal -I$INC/QtCore/$QTVER -I$INC/QtCore/$QTVER/QtCore -I$INC/QtGui/$QTVER -I$INC/QtGui/$QTVER/QtGui -Iapps/zerp2     -c -o "$B/zclip.o" apps/zerp2/zclip.cpp
 # wlcompat's two libwayland-server functions must win over the library's
 # own, for every library that calls them
 g++ -std=c++17 -O2 -fPIC -DQT_NO_DEBUG $Z2INC -Iapps/zerp2 -o "$OUT/zerp2.elf" \
@@ -184,7 +186,7 @@ g++ -std=c++17 -O2 -fPIC -DQT_NO_DEBUG $Z2INC -Iapps/zerp2 -o "$OUT/zerp2.elf" \
     "$B/qwayland-server-pointer-constraints-unstable-v1.cpp" \
     "$B/relative-pointer-unstable-v1-protocol.o" "$B/pointer-constraints-unstable-v1-protocol.o" \
     apps/zerp2/zscreencopy.cpp "$B/qwayland-server-wlr-screencopy-unstable-v1.cpp" "$B/wlr-screencopy-unstable-v1-protocol.o" \
-    "$B/zhover.o" \
+    "$B/zhover.o" "$B/zclip.o" \
     "$B/wlcompat.o" -Wl,--export-dynamic-symbol=wl_global_create -Wl,--export-dynamic-symbol=wl_resource_post_event \
     -Wl,--export-dynamic-symbol=mkstemp -Wl,--export-dynamic-symbol=wl_resource_create \
     "$LIB/libwayland-server.so.0" \

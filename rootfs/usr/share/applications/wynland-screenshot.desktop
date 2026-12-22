@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+Name[ru]=Снимок экрана
+Comment=A picture of the screen, a window or a part of it
+Exec=hyprctl dispatch global caelestia:screenshot
+Icon=applets-screenshooter
+Categories=Utility;
+Keywords=screenshot;снимок;скриншот;

@@ -108,11 +108,15 @@ done
 # identity map is): a PIE main() over libpython3.14.so stands in for it
 gcc -O2 -fPIE -pie -o "$OUT/python3.14" tools/python_launcher.c     "$ROOT/usr/lib/x86_64-linux-gnu/libpython3.14.so.1.0" -Wl,-rpath-link,"$ROOT/usr/lib/x86_64-linux-gnu"
 
-# accounts (apps/accounts): ary, useradd/userdel/passwd, the login
+# accounts (apps/accounts): ary, su, useradd/userdel/passwd, the login
 # manager -- yescrypt passwords through libcrypt, as Ubuntu
-gcc -O2 -Wall -o "$OUT/ary" apps/ary/ary.c apps/accounts/accounts.c -lcrypt
-gcc -O2 -Wall -o "$OUT/acct-tools" apps/accounts/tools.c apps/accounts/accounts.c -lcrypt
-gcc -O2 -Wall -o "$OUT/chkpwd" apps/accounts/chkpwd.c apps/accounts/accounts.c -lcrypt
+# (the setuid ones find their libraries by themselves, in /lib64: the loader
+# takes no LD_LIBRARY_PATH from the caller of such a program)
+SETUID="-Wl,-rpath,/lib64"
+gcc -O2 -Wall -o "$OUT/ary" apps/ary/ary.c apps/accounts/accounts.c -lcrypt $SETUID
+gcc -O2 -Wall -o "$OUT/su" apps/ary/su.c apps/accounts/accounts.c -lcrypt $SETUID
+gcc -O2 -Wall -o "$OUT/acct-tools" apps/accounts/tools.c apps/accounts/accounts.c -lcrypt $SETUID
+gcc -O2 -Wall -o "$OUT/chkpwd" apps/accounts/chkpwd.c apps/accounts/accounts.c -lcrypt $SETUID
 # reboot, poweroff, halt (apps/power)
 gcc -O2 -Wall -o "$OUT/power" apps/power/power.c
 # insmod, rmmod, lsmod (apps/modtools): kernel modules (kernel/module.c)
@@ -140,6 +144,7 @@ BINS=""
     done
     sort -u "$files" | while read -r f; do
         if [ "$f" = /usr/bin/python3.14 ]; then echo "F $f $OUT/python3.14"; continue; fi
+        if [ "$f" = /usr/bin/su ]; then continue; fi    # (util-linux's wants PAM: ours, below)
         echo "F $(plain "$f") $ROOT$f"
     done
     sort -u "$links" | while read -r l t; do
@@ -211,13 +216,15 @@ L=$REPO/apps/leaf
         grep -q "^D $d\$" "$MAN" $OTHER || echo "D $d"
     done
     echo "P /root 0 40700"
-    # accounts: the files (shadow root's only), the programs (ary and
-    # passwd setuid root), the login manager, the greeter's home
+    # accounts: the files (shadow root's only), the programs (ary, su
+    # and passwd setuid root), the login manager, the greeter's home
     for f in passwd group shells; do echo "F /etc/$f $REPO/rootfs/etc/$f"; done
     echo "F /etc/shadow $REPO/rootfs/etc/shadow"
     echo "P /etc/shadow 0 100600"
     echo "F /usr/bin/ary $OUT/ary"
     echo "P /usr/bin/ary 0 104755"
+    echo "F /usr/bin/su $OUT/su"
+    echo "P /usr/bin/su 0 104755"
     echo "F /usr/bin/passwd $OUT/acct-tools"
     echo "P /usr/bin/passwd 0 104755"
     echo "F /usr/sbin/useradd $OUT/acct-tools"

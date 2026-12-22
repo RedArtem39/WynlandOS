@@ -6,7 +6,7 @@
 # The kernel takes the level when the first user program starts and keeps
 # it until the next boot: a change here takes effect after a reboot.
 #   wxlevel             the level now, and the one after a reboot
-#   wxlevel strict|jit  set the one after a reboot (as root: ary wxlevel ...)
+#   wxlevel strict|jit  set the one after a reboot (asks for the password)
 F=/var/lib/wynland/security
 now=$(cat /proc/sys/kernel/wx 2>/dev/null || echo "?")
 next=$(sed -n 's/^wx=//p' "$F" 2>/dev/null | head -1)
@@ -19,7 +19,7 @@ case "$1" in
     echo "after a reboot: $next"
     ;;
 strict|jit)
-    if [ "$(id -u)" != 0 ]; then echo "wxlevel: as root -- ary wxlevel $1" >&2; exit 1; fi
+    [ "$(id -u)" = 0 ] || exec ary /usr/bin/wxlevel "$1"
     mkdir -p /var/lib/wynland
     { grep -v '^wx=' "$F" 2>/dev/null; echo "wx=$1"; } > "$F.new" && mv "$F.new" "$F"
     echo "after a reboot: $1 (now: $now)"

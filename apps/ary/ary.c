@@ -1,65 +1,47 @@
 /*
- * WynlandOS - ary: become root (sudo and su in one).
+ * WynlandOS - ary: do it as root (our sudo).
  *
  *   ary CMD [ARGS...]   run one command as root
- *   ary su              a root shell ($SHELL, else fish)
+ *   ary -s              a root shell ($SHELL, else fish)
  *   ary -S ...          the password from stdin, not the terminal
  *
  * Administrators -- the members of the "wheel" group -- become root with
  * their OWN password, as on Ubuntu or macOS; root itself has none (its
- * account is locked). ary is setuid root: it checks the password against
- * /etc/shadow, then makes itself root for real and execs the command.
+ * account is locked; su, with root's own password, is another program).
+ * ary is setuid root, as sudo is -- a process cannot become root by itself,
+ * only be started so: it checks the password against /etc/shadow, then
+ * makes itself root for real and execs the command. The command gets the
+ * system's PATH, not the caller's.
  *
  * Copyright (C) 2026 Red_Artem39. GPL-2.0-or-later.
- * Build: gcc -O2 -o build/ary apps/ary/ary.c apps/accounts/accounts.c -lcrypt
+ * Build: tools/stage_base.sh
  */
 #define _GNU_SOURCE
 #include "../accounts/accounts.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <termios.h>
 #include <unistd.h>
-
-static int g_stdin;   /* -S */
-
-/* one line, without echo when it comes from the terminal */
-static void ask(const char *prompt, char *buf, size_t cap)
-{
-    /* the terminal: stdin when it is one (a PTY without a controlling
-       terminal, as in Zerp's terminal), else /dev/tty */
-    int fd = (g_stdin || isatty(0)) ? 0 : open("/dev/tty", O_RDWR);
-    if (fd < 0) fd = 0;
-    struct termios old, quiet;
-    int tty = !g_stdin && tcgetattr(fd, &old) == 0;
-    if (tty) {
-        dprintf(fd, "%s", prompt);
-        quiet = old;
-        quiet.c_lflag &= ~(ECHO | ECHOE | ECHOK);
-        quiet.c_lflag |= ECHONL;
-        tcsetattr(fd, TCSAFLUSH, &quiet);
-    }
-    size_t n = 0;
-    char ch;
-    while (n + 1 < cap && read(fd, &ch, 1) == 1 && ch != '\n') buf[n++] = ch;
-    buf[n] = 0;
-    if (tty) tcsetattr(fd, TCSAFLUSH, &old);
-    if (fd > 2) close(fd);
-}
 
 int main(int argc, char **argv)
 {
     int i = 1;
-    if (i < argc && !strcmp(argv[i], "-S")) { g_stdin = 1; i++; }
-    if (i >= argc || !strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-        printf("usage: ary [-S] CMD [ARGS...] | ary su\n"
-               "Members of the '%s' group run CMD as root with their own password.\n", ACCT_ADMIN_GROUP);
-        return i >= argc ? 1 : 0;
+    bool from_stdin = false, shell = false, help = false;
+    for (; i < argc && argv[i][0] == '-'; i++) {
+        if (!strcmp(argv[i], "-S")) from_stdin = true;
+        else if (!strcmp(argv[i], "-s")) shell = true;
+        else if (!strcmp(argv[i], "--")) { i++; break; }
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) help = true;
+        else { fprintf(stderr, "ary: unknown option %s (ary --help)\n", argv[i]); return 2; }
+    }
+    if (help || (i >= argc) != shell) {        /* a shell or a command: one of them */
+        printf("usage: ary [-S] CMD [ARGS...] | ary [-S] -s\n"
+               "Members of the '%s' group run CMD (-s: a shell) as root with their own password.\n", ACCT_ADMIN_GROUP);
+        return help ? 0 : 1;
     }
     if (geteuid() != 0) {
         fprintf(stderr, "ary: not installed setuid root\n");
@@ -77,7 +59,7 @@ int main(int argc, char **argv)
         }
         char prompt[96], pwd[256];
         snprintf(prompt, sizeof prompt, "[ary] password for %s: ", user);
-        ask(prompt, pwd, sizeof pwd);
+        acct_ask(prompt, pwd, sizeof pwd, from_stdin);
         bool ok = acct_check_password(user, pwd);
         explicit_bzero(pwd, sizeof pwd);
         if (!ok) { fprintf(stderr, "ary: incorrect password\n"); return 1; }
@@ -87,10 +69,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "ary: could not become root: %s\n", strerror(errno));
         return 1;
     }
+    acct_clean_env();
+    setenv("PATH", ACCT_PATH, 1);
     setenv("USER", "root", 1);
     setenv("LOGNAME", "root", 1);
     setenv("HOME", "/root", 1);
-    if (!strcmp(argv[i], "su")) {
+    if (shell) {
         const char *sh = getenv("SHELL");
         if (!sh || access(sh, X_OK)) sh = "/usr/bin/fish";
         execl(sh, sh, (char *)NULL);

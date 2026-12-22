@@ -7,7 +7,7 @@
  * and id; administrators are the members of "wheel", who may become root
  * with their own password (ary).
  *
- * Used by ary, useradd, userdel, passwd and the login daemon (wynlogin).
+ * Used by ary, su, useradd, userdel, passwd and the login daemon (wynlogin).
  * The changing calls need root.
  *
  * Copyright (C) 2026 Red_Artem39. GPL-2.0-or-later.
@@ -18,11 +18,20 @@
 
 #define ACCT_FIRST_UID 1000
 #define ACCT_ADMIN_GROUP "wheel"
+/* the PATH a program gets with another user's rights (ary, su) */
+#define ACCT_PATH "/usr/local/bin:/usr/bin:/usr/sbin:/sbin"
 
 /* a valid user name: a letter or _, then letters, digits, _ . - (<= 31) */
 bool acct_valid_name(const char *name);
 /* does the password match the user's? (false also for locked accounts) */
 bool acct_check_password(const char *user, const char *password);
+/* has it a password at all? (no: locked, as root at first) */
+bool acct_has_password(const char *user);
+/* one line typed without an echo: from the terminal, or stdin */
+void acct_ask(const char *prompt, char *buf, unsigned long cap, bool from_stdin);
+/* out of the environment: what would make a program started with more
+   rights load or run its caller's code (ary, su) */
+void acct_clean_env(void);
 /* set it (yescrypt); 0 or -errno */
 int acct_set_password(const char *user, const char *password);
 /* a new user: uid/gid from 1000 up, a group of its own, /home/NAME from

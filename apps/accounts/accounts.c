@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -148,6 +149,60 @@ bool acct_check_password(const char *user, const char *password)
     free(hash);
     if (!ok) sleep(2);                       /* a wrong guess costs time: no brute force */
     return ok;
+}
+
+bool acct_has_password(const char *user)
+{
+    char *hash = shadow_hash(user);
+    bool yes = hash && hash[0] == '$';
+    free(hash);
+    return yes;
+}
+
+void acct_ask(const char *prompt, char *buf, unsigned long cap, bool from_stdin)
+{
+    /* the terminal: stdin when it is one (a PTY without a controlling
+       terminal, as in Zerp's terminal), else /dev/tty */
+    int fd = (from_stdin || isatty(0)) ? 0 : open("/dev/tty", O_RDWR);
+    if (fd < 0) fd = 0;
+    struct termios old, quiet;
+    int tty = !from_stdin && tcgetattr(fd, &old) == 0;
+    if (tty) {
+        dprintf(fd, "%s", prompt);
+        quiet = old;
+        quiet.c_lflag &= ~(ECHO | ECHOE | ECHOK);
+        quiet.c_lflag |= ECHONL;
+        tcsetattr(fd, TCSAFLUSH, &quiet);
+    }
+    size_t n = 0;
+    char ch;
+    while (n + 1 < cap && read(fd, &ch, 1) == 1 && ch != '\n') buf[n++] = ch;
+    buf[n] = 0;
+    if (tty) tcsetattr(fd, TCSAFLUSH, &old);
+    if (fd > 2) close(fd);
+}
+
+void acct_clean_env(void)
+{
+    static const char *const drop[] = {
+        "BASH_ENV", "ENV", "IFS", "CDPATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
+        "PERL5LIB", "PERLLIB", "PERL5OPT", "RUBYLIB", "RUBYOPT", "NODE_OPTIONS", "NODE_PATH", "GCONV_PATH",
+        "LOCPATH", "NLSPATH", "TERMINFO", "TERMINFO_DIRS", "GTK_MODULES", "GIO_EXTRA_MODULES",
+        "QT_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH", "fish_function_path", "fish_user_paths",
+    };
+    for (size_t i = 0; i < sizeof drop / sizeof drop[0]; i++) unsetenv(drop[i]);
+    /* the dynamic loader's, all of them (from the start again after each:
+       unsetenv moves the rest) */
+    for (char **e = environ; e && *e; ) {
+        const char *eq = strchr(*e, '=');
+        char name[128];
+        if (eq && !strncmp(*e, "LD_", 3) && (size_t)(eq - *e) < sizeof name) {
+            memcpy(name, *e, (size_t)(eq - *e));
+            name[eq - *e] = 0;
+            unsetenv(name);
+            e = environ;
+        } else e++;
+    }
 }
 
 int acct_set_password(const char *user, const char *password)

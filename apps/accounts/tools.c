@@ -8,7 +8,8 @@
  *   passwd --stdin [NAME]       the new password from stdin (root)
  *
  * passwd is setuid root (a user changes its own after giving the current
- * one); useradd and userdel are root's.
+ * one); useradd and userdel are root's: run by anyone else they go through
+ * ary, which asks for the password.
  *
  * Copyright (C) 2026 Red_Artem39. GPL-2.0-or-later.
  */
@@ -16,39 +17,16 @@
 #include "accounts.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <libgen.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <termios.h>
 #include <unistd.h>
 
 static int g_stdin;
 
-static void ask(const char *prompt, char *buf, size_t cap)
-{
-    /* the terminal: stdin when it is one (a PTY without a controlling
-       terminal, as in Zerp's terminal), else /dev/tty */
-    int fd = (g_stdin || isatty(0)) ? 0 : open("/dev/tty", O_RDWR);
-    if (fd < 0) fd = 0;
-    struct termios old, quiet;
-    int tty = !g_stdin && tcgetattr(fd, &old) == 0;
-    if (tty) {
-        dprintf(fd, "%s", prompt);
-        quiet = old;
-        quiet.c_lflag &= ~(ECHO | ECHOE | ECHOK);
-        quiet.c_lflag |= ECHONL;
-        tcsetattr(fd, TCSAFLUSH, &quiet);
-    }
-    size_t n = 0;
-    char ch;
-    while (n + 1 < cap && read(fd, &ch, 1) == 1 && ch != '\n') buf[n++] = ch;
-    buf[n] = 0;
-    if (tty) tcsetattr(fd, TCSAFLUSH, &old);
-    if (fd > 2) close(fd);
-}
+static void ask(const char *prompt, char *buf, size_t cap) { acct_ask(prompt, buf, cap, g_stdin); }
 
 static int new_password(const char *user)
 {
@@ -68,15 +46,24 @@ static int new_password(const char *user)
     return rc;
 }
 
-static int need_root(const char *prog)
+/* not root: once more through ary, which asks for the password */
+static int need_root(const char *prog, int argc, char **argv)
 {
-    if (geteuid() != 0) { fprintf(stderr, "%s: only root may do this (ary %s ...)\n", prog, prog); return 1; }
-    return 0;
+    if (geteuid() == 0) return 0;
+    char self[64], *av[argc + 2];
+    snprintf(self, sizeof self, "/usr/sbin/%s", prog);
+    av[0] = "ary";
+    av[1] = self;
+    for (int i = 1; i < argc; i++) av[i + 1] = argv[i];
+    av[argc + 1] = NULL;
+    execv("/usr/bin/ary", av);
+    fprintf(stderr, "%s: only root may do this, and ary is not here\n", prog);
+    return 1;
 }
 
 static int cmd_useradd(int argc, char **argv)
 {
-    if (need_root("useradd")) return 1;
+    if (need_root("useradd", argc, argv)) return 1;
     int admin = 0;
     const char *full = "", *name = NULL;
     for (int i = 1; i < argc; i++) {
@@ -100,7 +87,7 @@ static int cmd_useradd(int argc, char **argv)
 
 static int cmd_userdel(int argc, char **argv)
 {
-    if (need_root("userdel")) return 1;
+    if (need_root("userdel", argc, argv)) return 1;
     int home = 0;
     const char *name = NULL;
     for (int i = 1; i < argc; i++) {

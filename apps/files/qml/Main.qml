@@ -195,7 +195,13 @@ Window {
 
     Timer { id: messageTimer; interval: 4000; onTriggered: win.message = "" }
 
-    Component.onCompleted: { if (!load(cwd)) load(fs.home) ; keys.forceActiveFocus() }
+    Component.onCompleted: {
+        // (given a file, as a screenshot's card does: its folder, the file shown)
+        const file = fs.exists(cwd) && !fs.isDir(cwd) ? cwd : ""
+        if (!load(file ? fs.parentOf(file) : cwd)) load(fs.home)
+        keys.forceActiveFocus()
+        if (file) Qt.callLater(() => { viewer.entry = fs.info(file); viewer.open() })
+    }
 
     // ------------------------------------------------------------ keys
     Item {
