@@ -68,6 +68,8 @@ VmaFile *vma_file_new(const void *vfsfile);   /* a VfsFile * */
    mapping's. vma_file_discard() drops one no VMA took. */
 VmaFile *vma_file_memfd(const void *vfsfile);
 void vma_file_discard(VmaFile *f);
+/* a reference its holder took itself (refs) given back */
+void vma_file_put(VmaFile *f);
 
 /* Copy every VMA of `from` into `to` (fork). */
 void vma_clone_list(struct Process *to, struct Process *from);

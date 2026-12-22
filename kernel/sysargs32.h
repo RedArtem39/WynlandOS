@@ -31,6 +31,7 @@ static const uint16_t SYSARGS32[460] = {
     [5]   = SA(SA_U, _, _, _, _),            /* fstat */
     [7]   = SA(_, SA_U, SA_I, _, _),         /* poll(fds, unsigned nfds, int timeout) */
     [8]   = SA(SA_U, _, SA_U, _, _),         /* lseek(fd, off, unsigned whence) */
+    [9]   = SA(_, _, _, _, SA_I),            /* mmap(..., fd, off): an unsigned long, but fget() takes 32 bits */
     [13]  = SA(SA_I, _, _, _, _),            /* rt_sigaction(int sig, ...) */
     [14]  = SA(SA_I, _, _, _, _),            /* rt_sigprocmask(int how, ...) */
     [16]  = SA(SA_U, SA_U, _, _, _),         /* ioctl(fd, unsigned cmd, arg) */

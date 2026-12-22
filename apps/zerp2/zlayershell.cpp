@@ -89,6 +89,15 @@ void ZLayerSurface::committed()
         }
         m_mapped = true;
     }
+    // it takes no keys any more (the launcher closed by its Enter): the
+    // keyboard leaves it now. Left with the focus, it never heard of the
+    // key's release -- that went to a window, or to nobody -- and the
+    // client's key repeat went on as if Enter were held: one Chromium
+    // chosen in the launcher was started 47 times.
+    if (!m_mapped || m_cur.keyboard == 0) {
+        QWaylandSeat *seat = m_surface->compositor()->defaultSeat();
+        if (seat && seat->keyboardFocus() == m_surface) seat->setKeyboardFocus(nullptr);
+    }
     if (layoutChanged) m_shell->updateReserved();
     emit changed();
 }

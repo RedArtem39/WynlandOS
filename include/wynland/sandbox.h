@@ -103,6 +103,7 @@ uint64_t procfs_next_pid(uint64_t from);    /* the reader's next visible PID >= 
 bool procfs_file(struct Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t *len);
 /* a new process or thread id `global` exists in p's pid namespace */
 void     pidns_register(uint64_t global, struct Process *p);
+uint64_t pidns_reaper(const struct Process *p);   /* the init of p's pid namespace */
 
 /* ---- mounts (the ext2 walker's side) ----
    `ctx` is the mount a lookup is in (NULL: none). */

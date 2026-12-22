@@ -640,6 +640,10 @@ static bool pidns_add(PidNs *ns, uint64_t g, uint64_t l) {
 
 /* room for one more id in every table of ns's chain (so registering the
    new process or thread cannot fail half way) */
+uint64_t pidns_reaper(const Process *p) {
+    return p->pidns && p->pidns->init ? p->pidns->init : 1;
+}
+
 static bool pidns_reserve(PidNs *ns) {
     for (; ns; ns = ns->parent) {
         if (ns->n < ns->cap) continue;

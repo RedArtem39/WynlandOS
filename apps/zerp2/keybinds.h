@@ -35,6 +35,7 @@ public:
         int mods = 0;
         int key = 0;              // scancode (+128 for E0)
         bool release = false, pass = false;
+        bool repeat = false;      // again and again while the key is held (binde, as Hyprland's)
         QString dispatcher, args;
         int line = 0;
     };
@@ -46,8 +47,9 @@ public:
     // only the machine's for the login screen)
     void loadKeyboard(bool machineOnly);
     void setRun(Run r) { m_run = std::move(r); }
-    // one key event (raw scancode, E0 already folded in); true: swallow it
-    bool key(int kid, bool release);
+    // one key event (raw scancode, E0 already folded in; held: the keyboard's
+    // own repeat of a key still down); true: swallow it
+    bool key(int kid, bool release, bool held = false);
     int count() const { return m_binds.size(); }
     // the modifiers held now (the window's own state is Zerp's business)
     int mods() const { return m_mods; }

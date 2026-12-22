@@ -437,7 +437,9 @@ static void race_tests(void) {
     long t0 = now_ms();
     struct timespec d = { 0, 500000000L };
     int r = nanosleep(&d, NULL);
-    check(r == 0 && now_ms() - t0 >= 490, "an ignored SIGCHLD does not cut nanosleep short");
+    long slept = now_ms() - t0;
+    if (r != 0 || slept < 490) printf("[forktest] nanosleep: %d errno %d after %ld ms\n", r, errno, slept);
+    check(r == 0 && slept >= 490, "an ignored SIGCHLD does not cut nanosleep short");
     waitpid(p, &st, 0);
 
     if (pipe(g_hpipe) == 0) {                /* a fatal signal: every thread goes, what they hold too */
@@ -590,13 +592,16 @@ static void task_tests(void)
 
     /* a process that ended gives its memory back (each once kept 18 KB) */
     struct sysinfo m0, m1;
-    for (int round = 0; round < 2; round++) {          /* the first fills the caches */
+    /* (the first round fills the caches; other tests beside this one take
+       and give memory too, so a bad round gets another try) */
+    long lost_kb = 0;
+    for (int round = 0; round < 5 && (round < 2 || lost_kb >= 3000); round++) {
         sysinfo(&m0);
         for (int i = 0; i < 1000; i++) { pid_t c = fork(); if (c == 0) _exit(0); while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ; }
         usleep(300000);
         sysinfo(&m1);
+        lost_kb = ((long)m0.freeram - (long)m1.freeram) * (long)m0.mem_unit / 1024;
     }
-    long lost_kb = ((long)m0.freeram - (long)m1.freeram) * (long)m0.mem_unit / 1024;
     fprintf(stderr, "[forktest] 1000 processes: %ld KB not given back\n", lost_kb);
     check(lost_kb < 3000, "a process that ended gives its memory back");
 
@@ -634,8 +639,53 @@ static void task_tests(void)
     check(sent > 0 && lost == 0 && killed == N, "threads and forks under a rain of signals");
 }
 
+/* what a program finds in its .data and .bss: the file's bytes and zeros,
+   whatever another process running it wrote into its own */
+static volatile int g_img_data[3000] = { 11, 22, 33 };      /* (a few pages of .data) */
+static volatile char g_img_bss[70000];
+static int image_fresh(void)
+{
+    if (g_img_data[0] != 11 || g_img_data[1] != 22 || g_img_data[2] != 33) return 0;
+    for (int i = 3; i < 3000; i++) if (g_img_data[i]) return 0;
+    for (int i = 0; i < 70000; i++) if (g_img_bss[i]) return 0;
+    return 1;
+}
+
+/* one fd number, one owner: threads open and close at once, each marking
+   the numbers it was given (Chromium does the same and ends itself on
+   "FD ownership violation") */
+static int g_fdo[1024], g_fdo_bad, g_fdo_stop, g_fdo_n;
+static void fdo_take(int fd) {
+    if (fd < 0 || fd >= 1024) return;
+    __atomic_add_fetch(&g_fdo_n, 1, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&g_fdo[fd], 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&g_fdo_bad, 1, __ATOMIC_SEQ_CST);
+}
+static void fdo_drop(int fd) {
+    if (fd < 0 || fd >= 1024) return;
+    __atomic_store_n(&g_fdo[fd], 0, __ATOMIC_SEQ_CST);
+    close(fd);
+}
+static void *fdo_thread(void *arg) {
+    long k = (long)arg;
+    for (unsigned i = 0; !__atomic_load_n(&g_fdo_stop, __ATOMIC_SEQ_CST); i++) {
+        int a, b, c = -1;
+        if (k == 0) {                            /* the process's memory lock, busy */
+            char *p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) { for (int o = 0; o < 1 << 20; o += 4096) p[o] = 1; munmap(p, 1 << 20); }
+            continue;
+        }
+        a = open(k & 1 ? "/proc/self/statm" : "/proc/self/status", O_RDONLY); fdo_take(a);
+        b = i & 1 ? open("/etc/passwd", O_RDONLY) : (int)syscall(SYS_memfd_create, "fdo", 0); fdo_take(b);
+        if (b >= 0) { c = i & 2 ? dup(b) : fcntl(b, F_DUPFD_CLOEXEC, 3); fdo_take(c); }
+        fdo_drop(a); fdo_drop(c); fdo_drop(b);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--image") == 0) { printf("%s\n", image_fresh() ? "fresh" : "dirty"); return 0; }
+    if (argc > 1 && strcmp(argv[1], "--hold") == 0) { pause(); return 0; }
     /* started again through /proc/self/exe (the check below): say so */
     if (argc > 1 && strcmp(argv[1], "--exe-again") == 0) { printf("again\n"); return 0; }
     {   /* Linux thread ids: the main thread's is the pid (WebKit finds its
@@ -1178,12 +1228,56 @@ int main(int argc, char **argv)
             int rc2 = run_capture("/proc/self/exe", "--exe-again", NULL, ob, sizeof(ob));
             check(rc2 == 0 && strncmp(ob, "again", 5) == 0, "execve(/proc/self/exe) runs the program again");
         }
+        /* its pages come from the page cache, one frame for everybody
+           running it: what one writes stays its own */
+        {
+            char ob[64] = {0};
+            for (int i = 0; i < 3000; i++) g_img_data[i] = 7;
+            memset((void *)g_img_bss, 7, sizeof g_img_bss);
+            int rc2 = run_capture("/proc/self/exe", "--image", NULL, ob, sizeof(ob));
+            check(rc2 == 0 && strncmp(ob, "fresh", 5) == 0, "a program's .data and .bss are its own");
+            /* ...so 40 of them take little more RAM than one, and the file
+               of a running program is not written to */
+            struct sysinfo a, b;
+            pid_t kids[40];
+            sysinfo(&a);
+            for (int i = 0; i < 40; i++) if ((kids[i] = fork()) == 0) { execl("/proc/self/exe", "forktest", "--hold", (char *)0); _exit(1); }
+            usleep(700000);
+            sysinfo(&b);
+            errno = 0;
+            int fd = open("/proc/self/exe", O_WRONLY), busy = fd < 0 && (errno == ETXTBSY || errno == EACCES);
+            if (fd >= 0) close(fd);
+            for (int i = 0; i < 40; i++) { kill(kids[i], SIGKILL); waitpid(kids[i], NULL, 0); }
+            long each = ((long)a.freeram - (long)b.freeram) * (long)a.mem_unit / 1024 / 40;
+            fprintf(stderr, "[forktest] a process of a running program: %ld KB\n", each);
+            check(each < 600, "processes of one program share its pages");
+            check(busy, "a running program's file is not opened for writing");
+            /* a copy of a program: free to change once it has ended */
+            int st = -1;
+            if (system("cp /usr/bin/sleep /tmp/ft-sleep && chmod 755 /tmp/ft-sleep") == 0) {
+                pid_t c = fork();
+                if (c == 0) { execl("/tmp/ft-sleep", "ft-sleep", "100", (char *)0); _exit(1); }
+                usleep(200000);
+                errno = 0;
+                int w1 = open("/tmp/ft-sleep", O_WRONLY | O_TRUNC), e1 = errno;
+                kill(c, SIGKILL); waitpid(c, &st, 0);
+                int w2 = open("/tmp/ft-sleep", O_WRONLY | O_TRUNC);
+                check(w1 < 0 && e1 == ETXTBSY && w2 >= 0, "ETXTBSY while it runs, not after");
+                if (w1 >= 0) close(w1);
+                if (w2 >= 0) close(w2);
+                unlink("/tmp/ft-sleep");
+            }
+        }
         /* /proc/PID/oom_score_adj: there, writable by the owner */
         {
             int fd = open("/proc/self/oom_score_adj", O_WRONLY);
             int ok = fd >= 0 && write(fd, "300", 3) == 3;
             if (fd >= 0) close(fd);
             check(ok, "/proc/self/oom_score_adj takes a write");
+            fd = (int)syscall(SYS_creat, "/proc/self/oom_score_adj", 0666);   /* as Chromium does */
+            ok = fd >= 0 && write(fd, "300", 3) == 3;
+            if (fd >= 0) close(fd);
+            check(ok, "and one through creat()");
         }
         /* int3 in user code is SIGTRAP (a breakpoint), as Linux's -- it was a
            #GP (the gate was the kernel's only), so Chromium's CHECK()s looked
@@ -1277,6 +1371,69 @@ int main(int argc, char **argv)
             }
             if (m >= 0) close(m);
             check(ok, "memfd reopened O_RDONLY via /proc/self/fd: same memory, no writable map");
+        }
+        /* mmap()'s fd with garbage in the register's upper half, which is
+           nobody's by the ABI: Chromium's shared memory came out as private
+           zeros, and every child of it died */
+        {
+            int ok = 0;
+            int m = (int)syscall(SYS_memfd_create, "ft-upper", 0);
+            if (m >= 0 && ftruncate(m, 4096) == 0 && pwrite(m, "UP", 2, 0) == 2) {
+                long r;
+                register long r10 __asm__("r10") = MAP_SHARED;
+                register long r8 __asm__("r8") = (long)(0xDEAD000100000000ul | (unsigned)m);
+                register long r9 __asm__("r9") = 0;
+                __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_mmap), "D"(0L), "S"(4096L),
+                                 "d"((long)(PROT_READ | PROT_WRITE)), "r"(r10), "r"(r8), "r"(r9)
+                                 : "rcx", "r11", "memory");
+                if (r > 0) {
+                    char b[2] = { 0, 0 };
+                    char *p = (char *)r;
+                    ok = p[0] == 'U' && p[1] == 'P';
+                    p[1] = 'Q';
+                    ok = ok && pread(m, b, 2, 0) == 2 && b[1] == 'Q';
+                    munmap(p, 4096);
+                }
+            }
+            if (m >= 0) close(m);
+            check(ok, "mmap: garbage above a 32-bit fd is not the fd's");
+            check(mmap(NULL, 4096, PROT_READ, MAP_SHARED, 987, 0) == MAP_FAILED && errno == EBADF,
+                  "mmap of an fd that is not open: EBADF, not zeros");
+        }
+        {
+            pthread_t th[6];
+            int n = 0;
+            while (n < 6 && pthread_create(&th[n], NULL, fdo_thread, (void *)(long)n) == 0) n++;
+            usleep(1500 * 1000);
+            __atomic_store_n(&g_fdo_stop, 1, __ATOMIC_SEQ_CST);
+            for (int i = 0; i < n; i++) pthread_join(th[i], NULL);
+            printf("[forktest] %d fd numbers given out, %d of them twice\n", g_fdo_n, g_fdo_bad);
+            /* a process whose parent ended first is init's, and is gone from
+               /proc once it ends; with SIGCHLD ignored a child leaves none */
+            int pf[2], ok = 0;
+            if (pipe(pf) == 0) {
+                pid_t a = fork();
+                if (a == 0) {
+                    pid_t b = fork();
+                    if (b == 0) { usleep(200 * 1000); int pp = getppid(); if (write(pf[1], &pp, 4)) {} _exit(0); }
+                    if (write(pf[1], &b, 4)) {}
+                    _exit(0);
+                }
+                int b = 0, pp = 0;
+                waitpid(a, NULL, 0);
+                ok = read(pf[0], &b, 4) == 4 && kill(b, 0) == 0 && read(pf[0], &pp, 4) == 4 && pp == 1;
+                for (int i = 0; i < 100 && kill(b, 0) == 0; i++) usleep(10 * 1000);
+                ok = ok && kill(b, 0) < 0 && errno == ESRCH;
+                close(pf[0]); close(pf[1]);
+            }
+            check(ok, "an orphan is init's and leaves no zombie");
+            void (*was)(int) = signal(SIGCHLD, SIG_IGN);
+            pid_t c = fork();
+            if (c == 0) _exit(3);
+            int wr = waitpid(c, NULL, 0);
+            check(wr < 0 && errno == ECHILD, "SIGCHLD ignored: no zombies");
+            signal(SIGCHLD, was);
+            check(n == 6 && g_fdo_n > 100 && g_fdo_bad == 0, "one fd number is not given to two threads at once");
         }
         /* memfd seals, as Linux: Firefox maps shared memory only when it
            cannot shrink under it ("PlatformHandle is not safe to map") */

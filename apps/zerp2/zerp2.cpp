@@ -1,6 +1,7 @@
 // WynlandOS - Zerp 2.0 client hosting, see zerp2.h.
 #include "zerp2.h"
 
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
@@ -35,13 +36,34 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // WynlandOS syscalls (kernel/syscall.c)
 static long sys_shm_create(long size) { return syscall(407, size, 0, 0); }
 // a client gets the session's environment (HOME, USER, ... of who logged in)
 extern char **environ;
-static long sys_spawn_argv(const char *path, const char **argv) { return syscall(408, path, argv, environ); }
+// The programs started here are collected once they end, each by its own pid
+// (never waitpid(-1): QProcess waits for its programs itself, and the lock
+// screen's password check is one)
+static long sys_spawn_argv(const char *path, const char **argv)
+{
+    static QList<pid_t> kids;
+    static QTimer *reaper = nullptr;
+    const long pid = syscall(408, path, argv, environ);
+    if (pid <= 0) return pid;
+    kids.append((pid_t)pid);
+    if (!reaper) {
+        reaper = new QTimer(qApp);
+        QObject::connect(reaper, &QTimer::timeout, reaper, [] {
+            for (int i = kids.size() - 1; i >= 0; i--)
+                if (::waitpid(kids[i], nullptr, WNOHANG) != 0) kids.removeAt(i);
+            if (kids.isEmpty()) reaper->stop();
+        });
+    }
+    if (!reaper->isActive()) reaper->start(3000);
+    return pid;
+}
 static long sys_process_alive(long pid) { return syscall(411, pid, 0, 0); }
 
 static const int kOutboxMax = 128;

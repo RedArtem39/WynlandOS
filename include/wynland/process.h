@@ -120,6 +120,7 @@ typedef struct Process {
                                 terminating signal number */
     bool       exit_marked;  /* process_mark_exited() is on it: the first call wins */
     bool       reaped;       /* already collected by wait4()/waitid() */
+    bool       orphan;       /* its parent ended first: nobody will wait for it */
     uint64_t   pgid;         /* process group */
     uint64_t   sid;          /* session */
     WaitQueue  child_wq;     /* this process sleeps here in wait4()/waitid();
@@ -135,6 +136,7 @@ typedef struct Process {
     /* path of the running image (process_spawn/execve, inherited by fork):
        what readlink("/proc/self/exe") returns */
     char       exe_path[128];
+    uint32_t   exe_inum;         /* its inode: not written to while it runs (process_exe_busy) */
     /* working directory, absolute ("" = "/"): set by chdir()/fchdir(),
        inherited by fork(), kept across execve() */
     char       cwd[256];
@@ -203,6 +205,9 @@ void      tasks_unlock(uint64_t flags);
 /* the newest process; walk with ->next, no lock: a Process is put on the
    list whole and never leaves it */
 Process  *process_list_head(void);
+/* is inode `inum` a program some process is running? Its pages still come
+   from the file: a write there is refused (ETXTBSY, as on Linux) */
+bool      process_exe_busy(uint32_t inum);
 /* SIGKILL to p's threads but `but` (tasks_lock() held) */
 void      process_kill_threads(Process *p, struct Thread *but);
 /* is gid p's effective group or one of its supplementary ones? */

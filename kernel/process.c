@@ -146,7 +146,23 @@ void process_mark_exited(Process *p, int wait_status) {
         waitqueue_wake_all(&p->vfork_wq);
     }
 
+    /* Orphans. Its children that ended already are collected (nobody else
+       may wait for them), the living ones pass to init and are collected as
+       they end: a zombie whose parent is gone stayed in /proc for good. */
+    f = tasks_lock();
+    for (Process *q = process_list_head(); q; q = q->next) {
+        if (q->ppid != p->pid || q == p || q->reaped) continue;
+        q->orphan = true;
+        if (q->exited) __atomic_store_n(&q->reaped, true, __ATOMIC_RELEASE);
+        else q->ppid = pidns_reaper(q);
+    }
     Process *parent = process_find_by_pid(p->ppid);
+    /* SIGCHLD ignored on purpose, or SA_NOCLDWAIT: no zombies (POSIX) */
+    const SigAct *chld = parent && parent->pid ? &parent->sig_acts[17] : NULL;
+    if (p->orphan || (parent && parent->exited) || (chld && (chld->handler == 1 || (chld->flags & 2))))
+        __atomic_store_n(&p->reaped, true, __ATOMIC_RELEASE);
+    tasks_unlock(f);
+
     if (parent && !parent->exited) {
         waitqueue_wake_all(&parent->child_wq);
         /* SIGCHLD (17): ignored unless the parent installed a handler */
@@ -347,6 +363,13 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
     thread_start(t);
 
     return p;
+}
+
+bool process_exe_busy(uint32_t inum)
+{
+    for (Process *p = g_process_list; p && inum; p = p->next)
+        if (p->exe_inum == inum && !p->exited) return true;
+    return false;
 }
 
 /* Debugging (the thread dump, syscall 1000): processes that have exited

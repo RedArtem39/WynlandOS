@@ -129,6 +129,7 @@ bool KeyBinds::parseFile(const QString &path, bool layoutsOnly)
         b.args = parts.mid(3).join(QChar(',')).trimmed();
         b.release = flags.contains(QChar('r'));
         b.pass = flags.contains(QChar('n'));
+        b.repeat = flags.contains(QChar('e'));
         b.line = n;
         if (!b.key) {
             fprintf(stderr, "[zerp2] %s:%d: no such key \"%s\"\n", qPrintable(path), n, qPrintable(parts[1].trimmed()));
@@ -159,9 +160,14 @@ void KeyBinds::loadKeyboard(bool machineOnly)
     parseFile(QStringLiteral("/etc/wynland/keyboard.conf"), true);
 }
 
-bool KeyBinds::key(int kid, bool release)
+bool KeyBinds::key(int kid, bool release, bool held)
 {
     if (kid <= 0 || kid >= 256) return false;
+    if (held && !release) {
+        const int i = m_active[kid];
+        if (i >= 0 && m_binds[i].repeat && m_run) m_run(m_binds[i], true);
+        return m_swallow[kid];
+    }
     const int own = modOfKey(kid);
     if (!release) {
         // anything after a modifier spoils its own release binding
@@ -191,13 +197,13 @@ bool KeyBinds::key(int kid, bool release)
     }
     // release bindings: with the modifiers held when it went up (a
     // modifier's own included); a modifier's only when it was alone
-    const int held = m_mods;
+    const int mods = m_mods;
     const bool alone = m_alone[kid];
     m_alone[kid] = false;
     if (own) m_mods &= ~own;
     for (const Bind &b : m_binds) {
         if (!b.release || b.key != kid) continue;
-        if ((b.mods | own) != held) continue;
+        if ((b.mods | own) != mods) continue;
         if (own && !alone) continue;
         if (m_run) { m_run(b, true); m_run(b, false); }
         return swallow || !b.pass;

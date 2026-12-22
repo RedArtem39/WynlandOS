@@ -444,16 +444,22 @@ private:
         if (e0 && (code == 0x5B || code == 0x5C)) m_super = !release;
         if (!e0 && (code == 0x2A || code == 0x36)) m_shift = !release;
         const int kid = code + (e0 ? 128 : 0);
-        if (layoutToggle(e0, code, release)) { m_swallow[kid] = true; return; }
+        // a laptop's own keyboard sends a held key's code again and again: only
+        // the bindings that ask for it (keybinds.h) take it as a press, or
+        // Super+Enter held opened terminals by the dozen; and a Wayland
+        // client repeats a held key itself
+        const bool held = !release && m_down[kid];
+        m_down[kid] = !release;
+        if (!held && layoutToggle(e0, code, release)) { m_swallow[kid] = true; return; }
         // the session locked (zsessionlock.h): no bindings, no global
         // shortcuts, no window -- the keys go to the lock screen alone
         const bool locked = zerpSessionLocked();
-        if (!m_greeter && !locked && m_binds.key(kid, release)) return;
+        if (!m_greeter && !locked && m_binds.key(kid, release, held)) return;
         // the keyboard's sound keys with no binding of their own (a user's
         // keybinds.conf from before they were in /etc/zerp2's): the volume
         // all the same -- also while locked, as a laptop's keys work
         if (!m_greeter && e0 && (code == 0x20 || code == 0x2E || code == 0x30)) {
-            if (!release)
+            if (!release && !(held && code == 0x20))
                 m_srv->run(code == 0x20 ? QStringLiteral("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
                          : code == 0x2E ? QStringLiteral("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
                                         : QStringLiteral("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"));
@@ -462,6 +468,7 @@ private:
         // Print with no binding of its own (an older keybinds.conf): the
         // screenshot all the same
         if (!m_greeter && !locked && e0 && code == 0x37) {
+            if (held) return;
             KeyBinds::Bind b;
             b.dispatcher = QStringLiteral("global");
             b.args = m_shift ? QStringLiteral("caelestia:screenshot") : QStringLiteral("caelestia:screenshotFull");
@@ -469,6 +476,7 @@ private:
             return;
         }
         if (release && m_swallow[kid]) { m_swallow[kid] = false; return; }
+        if (held && m_swallow[kid]) return;
         if (!m_greeter && !locked && !release && (m_alt || m_altR || m_super) && binding(e0, code)) {
             m_swallow[kid] = true;   // its release must not reach the client either
             return;
@@ -491,6 +499,7 @@ private:
             else if (e0 && (code == 0x5B || code == 0x5C)) m = Qt::MetaModifier;
             if (m != Qt::NoModifier) { if (release) m_mods &= ~m; else m_mods |= m; }
             extern void zerpKeyToSurface(QWaylandSurface *, bool, uint8_t, Qt::KeyboardModifiers);
+            if (held && !(c && !c->wayland())) return;
             if (c) c->sendKey(e0, sc, m_mods);
             else if (layerKb) zerpKeyToSurface(layerKb, e0, sc, m_mods);
             else lk->sendKey(e0, sc, m_mods);
@@ -542,6 +551,7 @@ private:
     bool m_greeter = false;
     bool m_alt = false, m_altR = false, m_super = false, m_shift = false;
     bool m_swallow[256] = {};
+    bool m_down[256] = {};
     KeyBinds m_binds;
     bool m_layoutArmed = false;   // Alt+Shift held, nothing else yet
     QTimer m_timer;

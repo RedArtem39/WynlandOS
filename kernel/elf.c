@@ -153,7 +153,26 @@ static bool validate_elf_header(const Elf64_Ehdr *hdr, uint64_t file_size) {
     return true;
 }
 
-static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset, PageTable *pml4, struct Process *proc)
+/* May the program's segments be mapped instead of read: a file on the disk
+   (as mmap() asks), every segment's place in memory and in the file alike
+   within a page, and no page with two segments in it. */
+static bool segments_mappable(VfsFile *f, const Elf64_Ehdr *hdr)
+{
+    if (f->node.is_dir || !f->node.first_cluster || f->node.first_cluster >= 0xFFFFFF00u) return false;
+    uint64_t last_end = 0;       /* (PT_LOADs go up in address: the ELF specification) */
+    for (uint16_t i = 0; i < hdr->e_phnum; i++) {
+        Elf64_Phdr ph;
+        vfs_seek(f, hdr->e_phoff + i * hdr->e_phentsize, VFS_SEEK_SET);
+        if (vfs_read(f, &ph, sizeof ph) != sizeof ph) return false;
+        if (ph.p_type != PT_LOAD || !ph.p_memsz) continue;
+        if (ph.p_filesz && ((ph.p_vaddr ^ ph.p_offset) & (PAGE_SIZE - 1))) return false;
+        if ((ph.p_vaddr & ~(uint64_t)(PAGE_SIZE - 1)) < last_end) return false;
+        last_end = (ph.p_vaddr + ph.p_memsz + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    }
+    return true;
+}
+
+static bool load_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset, PageTable *pml4, struct Process *proc, VmaFile *vf)
 {
     for (uint16_t i = 0; i < hdr->e_phnum; i++) {
         Elf64_Phdr phdr;
@@ -212,6 +231,35 @@ static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset,
         uint64_t vaddr = phdr.p_vaddr + load_offset;
         uint64_t start_addr = vaddr & ~(PAGE_SIZE - 1);
         uint64_t end_addr = (vaddr + phdr.p_memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        if (vf && end_addr == start_addr) continue;
+
+        if (vf) {
+            if ((phdr.p_flags & PF_W) && (phdr.p_flags & PF_X)) {
+                serial_write_string("ELF Loader Error: segment requests both PF_W and PF_X (W^X violation) -- refusing to load.\r\n");
+                return false;
+            }
+            for (uint64_t addr = start_addr; addr < end_addr; addr += PAGE_SIZE) {
+                /* (the kernel's half was refused above; a page there already
+                   would be one that is not this program's) */
+                if (find_mapped_page(pml4, addr)) {
+                    serial_write_string("ELF Loader Error: a segment on pages in use -- refusing to load.\r\n");
+                    return false;
+                }
+            }
+            uint32_t prot = 0;
+            if (phdr.p_flags & PF_R) prot |= VMA_PROT_READ;
+            if (phdr.p_flags & PF_W) prot |= VMA_PROT_WRITE;
+            if (phdr.p_flags & PF_X) prot |= VMA_PROT_EXEC;
+            /* the pages with the file's bytes (the last one's rest reads as
+               zero), then .bss: nothing but zeros */
+            uint64_t file_end = phdr.p_filesz ? (vaddr + phdr.p_filesz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1) : start_addr;
+            uint64_t skew = vaddr - start_addr;
+            if (file_end > start_addr &&
+                !vma_insert_file(proc, start_addr, file_end, prot, VMA_LAZY | VMA_FILE, vf,
+                                 phdr.p_offset - skew, phdr.p_filesz + skew)) return false;
+            if (end_addr > file_end && !vma_insert(proc, file_end, end_addr, prot, VMA_ANON | VMA_LAZY)) return false;
+            continue;
+        }
 
         for (uint64_t addr = start_addr; addr < end_addr; addr += PAGE_SIZE) {
             void *phys = find_mapped_page(pml4, addr);
@@ -305,6 +353,21 @@ static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset,
         }
     }
     return true;
+}
+
+static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset, PageTable *pml4, struct Process *proc)
+{
+    /* The program's pages come from the page cache on their first touch, as
+       a library's do (kernel/vma.c), one frame for every process running
+       it. Read whole into frames of each process's own, Chromium's 331 MB
+       were read again, the big lock held, by each of the five or six
+       processes a browser starts with: seconds of a frozen machine, and
+       2 GB before its first window. */
+    VmaFile *vf = proc && segments_mappable(f, hdr) ? vma_file_new(f) : NULL;
+    if (vf) vf->refs = 1;        /* this function's own */
+    bool ok = load_segments(f, hdr, load_offset, pml4, proc, vf);
+    if (vf) vma_file_put(vf);
+    return ok;
 }
 
 /* /etc/wynland/jit.allow: programs that may have writable+executable
@@ -503,6 +566,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     
     phdr_vaddr += load_offset;
 
+    if (proc) proc->exe_inum = f->node.first_cluster < 0xFFFFFF00u ? f->node.first_cluster : 0;
     if (!load_elf_segments(f, &hdr, load_offset, pml4, proc)) {
         vfs_close(f);
         goto error_cleanup_no_file;

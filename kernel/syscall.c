@@ -1720,12 +1720,18 @@ static uint32_t proc_umask(const Process *p) {
 static int64_t open_precheck(const char *path, int linux_flags) {
     extern bool vfs_display_device_denied(const char *path);
     if (vfs_display_device_denied(path)) return -13; /* -EACCES */
+    if (linux_flags & (3 | 01000)) {                            /* /proc/PID/exe: a running program's file */
+        extern struct Process *procfs_target(const char *path, const char **rest);
+        const char *rest = NULL;
+        if (procfs_target(path, &rest) && rest && str_compare(rest, "exe") == 0) return -26;   /* -ETXTBSY */
+    }
     VfsStat st;
     bool exists = vfs_stat(path, &st);
     if ((linux_flags & 0100) && (linux_flags & 0200) && (exists || vfs_lstat(path, &st))) return -17; /* -EEXIST */
     if (!exists) return 0;
     if ((linux_flags & 0200000) && !st.is_dir) return -20;      /* O_DIRECTORY: -ENOTDIR */
     if (st.is_dir && (linux_flags & 3)) return -21;             /* -EISDIR */
+    if ((linux_flags & (3 | 01000)) && process_exe_busy(st.first_cluster)) return -26;   /* a program running: -ETXTBSY */
     return 0;
 }
 
@@ -2359,7 +2365,7 @@ static uint32_t fd_args(uint64_t num) {
         case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50: case 51:
         case 52: case 54: case 55: case 72: case 73: case 74: case 75: case 77: case 78:
         case 81: case 91: case 93: case 138: case 187: case 217: case 221: case 232:
-        case 257: case 258: case 259: case 260: case 261: case 262: case 263: case 265: case 266:
+        case 257: case 258: case 259: case 260: case 261: case 262: case 263: case 265:
         case 267: case 268: case 269: case 277: case 280: case 281: case 285: case 286: case 287:
         case 288: case 295: case 296: case 299: case 306: case 307: case 327: case 328: case 332:
         case 437: case 439: case 441:
@@ -2367,6 +2373,7 @@ static uint32_t fd_args(uint64_t num) {
         case 40: return 1 | 2;                             /* sendfile(out, in, ...) */
         case 233: case 264: case 275: case 316: case 326:  /* epoll_ctl renameat splice copy_file_range */
             return 1 | 4;
+        case 266: return 2;                                /* symlinkat(target, dirfd, path) */
         case 9: return 16;                                 /* mmap */
     }
     return 0;
@@ -3903,6 +3910,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 char path_kbuf[MAX_PATH];
                 int64_t pe = user_path_at(AT_FDCWD_, a1, path_kbuf);
                 if (pe < 0) return (uint64_t)pe;
+                /* the files the kernel makes up are openat()'s: open() and
+                   creat() of /proc/PID/oom_score_adj (Chromium's) failed */
+                if (path_is_under(path_kbuf, "/proc/") || path_is_under(path_kbuf, "/sys/"))
+                    return syscall_dispatcher(257, (uint64_t)(int64_t)AT_FDCWD_, a1, a2, a3, 0, regs);
 
                 trace_str("Syscall: open path: ");
                 trace_str(path_kbuf);
@@ -4019,6 +4030,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 VfsFile *copy = kfile_dup(fd_table[oldfd]); // deep copy of the wrapper -- same convention as
                                                             // process_spawn()'s fd-inheritance loop, never share the pointer
                 if (!copy) return (uint64_t)-12; // ENOMEM
+                newfd = fd_claim(fd_table, newfd);          /* (a GPU file's copy may sleep) */
+                if (newfd < 0) { kfile_close(copy); return (uint64_t)-24; }
                 fd_table[newfd] = copy;
                 fd_flags[newfd] = 0; // dup'd fds are never CLOEXEC by default (POSIX)
                 fd_oflags[newfd] = fd_oflags[oldfd];
@@ -4042,16 +4055,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (oldfd == newfd) return (num == 292) ? (uint64_t)-22 : (uint64_t)newfd;
                 VfsFile *copy = kfile_dup(fd_table[oldfd]);
                 if (!copy) return (uint64_t)-12; // ENOMEM
-                if (fd_table[newfd] != NULL) {
-                    /* Reuse SYS_close's own per-sentinel cleanup (pipe/
-                       socket/PTY-specific) instead of duplicating it --
-                       same self-recursion pattern already used by
-                       SYS_sendto/SYS_recvfrom's non-socket fallback. */
-                    syscall_dispatcher(3, (uint64_t)newfd, 0, 0, 0, 0, regs);
-                }
-                fd_table[newfd] = copy;
-                fd_flags[newfd] = (dflags & 02000000u) ? FD_CLOEXEC : 0;
+                /* The old file leaves the number and the new one takes it in
+                   one step, as on Linux: closing it first may sleep, and
+                   another thread's open() then got this number. */
+                VfsFile *old = fd_table[newfd];
+                if (old) epoll_forget_fd(fd_table, newfd);
+                if (newfd <= 2) proc->std_closed |= (uint8_t)(1u << newfd);
                 fd_oflags[newfd] = fd_oflags[oldfd];
+                fd_flags[newfd] = (dflags & 02000000u) ? FD_CLOEXEC : 0;
+                fd_table[newfd] = copy;
+                if (old) kfile_close(old);
                 return newfd;
             }
 
@@ -4143,6 +4156,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     !(sched_current()->proc->allow_wx && (flags & 0x20))) {
                     return (uint64_t)-13; /* -EACCES (it was -1: EPERM) */
                 }
+
+                /* a file's mapping without the file: an error (it was
+                   memory full of zeros -- a program then runs on wrong data) */
+                if (!(flags & 0x20) && fd_file(fd_table, a5) == NULL) return (uint64_t)-9;   /* -EBADF */
 
                 // Check if mapping the framebuffer character device /dev/fb0
                 if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL && fd_file(fd_table, a5)->node.first_cluster == 0xFFFFFFF0) {
@@ -5180,6 +5197,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 child->pgid = parent->pgid;
                 child->sid = parent->sid;
                 memcpy(child->exe_path, parent->exe_path, sizeof(child->exe_path));
+                child->exe_inum = parent->exe_inum;
                 memcpy(child->cwd, parent->cwd, sizeof(child->cwd));
                 child->ctty = parent->ctty;
                 child->umask = parent->umask;
@@ -6306,6 +6324,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             if (fd_table[i] == NULL && i != (int)fd) {
                                 VfsFile *copy = kfile_dup(fd_table[fd]);
                                 if (!copy) return (uint64_t)-12; /* -ENOMEM */
+                                if (fd_table[i]) { kfile_close(copy); continue; }   /* (the copy slept: taken meanwhile) */
                                 fd_table[i] = copy;
                                 fd_flags[i] = (cmd == 1030) ? FD_CLOEXEC : 0;
                                 fd_oflags[i] = fd_oflags[fd];
@@ -6820,6 +6839,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         VfsFile *copy = kfile_dup(src);
                         if (!copy) return (uint64_t)-12;
                         if ((linux_flags & 3) == 0) copy->flags &= ~(uint32_t)0x02;         /* VFS_O_WRITE off */
+                        if ((fd = fd_claim(fd_table, fd)) < 0) { kfile_close(copy); return (uint64_t)-24; }
                         fd_table[fd] = copy;
                         fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
                         fd_oflags[fd] = (uint32_t)linux_flags & (3u | 02000u | 04000u);
@@ -6840,6 +6860,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             str_copy(f->node.name, leaf);
                             f->node.first_cluster = MEMFD_FD;
                             f->current_cluster = (uint32_t)mi;
+                            /* (the text was made asleep on the process's memory) */
+                            if ((fd = fd_claim(fd_table, fd)) < 0) { kfile_close(f); return (uint64_t)-24; }
                             fd_table[fd] = f;
                             fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
                             /* oom_score_adj / oom_adj take writes: the value goes to
@@ -6873,6 +6895,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     str_copy(f->node.name, "maps");
                     f->node.first_cluster = MEMFD_FD;
                     f->current_cluster = (uint32_t)mi;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfile_close(f); return (uint64_t)-24; }
                     fd_table[fd] = f;
                     fd_flags[fd]  = (linux_flags & 02000000) ? FD_CLOEXEC : 0;
                     fd_oflags[fd] = LINUX_O_RDONLY;
@@ -6889,6 +6912,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF4; // VENDOR
                     sfile->node.size = 7;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6902,6 +6926,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF5; // DEVICE
                     sfile->node.size = 7;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6912,6 +6937,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFEF; // REVISION (0xFFFFFFFA is a pipe read end)
                     sfile->node.size = 5;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6921,6 +6947,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF6; // UEVENT_CARD
                     sfile->node.size = 60;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6929,6 +6956,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF7; // UEVENT_RENDER
                     sfile->node.size = 60;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6938,6 +6966,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF8; // DRM_DIR card
                     sfile->node.is_dir = 1;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
@@ -6947,6 +6976,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     memset(sfile, 0, sizeof(VfsFile));
                     sfile->node.first_cluster = 0xFFFFFFF9; // DRM_DIR render
                     sfile->node.is_dir = 1;
+                    if ((fd = fd_claim(fd_table, fd)) < 0) { kfree(sfile); return (uint64_t)-24; }
                     fd_table[fd] = sfile;
                     return fd;
                 }
