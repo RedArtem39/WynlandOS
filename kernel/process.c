@@ -33,10 +33,56 @@ uint64_t process_alloc_pid(void)
     return __atomic_fetch_add(&g_next_pid, 1, __ATOMIC_RELAXED);
 }
 
+/* what a process torn down has for its tables: never written */
+static VfsFile *g_no_files[MAX_OPEN_FILES];
+static uint32_t g_no_flags[MAX_OPEN_FILES];
+static SigAct g_no_acts[65];
+
+/* The structs come 40 at a time from a block of their own. They are never
+   given back (a pid may be looked up long after), and one by one on the
+   heap they settled in the holes the big blocks of an exiting process had
+   left: a thousand quick forks broke up 8 MB more than they kept. */
+static Process *process_struct(void)
+{
+    static Process *s_block;
+    static uint32_t s_left;
+    enum { PER_BLOCK = 40 };
+    for (;;) {
+        uint64_t f = tasks_lock();
+        Process *p = s_left ? &s_block[--s_left] : NULL;
+        tasks_unlock(f);
+        if (p) { memset(p, 0, sizeof(Process)); return p; }
+        Process *b = (Process *)kmalloc(PER_BLOCK * sizeof(Process));
+        if (!b) return NULL;
+        f = tasks_lock();
+        bool mine = !s_left;                      /* (another core may have been first) */
+        if (mine) { s_block = b; s_left = PER_BLOCK; }
+        tasks_unlock(f);
+        if (!mine) kfree(b);
+    }
+}
+
+void process_files_free(Process *p)
+{
+    VfsFile **block = p->fd_table;
+    if (block == g_no_files) return;
+    p->fd_table = g_no_files;
+    p->fd_flags = p->fd_oflags = g_no_flags;
+    p->sig_acts = g_no_acts;
+    kfree(block);
+}
+
 Process *process_create(PageTable *pml4) {
-    Process *p = (Process *)kmalloc(sizeof(Process));
-    if (!p) return NULL;
-    memset(p, 0, sizeof(Process));
+    const uint32_t files = MAX_OPEN_FILES * (sizeof(VfsFile *) + 2 * sizeof(uint32_t)) + 65 * sizeof(SigAct);
+    VfsFile **block = (VfsFile **)kmalloc(files);
+    if (!block) return NULL;
+    memset(block, 0, files);
+    Process *p = process_struct();
+    if (!p) { kfree(block); return NULL; }
+    p->fd_table = block;
+    p->fd_flags = (uint32_t *)(p->fd_table + MAX_OPEN_FILES);
+    p->fd_oflags = p->fd_flags + MAX_OPEN_FILES;
+    p->sig_acts = (SigAct *)(p->fd_oflags + MAX_OPEN_FILES);
     p->pid = process_alloc_pid();
     p->pml4 = pml4;
     kmutex_init(&p->mm_own, "memory");

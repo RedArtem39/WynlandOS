@@ -66,9 +66,12 @@ typedef struct Process {
        parent's wait, nor a file's read() into user memory. */
     KMutex    *mm;
     KMutex     mm_own;
-    VfsFile   *fd_table[MAX_OPEN_FILES];
-    uint32_t   fd_flags[MAX_OPEN_FILES];   /* Per-fd flags (FD_CLOEXEC etc.) */
-    uint32_t   fd_oflags[MAX_OPEN_FILES];  /* Per-fd open status flags */
+    /* The open files, MAX_OPEN_FILES of each: one block of 18 KB, freed when
+       the process is torn down -- the struct itself stays (process_files_free();
+       after it they are tables with nothing in them, for whoever still looks). */
+    VfsFile  **fd_table;
+    uint32_t  *fd_flags;     /* Per-fd flags (FD_CLOEXEC etc.) */
+    uint32_t  *fd_oflags;    /* Per-fd open status flags */
     int        thread_count;
     uint32_t   uid;              /* the EFFECTIVE uid: what permission checks use. 0 = root. */
     uint32_t   ruid, suid;       /* real and saved uid (setresuid) */
@@ -86,7 +89,7 @@ typedef struct Process {
                                      poll from a syscall at any time. */
     /* Phase 22b: signal dispositions are PER-PROCESS (threads share them);
        masks/pending live on Thread. Zeroed by process_create()'s memset. */
-    SigAct sig_acts[65];
+    SigAct    *sig_acts;     /* [65]: in the same block as fd_table */
     /* Phase 22c: real VMAs -- every mapped range (ELF segments, stack, mmap
        regions) is registered here so mprotect/munmap/the page fault
        handler's COW path have something to look up. Zeroed by
@@ -225,3 +228,4 @@ Process  *process_spawn(const char *path, const char **argv, uint32_t uid); /* L
    finished spawning was never visible as a live pid to anything. Safe to
    call on a process that already has no address space (idempotent). */
 void process_teardown(Process *proc);
+void process_files_free(Process *p);     /* its tables, every file in them closed */

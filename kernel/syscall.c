@@ -3268,6 +3268,7 @@ void process_teardown(Process *proc) {
         }
         kfile_close(f);
     }
+    process_files_free(proc);
 
     /* the address space goes under the big lock: /proc/PID's readers
        (kernel/procfs.c) look at it under it */
@@ -5186,7 +5187,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 child->vfork_shared = share_mm;
                 child->vfork_released = !share_mm;
                 /* signal dispositions are inherited across fork() */
-                memcpy(child->sig_acts, parent->sig_acts, sizeof(parent->sig_acts));
+                memcpy(child->sig_acts, parent->sig_acts, 65 * sizeof(SigAct));
                 /* seccomp, capabilities, chroot, namespaces (kernel/sandbox.c) */
                 sandbox_fork(child, parent);
                 sched_current()->fork_child = child;
@@ -6688,7 +6689,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     /* .../fd: that process's table (self: ours) */
                     VfsFile **ft = fd_table;
                     bool break_fds = false;   /* (an exited one: none) */
-                    if (fds) { Process *fp = procfs_target(nm, NULL); if (fp && !fp->exited) ft = fp->fd_table; else if (fp) break_fds = true; }
+                    Process *fp = fds ? procfs_target(nm, NULL) : NULL;
+                    if (fds) { if (fp && !fp->exited) ft = fp->fd_table; else if (fp) break_fds = true; }
                     uint8_t *out = (uint8_t *)a2;
                     uint32_t used = 0;
                     for (;;) {
@@ -6715,6 +6717,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             uint_to_str(tids[idx - 2], name);
                         } else if (fds) {
                             int k = (int)idx - 2;
+                            if (fp) ft = fp->fd_table;     /* (writing the last entry out may have slept: it may be gone) */
                             while (k < MAX_OPEN_FILES && (break_fds || !ft[k])) k++;
                             if (k >= MAX_OPEN_FILES) break;
                             pf->offset = (uint32_t)(k + 2);

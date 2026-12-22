@@ -588,6 +588,18 @@ static void task_tests(void)
     }
     check(both == 0, "two threads wait for one child: one gets it");
 
+    /* a process that ended gives its memory back (each once kept 18 KB) */
+    struct sysinfo m0, m1;
+    for (int round = 0; round < 2; round++) {          /* the first fills the caches */
+        sysinfo(&m0);
+        for (int i = 0; i < 1000; i++) { pid_t c = fork(); if (c == 0) _exit(0); while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ; }
+        usleep(300000);
+        sysinfo(&m1);
+    }
+    long lost_kb = ((long)m0.freeram - (long)m1.freeram) * (long)m0.mem_unit / 1024;
+    fprintf(stderr, "[forktest] 1000 processes: %ld KB not given back\n", lost_kb);
+    check(lost_kb < 3000, "a process that ended gives its memory back");
+
     enum { N = 6 };
     pid_t kid[N];
     signal(SIGUSR1, on_nothing);
