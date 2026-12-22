@@ -507,6 +507,7 @@ void sched_init(void) {
     t0->next = t0; // Circular linked list
     t0->wake_deadline = SCHED_NO_DEADLINE;
     t0->on_cpu = cpu->id + 1;
+    t0->started = true;
     t0->bkl = true;              /* the boot core holds the big lock from the start */
     sched_entity_init(t0, NULL);
     thread_list = t0;
@@ -563,11 +564,14 @@ Thread *thread_create_ex(void (*entry)(void*), void *arg, struct Process *proc) 
 }
 
 Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *proc, uint64_t tls_base) {
-    uint64_t saved_rflags;
-    __asm__ volatile("pushfq; pop %0" : "=r"(saved_rflags));
-    disable_interrupts();
+    Thread *t = thread_new(entry, arg, proc, tls_base);
+    if (t) thread_start(t);
+    return t;
+}
 
+Thread *thread_new(void (*entry)(void *), void *arg, struct Process *proc, uint64_t tls_base) {
     Thread *t = (Thread *)kmalloc(sizeof(Thread));
+    if (!t) return NULL;
     memset(t, 0, sizeof(Thread));
     /* Kernel-side state: a clean image. User state: a copy of the
        creator's user registers (saved when it entered this syscall), like
@@ -578,8 +582,8 @@ Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *pr
         memcpy(thread_fx_user(t), thread_fx_user(current_thread), FPU_AREA_MAX);
     else
         thread_fx_default(thread_fx_user(t));
-    t->id = next_thread_id++;
-    t->state = THREAD_STATE_BLOCKED;   /* READY below, once it is complete */
+    t->id = __atomic_fetch_add(&next_thread_id, 1, __ATOMIC_RELAXED);
+    t->state = THREAD_STATE_BLOCKED;   /* READY by thread_start() */
     t->tls_base = tls_base;
     t->clear_tid = NULL;
     t->sig_pending = 0;
@@ -593,6 +597,7 @@ Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *pr
 
     // Allocate stack
     t->stack_orig = (uint64_t *)kmalloc(THREAD_STACK_SIZE);
+    if (!t->stack_orig) { kfree(t); return NULL; }
     t->stack_orig[0] = KSTACK_GUARD;
     uint64_t *stack_top = t->stack_orig + (THREAD_STACK_SIZE / 8);
     stack_top = (uint64_t *)((uintptr_t)stack_top & ~0xF);
@@ -608,17 +613,22 @@ Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *pr
 
     t->rsp = (uint64_t)stack_top;
 
+    return t;
+}
+
+void thread_start(Thread *t) {
     // Insert into the circular list (after its head: the creator may be
     // an idle thread, which is on no list)
+    uint64_t f = tasks_lock();
     t->next = thread_list->next;
     thread_list->next = t;
-
-    {
-        spin_lock(&g_sched_lock);
-        sched_entity_init(t, current_thread);
-        make_ready(t, true);
-        spin_unlock(&g_sched_lock);
-    }
+    if (t->proc) t->proc->thread_count++;
+    spin_lock(&g_sched_lock);
+    sched_entity_init(t, current_thread);
+    t->started = true;
+    make_ready(t, true);
+    spin_unlock(&g_sched_lock);
+    tasks_unlock(f);
 
     /* Back to the CALLER's interrupt state -- never an unconditional sti.
        Syscalls run with IF=0 (SFMASK), and fork()/clone() call this from
@@ -628,9 +638,6 @@ Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *pr
        with interrupts on -- an IRQ between its `pop rsp` and `sysret`
        pushed its frame onto the USER stack, the parent's "stack smashing
        detected" right after fork(). */
-    if (saved_rflags & 0x200) __asm__ volatile("sti");
-
-    return t;
 }
 
 void thread_exit(void) {
@@ -729,9 +736,10 @@ static void reaper_kick(void)
 static void sweep_dead(void)
 {
     if (!g_dead || !thread_list) return;
-    Thread *prev = thread_list;
-    Thread *curr = thread_list->next;
-    do {
+    Thread *dead = NULL;
+    uint64_t f = tasks_lock();
+    Thread *prev = thread_list, *head = thread_list, *curr = prev->next;
+    while (curr != head) {          /* (the head is thread 0, the kernel's own: it never dies) */
         bool gone = false;
         if (curr->state == THREAD_STATE_TERMINATED) {
             spin_lock(&g_sched_lock);
@@ -740,53 +748,39 @@ static void sweep_dead(void)
         }
         if (gone) {
             prev->next = curr->next;
-            if (curr == thread_list) {
-                thread_list = curr->next;
-            }
-            Thread *to_free = curr;
-            __atomic_sub_fetch(&g_dead, 1, __ATOMIC_RELAXED);
-            curr = curr->next;
-            /* killed while blocked (signal_kill_process(), a fatal
-               signal): it never ran its own unlink, so its wait queue
-               would keep pointing at the freed Thread */
-            if (to_free->wq_head) {
-                /* a futex queue is under the futex lock, a wait queue
-                   under the wait queues' (futex -> waitqueue: only here) */
-                uint64_t ff = futex_lock_irqsave();
-                uint64_t wf = waitqueue_lock_irqsave();
-                Thread **pp = to_free->wq_head;
-                while (*pp) {
-                    if (*pp == to_free) { *pp = to_free->wq_next; break; }
-                    pp = &(*pp)->wq_next;
-                }
-                to_free->wq_head = NULL;
-                waitqueue_unlock_irqrestore(wf);
-                futex_unlock_irqrestore(ff);
-            }
-
-            /* The address space goes once every thread sharing this
-               process (SYS_clone pthreads included, see kernel/syscall.c)
-               has terminated and left its core -- no core still walks its
-               page tables, and no surviving pthread sibling is left
-               running on a freed address space. process_teardown() itself
-               refuses to touch the kernel process (pid 0). */
-            if (to_free->proc) {
-                to_free->proc->thread_count--;
-                if (to_free->proc->exited && to_free->proc->thread_count <= 0) {
-                    reap_queue(to_free->proc);
-                }
-            }
-
-            { extern void signal_thread_free(Thread *t); signal_thread_free(to_free); }
-            if (to_free->stack_orig) {
-                kfree(to_free->stack_orig);
-            }
-            kfree(to_free);
+            if (curr->proc && curr->proc->main_thread == curr) curr->proc->main_thread = NULL;
+            curr->next = dead;
+            dead = curr;
         } else {
             prev = curr;
-            curr = curr->next;
         }
-    } while (curr != thread_list);
+        curr = prev->next;
+    }
+    tasks_unlock(f);
+
+    while (dead) {                  /* nobody finds them any more */
+        Thread *t = dead;
+        dead = t->next;
+        __atomic_sub_fetch(&g_dead, 1, __ATOMIC_RELAXED);
+        /* killed while blocked: it never ran its own unlink, so its wait
+           queue would keep pointing at the freed Thread */
+        sched_wq_detach(t);
+        /* The address space goes once every thread sharing this process
+           (SYS_clone pthreads included, see kernel/syscall.c) has
+           terminated and left its core -- no core still walks its page
+           tables, and no surviving pthread sibling is left running on a
+           freed address space. process_teardown() itself refuses to touch
+           the kernel process (pid 0). */
+        if (t->proc) {
+            f = tasks_lock();
+            bool last = --t->proc->thread_count <= 0 && t->proc->exited;
+            tasks_unlock(f);
+            if (last) reap_queue(t->proc);
+        }
+        { extern void signal_thread_free(Thread *t); signal_thread_free(t); }
+        if (t->stack_orig) kfree(t->stack_orig);
+        kfree(t);
+    }
 }
 
 static void reaper_thread(void *arg)
@@ -1177,7 +1171,7 @@ int64_t sched_sleep_ms_intr(uint64_t ms) {
 void sched_unblock(Thread *t, int64_t result) {
     if (!t) return;
     uint64_t rflags = spin_lock_irqsave(&g_sched_lock);
-    if (t->state == THREAD_STATE_BLOCKED) {
+    if (t->state == THREAD_STATE_BLOCKED && t->started) {
         t->wake_result = result;
         t->wq = NULL;
         make_ready(t, false);
@@ -1360,32 +1354,6 @@ bool sched_dying(void)
 Thread *sched_get_thread_list(void) {
     return thread_list;
 }
-
-bool sched_kill_thread(uint64_t id) {
-    if (id == 0) return false;
-    
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
-    
-    Thread *t = thread_list;
-    bool found = false;
-    if (t) {
-        do {
-            if (t->id == id) {
-                sched_terminate(t);
-                found = true;
-                break;
-            }
-            t = t->next;
-        } while (t != thread_list);
-    }
-    
-    if (rflags & 0x200) {
-        __asm__ volatile("sti");
-    }
-    return found;
-}
-
 
 /* every thread, for the log of a machine that is stuck: no lock (the other
    cores are stopped, one may hold it), so a bound on the walk */

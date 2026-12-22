@@ -96,8 +96,7 @@ uint32_t procfs_threads(const Process *p, uint64_t *tids, uint32_t max)
 {
     Process *me = sched_current() ? sched_current()->proc : NULL;
     uint32_t n = 0;
-    uint64_t rf;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rf));
+    uint64_t rf = tasks_lock();
     Thread *head = sched_get_thread_list(), *t = head;
     if (t) {
         do {
@@ -108,7 +107,7 @@ uint32_t procfs_threads(const Process *p, uint64_t *tids, uint32_t max)
             t = t->next;
         } while (t && t != head);
     }
-    if (rf & 0x200) __asm__ volatile("sti");
+    tasks_unlock(rf);
     return n;
 }
 

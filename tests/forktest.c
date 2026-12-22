@@ -553,6 +553,75 @@ static void mm_tests(void) {
     munmap(g_mm_shared, 4096 * MM_PAGES);
 }
 
+/* ---- the task lists: threads and processes come and go on every core
+   while signals, waits and /proc walk over them ---- */
+static void *task_nothing(void *a) { return a; }
+static void on_nothing(int s) { (void)s; }
+static __thread int t_tls = 41;
+static volatile int g_tls_bad;
+static void *task_tls(void *a) { if (t_tls != 41) g_tls_bad++; t_tls = 7; return a; }
+static pid_t g_wait_pid;
+static void *task_waiter(void *a)
+{
+    (void)a;
+    int st; pid_t r;
+    do r = waitpid(g_wait_pid, &st, 0); while (r < 0 && errno == EINTR);
+    return (void *)(intptr_t)(r == g_wait_pid);
+}
+
+static void task_tests(void)
+{
+    pid_t me = getpid();
+    check(syscall(SYS_tgkill, me, me, 0) == 0, "tgkill signal 0: the thread is there");
+    errno = 0;
+    check(syscall(SYS_tgkill, me, 0x3fffffff, 0) == -1 && errno == ESRCH, "tgkill signal 0: no such thread");
+
+    int both = 0;
+    for (int i = 0; i < 40; i++) {
+        g_wait_pid = fork();
+        if (g_wait_pid == 0) { usleep(500); _exit(0); }
+        pthread_t a, b; void *ra = 0, *rb = 0;
+        pthread_create(&a, NULL, task_waiter, NULL);
+        pthread_create(&b, NULL, task_waiter, NULL);
+        pthread_join(a, &ra); pthread_join(b, &rb);
+        both += (ra != 0) + (rb != 0) != 1;
+    }
+    check(both == 0, "two threads wait for one child: one gets it");
+
+    enum { N = 6 };
+    pid_t kid[N];
+    signal(SIGUSR1, on_nothing);
+    for (int i = 0; i < N; i++) {
+        kid[i] = fork();
+        if (kid[i]) continue;
+        for (;;) {                     /* until SIGKILL */
+            pthread_t th[4]; int n = 0;
+            for (int k = 0; k < 4; k++) n += pthread_create(&th[n], NULL, k & 1 ? task_tls : task_nothing, NULL) == 0;
+            for (int k = 0; k < n; k++) pthread_join(th[k], NULL);
+            pid_t c = fork();
+            if (c == 0) _exit(0);
+            while (c > 0 && waitpid(c, NULL, 0) < 0 && errno == EINTR) ;
+            if (g_tls_bad) _exit(9);
+        }
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int sent = 0, lost = 0;
+    do {
+        for (int i = 0; i < N; i++) { lost += kill(kid[i], SIGUSR1) != 0; sent++; }
+        getpriority(PRIO_PROCESS, kid[sent % N]);
+        DIR *d = opendir("/proc");
+        if (d) { while (readdir(d)) ; closedir(d); }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+    } while (t1.tv_sec - t0.tv_sec < 3);
+    int killed = 0;
+    for (int i = 0; i < N; i++) kill(kid[i], SIGKILL);
+    for (int i = 0; i < N; i++) { int st = 0; waitpid(kid[i], &st, 0); killed += WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL; }
+    signal(SIGUSR1, SIG_DFL);
+    fprintf(stderr, "[forktest] task storm: %d signals\n", sent);
+    check(sent > 0 && lost == 0 && killed == N, "threads and forks under a rain of signals");
+}
+
 int main(int argc, char **argv)
 {
     /* started again through /proc/self/exe (the check below): say so */
@@ -1740,6 +1809,7 @@ int main(int argc, char **argv)
     }
     race_tests();
     mm_tests();
+    task_tests();
     fprintf(stderr, "[forktest] DONE pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

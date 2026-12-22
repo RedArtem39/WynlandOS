@@ -1480,35 +1480,28 @@ void sandbox_teardown(Process *p) {
 }
 
 /* a signal to every thread of q, as kill(2) sends it: pending, sleepers woken */
-static void send_sig(Process *q, int sig) {
-    Thread *start = sched_get_thread_list();
-    if (!start) return;
-    Thread *t = start;
-    int guard = 0;
-    do {
-        if (t->proc == q && t->state != THREAD_STATE_TERMINATED) {
-            signal_raise_thread(t->id, 0, sig);
-        }
+static void send_sig(Process *q, int sig) {     /* (tasks_lock() held) */
+    Thread *start = sched_get_thread_list(), *t = start;
+    if (t) do {
+        if (t->proc == q) signal_raise_to(t, sig);
         t = t->next;
-    } while (t != start && ++guard < 100000);
+    } while (t != start);
 }
 
 void sandbox_on_exit(Process *p) {
     /* children that asked (prctl(PR_SET_PDEATHSIG)) learn their parent died
        -- bubblewrap's --die-with-parent */
+    uint64_t f = tasks_lock();
     for (Process *q = process_list_head(); q; q = q->next)
         if (!q->exited && q->ppid == p->pid && q->pdeathsig > 0 && q->pdeathsig < 65) send_sig(q, q->pdeathsig);
     PidNs *ns = p->pidns;
-    if (!ns || ns->init != p->pid || ns->dead) return;
+    if (!ns || ns->init != p->pid || ns->dead) { tasks_unlock(f); return; }
     /* the init of a pid namespace died: everything in it (and below) gets
        SIGKILL -- pending, sleepers woken, as kill(2) sends it; marking the
        threads terminated outright freed ones still inside the kernel */
     ns->dead = true;
-    Thread *start = sched_get_thread_list();
-    if (!start) return;
-    Thread *t = start;
-    int guard = 0;
-    do {
+    Thread *start = sched_get_thread_list(), *t = start;
+    if (t) do {
         Process *q = t->proc;
         if (q && q != p && !q->exited && t->state != THREAD_STATE_TERMINATED) {
             for (PidNs *n = q->pidns; n; n = n->parent) {
@@ -1519,7 +1512,8 @@ void sandbox_on_exit(Process *p) {
             }
         }
         t = t->next;
-    } while (t != start && ++guard < 100000);
+    } while (t != start);
+    tasks_unlock(f);
 }
 
 /* =====================================================================

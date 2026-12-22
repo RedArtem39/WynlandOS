@@ -124,25 +124,25 @@ static void restore_suspend_mask(Thread *t) {
    mutexes and references it holds. Marked TERMINATED in their sleep they
    never did -- a dead thread kept the filesystem's or the GPU's mutex, and
    everyone waited for it for ever. */
+void process_kill_threads(Process *p, Thread *but) {
+    extern Thread *sched_get_thread_list(void);
+    Thread *start = sched_get_thread_list(), *t = start;
+    if (t) do {
+        if (t->proc == p && t != but && t->state != THREAD_STATE_TERMINATED) {
+            __atomic_or_fetch(&t->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
+            sched_unblock(t, -4 /* EINTR */);
+        }
+        t = t->next;
+    } while (t != start);
+}
+
 void signal_kill_process(Process *p, int sig) {
     if (!p) return;
     process_mark_exited(p, sig & 0x7F);
-    extern Thread *sched_get_thread_list(void);
-    Thread *it = sched_get_thread_list();
-    if (it) {
-        int guard = 0;
-        do {
-            if (it->proc == p && it->state != THREAD_STATE_TERMINATED) {
-                if (it == sched_current()) {
-                    sched_terminate(it);
-                } else {
-                    __atomic_or_fetch(&it->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
-                    sched_unblock(it, -4 /* EINTR */);
-                }
-            }
-            it = it->next;
-        } while (it != sched_get_thread_list() && ++guard < 100000);
-    }
+    uint64_t f = tasks_lock();
+    process_kill_threads(p, sched_current());
+    tasks_unlock(f);
+    if (sched_current() && sched_current()->proc == p) sched_terminate(sched_current());
 }
 
 static void frames_free(SignalFrame *f) {
@@ -665,32 +665,31 @@ void signal_raise_current(int sig) {
     __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
 }
 
+void signal_raise_to(Thread *t, int sig) {
+    if (!t || sig <= 0 || sig >= 65 || t->state == THREAD_STATE_TERMINATED || signal_dropped(t, sig)) return;
+    /* a full barrier: the state is looked at next, and a thread going to
+       sleep outside the big lock looks at sig_pending (kernel/sched.c
+       sched_sleep_ms_intr()) */
+    __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
+    /* asleep (nanosleep, a futex, a read): the signal ends the wait now */
+    if (signal_wants_wake(t, sig)) sched_unblock(t, -4 /* EINTR */);
+}
+
+/* false: no such thread (or not in tgid, when given). sig 0 only asks. */
 bool signal_raise_thread(uint64_t tid, uint64_t tgid, int sig) {
-    if (sig <= 0 || sig >= 65 || tid == 0) return false;
-
+    if (sig < 0 || sig >= 65 || tid == 0) return false;
     extern Thread *sched_get_thread_list(void);
-    Thread *start = sched_get_thread_list();
-    if (!start) return false;
-
-    Thread *t = start;
-    int guard = 0;
-    do {
+    bool found = false;
+    uint64_t f = tasks_lock();
+    Thread *start = sched_get_thread_list(), *t = start;
+    if (t) do {
         if (t->id == tid && t->proc && t->proc->pid != 0) {
-            if (tgid != 0 && (!t->proc || t->proc->pid != tgid)) {
-                return false; /* real tgkill(2): ESRCH if tid isn't in thread group tgid */
-            }
-            if (signal_dropped(t, sig)) return true;
-            /* a full barrier: the caller looks at t->state next, and a
-               thread going to sleep outside the big lock looks at
-               sig_pending (kernel/sched.c sched_sleep_ms_intr()) */
-            __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
-            /* asleep (nanosleep, a futex, a read): the signal ends the
-               wait now -- tgkill() used to leave it to the sleep's end */
-            if (signal_wants_wake(t, sig)) sched_unblock(t, -4 /* EINTR */);
-            return true;
+            found = (!tgid || t->proc->pid == tgid) && t->state != THREAD_STATE_TERMINATED;
+            if (found) signal_raise_to(t, sig);
+            break;
         }
         t = t->next;
-    } while (t != start && ++guard < 100000);
-
-    return false; /* no such tid */
+    } while (t != start);
+    tasks_unlock(f);
+    return found;
 }

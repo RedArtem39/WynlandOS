@@ -115,6 +115,7 @@ typedef struct Process {
     int        exit_code;    /* exit()/exit_group() argument, kept until death */
     int        wait_status;  /* Linux wait status once exited: code<<8, or the
                                 terminating signal number */
+    bool       exit_marked;  /* process_mark_exited() is on it: the first call wins */
     bool       reaped;       /* already collected by wait4()/waitid() */
     uint64_t   pgid;         /* process group */
     uint64_t   sid;          /* session */
@@ -189,7 +190,18 @@ void      process_init(void);          /* Creates Process 0 (kernel), uid = 0 */
    first call wins. Marks it exited, releases a vfork parent, wakes the
    parent's wait4()/waitid() and sends it SIGCHLD. */
 void      process_mark_exited(Process *p, int wait_status);
-Process  *process_list_head(void);      /* walk with ->next */
+/* The lock of the task lists: every thread's place on the thread list,
+   Process.main_thread and thread_count, and who gets to mark a process
+   exited or reaped. A Thread met on a walk, or as ->main_thread, stays
+   there only while this is held (the reaper frees it after). A spinlock,
+   interrupts off; the wait queues' and the scheduler's locks go inside it. */
+uint64_t  tasks_lock(void);
+void      tasks_unlock(uint64_t flags);
+/* the newest process; walk with ->next, no lock: a Process is put on the
+   list whole and never leaves it */
+Process  *process_list_head(void);
+/* SIGKILL to p's threads but `but` (tasks_lock() held) */
+void      process_kill_threads(Process *p, struct Thread *but);
 /* is gid p's effective group or one of its supplementary ones? */
 bool      process_in_group(const Process *p, uint32_t gid);
 Process  *process_create(PageTable *pml4);

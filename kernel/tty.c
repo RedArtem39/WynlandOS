@@ -124,13 +124,10 @@ void pty_ref(int idx, bool master) {
    signal will do something */
 static void signal_pgrp(uint64_t pgrp, int sig) {
     if (!pgrp) return;
-    for (Process *q = process_list_head(); q; q = q->next) {
-        if (q->pgid != pgrp || q->exited || q->pid == 0) continue;
-        Thread *t = q->main_thread;
-        if (!t || t->state == THREAD_STATE_TERMINATED) continue;
-        signal_raise_thread(t->id, q->pid, sig);
-        if (signal_wants_wake(t, sig)) sched_unblock(t, -4);
-    }
+    uint64_t f = tasks_lock();
+    for (Process *q = process_list_head(); q; q = q->next)
+        if (q->pgid == pgrp && !q->exited && q->pid != 0) signal_raise_to(q->main_thread, sig);
+    tasks_unlock(f);
 }
 
 void pty_unref(int idx, bool master) {

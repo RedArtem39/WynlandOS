@@ -19,6 +19,10 @@ extern void serial_write_string(const char *str);
 static Process *g_process_list = NULL;
 static Process *g_kernel_process = NULL;
 static uint64_t g_next_pid = 1;
+static Spinlock g_tasks = SPINLOCK_INIT("tasks");
+
+uint64_t tasks_lock(void) { return spin_lock_irqsave(&g_tasks); }
+void tasks_unlock(uint64_t flags) { spin_unlock_irqrestore(&g_tasks, flags); }
 
 /* pids and user thread ids are one number space, like Linux: a process's
    first thread has tid == pid (glibc, WebKit's main-thread check
@@ -26,14 +30,14 @@ static uint64_t g_next_pid = 1;
    from here so no tid ever equals another process's pid */
 uint64_t process_alloc_pid(void)
 {
-    return g_next_pid++;
+    return __atomic_fetch_add(&g_next_pid, 1, __ATOMIC_RELAXED);
 }
 
 Process *process_create(PageTable *pml4) {
     Process *p = (Process *)kmalloc(sizeof(Process));
     if (!p) return NULL;
     memset(p, 0, sizeof(Process));
-    p->pid = g_next_pid++;
+    p->pid = process_alloc_pid();
     p->pml4 = pml4;
     kmutex_init(&p->mm_own, "memory");
     p->mm = &p->mm_own;
@@ -48,8 +52,10 @@ Process *process_create(PageTable *pml4) {
     /* own group and session until fork()/spawn() says otherwise */
     p->pgid = p->pid;
     p->sid = p->pid;
+    uint64_t f = tasks_lock();
     p->next = g_process_list;
-    g_process_list = p;
+    __atomic_store_n(&g_process_list, p, __ATOMIC_RELEASE);
+    tasks_unlock(f);
     return p;
 }
 
@@ -74,14 +80,19 @@ bool process_in_group(const Process *p, uint32_t gid) {
 }
 
 Process *process_list_head(void) {
-    return g_process_list;
+    return __atomic_load_n(&g_process_list, __ATOMIC_ACQUIRE);
 }
 
 void process_mark_exited(Process *p, int wait_status) {
-    if (!p || p->exited) return;
+    if (!p) return;
+    uint64_t f = tasks_lock();
+    bool first = !p->exit_marked;
+    p->exit_marked = true;
+    tasks_unlock(f);
+    if (!first) return;
     p->wait_status = wait_status;
     sandbox_on_exit(p);   /* a pid namespace's init: the rest of it dies too */
-    p->exited = true;
+    __atomic_store_n(&p->exited, true, __ATOMIC_RELEASE);
 
     /* a vfork parent sleeping until we exec or die */
     if (p->vfork_shared || !p->vfork_released) {
@@ -93,15 +104,12 @@ void process_mark_exited(Process *p, int wait_status) {
     if (parent && !parent->exited) {
         waitqueue_wake_all(&parent->child_wq);
         /* SIGCHLD (17): ignored unless the parent installed a handler */
-        extern bool signal_raise_thread(uint64_t tid, uint64_t tgid, int sig);
-        if (parent->main_thread && parent->pid != 0) {
-            Thread *pt = parent->main_thread;
-            signal_raise_thread(pt->id, parent->pid, 17);
-            /* a handler waits: a parent asleep in poll()/read() is woken
-               (fish learns of its children this way) */
-            if (signal_wants_wake(pt, 17))
-                sched_unblock(pt, -4 /* EINTR */);
-        }
+        uint64_t tf = tasks_lock();
+        /* a handler waits: a parent asleep in poll()/read() is woken
+           (fish learns of its children this way) */
+        if (parent->main_thread && parent->pid != 0 && !parent->exited)
+            signal_raise_to(parent->main_thread, 17);
+        tasks_unlock(tf);
     }
 }
 
@@ -110,27 +118,10 @@ Process *process_kernel(void) {
 }
 
 Process *process_find_by_pid(uint64_t pid) {
-    for (Process *p = g_process_list; p; p = p->next) {
+    for (Process *p = process_list_head(); p; p = p->next) {
         if (p->pid == pid) return p;
     }
     return NULL;
-}
-
-/* Removes `p` from g_process_list and frees the struct outright -- unlike
-   a real process exit (see process_teardown(), kernel/syscall.c, which
-   keeps the struct alive as a zombie so PID lookups/liveness polling stay
-   safe), a process that failed to spawn never became visible as a live
-   pid to anything, so there's no one who could be holding a reference to
-   reap. Used only by process_spawn()'s own failure paths below. */
-static void process_unlink_and_free(Process *p) {
-    if (g_process_list == p) {
-        g_process_list = p->next;
-    } else {
-        for (Process *cur = g_process_list; cur; cur = cur->next) {
-            if (cur->next == p) { cur->next = p->next; break; }
-        }
-    }
-    kfree(p);
 }
 
 Process *process_spawn(const char *path, const char **argv, uint32_t uid) {
@@ -273,7 +264,10 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
            spawn leaves nothing behind (previously all of this, plus the
            Process struct and its PML4, leaked on every failed spawn). */
         process_teardown(p);
-        process_unlink_and_free(p);
+        /* it stays on the list, as a process that exited and was waited for:
+           a walk may be standing on it */
+        p->exit_marked = p->reaped = true;
+        p->exited = true;
         return NULL;
     }
 
@@ -293,11 +287,18 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
        between thread_create() returning and a separate `t->proc = p`
        assignment could let the scheduler run this thread with the
        CALLER's page tables still loaded). */
-    Thread *t = thread_create_ex(user_exec_wrapper, earg, p);
-    if (t) t->id = p->pid; /* the main thread's tid is the pid */
+    Thread *t = thread_new(user_exec_wrapper, earg, p, 0);
+    if (!t) {
+        kfree(earg);
+        process_teardown(p);
+        p->exit_marked = p->reaped = true;
+        p->exited = true;
+        return NULL;
+    }
+    t->id = p->pid;                      /* the main thread's tid is the pid */
+    thread_fx_default(thread_fx_user(t)); /* a fresh program image */
     p->main_thread = t;
-    if (t) thread_fx_default(thread_fx_user(t)); /* a fresh program image */
-    p->thread_count = 1;
+    thread_start(t);
 
     return p;
 }

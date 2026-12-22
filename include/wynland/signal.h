@@ -81,4 +81,7 @@ void signal_raise_current(int sig);
    this thread if it's actually in thread group tgid" semantics; pass 0 for
    plain tkill(2), which has no thread-group argument to check against.
    Returns false if no thread with that id currently exists. */
+/* the same to a thread the caller has in hand, tasks_lock() held
+   (include/wynland/process.h): pending, and awake if it does something */
+void signal_raise_to(struct Thread *t, int sig);
 bool signal_raise_thread(uint64_t tid, uint64_t tgid, int sig);

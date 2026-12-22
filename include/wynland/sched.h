@@ -148,6 +148,8 @@ typedef struct Thread {
     /* clone() to the fork it runs: a vfork is wanted; the process made (its
        pid as the caller sees it can be another number) */
     bool            fork_share_mm;
+    bool     fork_hold;       /* fork(): leave the child for clone() to start */
+    bool     started;         /* thread_start() has it: on the list, may be woken */
     void           *fork_child;    /* Process * */
     /* mmap() of a GPU buffer: its frames, a reference on each already
        (kernel/syscall.c gpu_pin()); 0: none, or not there */
@@ -230,13 +232,17 @@ Thread *thread_create_ex_tls(void (*entry)(void*), void *arg, struct Process *pr
 void thread_exit(void);
 void sched_yield(void);
 void sched_schedule(void);
+/* a thread that does not run yet -- on no list, no signal wakes it -- for
+   its maker to complete (its id, TLS, signal state), then let go.
+   proc NULL: the caller's. NULL: no memory. */
+Thread *thread_new(void (*entry)(void *), void *arg, struct Process *proc, uint64_t tls_base);
+void thread_start(Thread *t);
 Thread *sched_current(void);
 void sched_preempt_tick(void);
 extern volatile int g_sched_no_preempt;   /* > 0: no switching on the timer tick (any core);
                                              one thread's own: Thread.no_preempt */
 void sched_print_tasks(BootInfo *info, uint32_t bg_color);
 Thread *sched_get_thread_list(void);
-bool sched_kill_thread(uint64_t id);
 /* t is to die: TERMINATED, freed by the reaper once no core runs it.
    The only way a thread becomes TERMINATED. */
 void sched_terminate(Thread *t);

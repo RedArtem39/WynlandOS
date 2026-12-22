@@ -556,7 +556,8 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
             if (!wait_matches(caller, c, pid)) continue;
             have_child = true;
             if (c->exited) {
-                if (consume) c->reaped = true;
+                /* (two threads may wait for it: one gets it) */
+                if (consume && __atomic_exchange_n(&c->reaped, true, __ATOMIC_ACQ_REL)) continue;
                 *found = c;
                 return (int64_t)c->pid;
             }
@@ -580,17 +581,20 @@ static bool may_signal(Process *p)
            me->ruid == p->ruid || me->ruid == p->suid;
 }
 
+static void signal_process_locked(Process *p, int sig)
+{
+    uint64_t f = tasks_lock();
+    if (!p->exited) signal_raise_to(p->main_thread, sig);
+    tasks_unlock(f);
+}
+
 /* Deliver `sig` to process `p` (its main thread); sig 0 = existence
    check only. A sleeping target is woken so the signal is seen promptly. */
 static int64_t signal_process(Process *p, int sig)
 {
     if (p->pid == 0) return -LNX_EPERM;
     if (!may_signal(p)) return -LNX_EPERM;
-    if (sig == 0 || p->exited) return 0; /* zombies exist until reaped */
-    Thread *t = p->main_thread;
-    if (!t || t->state == THREAD_STATE_TERMINATED) return 0;
-    signal_raise_thread(t->id, p->pid, sig);
-    if (signal_wants_wake(t, sig)) sched_unblock(t, -LNX_EINTR);
+    signal_process_locked(p, sig);   /* zombies exist until reaped; sig 0 only asks */
     return 0;
 }
 
@@ -606,10 +610,7 @@ void itimer_thread(void *arg)
         for (Process *p = process_list_head(); p; p = p->next) {
             if (!p->alarm_at_ms || p->exited || now < p->alarm_at_ms) continue;
             p->alarm_at_ms = p->alarm_every_ms ? now + p->alarm_every_ms : 0;
-            Thread *t = p->main_thread;
-            if (!t || t->state == THREAD_STATE_TERMINATED) continue;
-            signal_raise_thread(t->id, p->pid, 14 /* SIGALRM */);
-            if (signal_wants_wake(t, 14)) sched_unblock(t, -LNX_EINTR);
+            signal_process_locked(p, 14 /* SIGALRM */);
         }
     }
 }
@@ -4962,14 +4963,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (!p || p->reaped || (a2 && !pid_from_ns(a2, proc))) return (uint64_t)-LNX_ESRCH;
                 Thread *me = sched_current();
                 Thread *first = NULL;
+                uint64_t tf = tasks_lock();
                 Thread *list = sched_get_thread_list();
                 if (!a2) first = me;
                 else if (list) {
                     Thread *it = list;
                     do { if (it->proc == p && it->state != THREAD_STATE_TERMINATED) { first = it; break; } it = it->next; } while (it != list);
                 }
+                int was = first ? first->nice : 0;
+                tasks_unlock(tf);
                 if (!first) return (uint64_t)-LNX_ESRCH;
-                if (num == 140) return (uint64_t)(20 - first->nice);
+                if (num == 140) return (uint64_t)(20 - was);
                 int nice = (int)(int64_t)a3;
                 if (nice < -20) nice = -20;
                 if (nice > 19) nice = 19;
@@ -4977,14 +4981,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    (lower nice): CAP_SYS_NICE (23) */
                 if (p != proc && p->uid != proc->uid && !sandbox_capable_host(proc, 23))
                     return (uint64_t)-LNX_EPERM;
-                if (nice < first->nice && !sandbox_capable_host(proc, 23))
+                if (nice < was && !sandbox_capable_host(proc, 23))
                     return (uint64_t)-13; /* -EACCES */
                 if (!a2) { sched_set_nice(me, nice); return 0; }
-                Thread *it = list;
+                tf = tasks_lock();
+                Thread *it = list = sched_get_thread_list();
                 do {
                     if (it->proc == p && it->state != THREAD_STATE_TERMINATED) sched_set_nice(it, nice);
                     it = it->next;
                 } while (it != list);
+                tasks_unlock(tf);
                 return 0;
             }
 
@@ -5024,8 +5030,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 Thread *self = sched_current();
                 self->fork_share_mm = vfork_mode;
                 self->fork_child = NULL;
+                self->fork_hold = true;           /* it starts below, once it is complete */
                 uint64_t cpid = syscall_dispatcher(57, 0, 0, 0, 0, 0, regs);
                 self->fork_share_mm = false;
+                self->fork_hold = false;
                 regs->rsp = saved_rsp;
                 if ((int64_t)cpid < 0) { sandbox_clone_abort(); return cpid; }
                 Process *cp = (Process *)self->fork_child;
@@ -5037,6 +5045,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (a1 & 0x00200000) ct->clear_tid = (uint32_t *)a4;             /* CLONE_CHILD_CLEARTID */
                     if ((a1 & 0x00100000) && a3) { int pv = (int)cpid; copy_to_user((void *)a3, &pv, sizeof(pv)); }  /* CLONE_PARENT_SETTID: ours */
                 }
+                if (ct) thread_start(ct);
                 if (vfork_mode && cp) {
                     extern uint64_t timer_get_ms(void);
                     while (!cp->vfork_released)
@@ -5066,10 +5075,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 ca->regs = *regs;
                 ca->regs.rsp = a2; // Child stack pointer
 
-                extern Thread *thread_create(void (*entry)(void*), void *arg);
-                Thread *t = thread_create(clone_child_entry, ca);
-                /* a user thread's tid: from the pid space (it runs only
-                   after this syscall returns: IF=0 here) */
+                Thread *t = thread_new(clone_child_entry, ca, NULL, 0);
+                if (!t) { kfree(ca); return (uint64_t)-11; }   /* -EAGAIN */
+                /* a user thread's tid: from the pid space */
                 t->id = process_alloc_pid();
                 pidns_register(t->id, sched_current()->proc);
                 uint64_t vtid = pid_to_ns(t->id, sched_current()->proc);   /* as the process sees it */
@@ -5080,13 +5088,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (a1 & 0x80000) t->tls_base = (a5 < 0x0000800000000000ULL) ? a5 : 0;
                 else              t->tls_base = sched_current()->tls_base;
                 t->user_gs_base = sched_current()->user_gs_base;   /* (as Linux: a new thread keeps it) */
-                /* This new thread shares the CALLER's process (thread_create()
-                   -> thread_create_ex(..., NULL) defaults Thread.proc to
-                   current_thread->proc, kernel/sched.c) -- keep a real live
-                   count so the process's address space isn't torn down
-                   (kernel/sched.c's cleanup loop) while a pthread sibling
-                   is still running on it after the main thread exits. */
-                sched_current()->proc->thread_count++;
+                /* This new thread shares the CALLER's process (thread_new()
+                   with no process given: current_thread->proc). thread_start()
+                   counts it, so the address space isn't torn down while a
+                   pthread sibling still runs on it. */
 
                 if (want_parent_tid && a3) {
                     *(int *)(uintptr_t)a3 = (int)vtid;
@@ -5106,6 +5111,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        way writing through a bad pointer right now would be. */
                     t->clear_tid = (uint32_t *)a4;
                 }
+                /* whole now: it may run (it used to be ready from its making
+                   on, and only the big lock kept it from starting without its
+                   TLS -- unless the writes above slept) */
+                thread_start(t);
 
                 return vtid;
             }
@@ -5230,17 +5239,25 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    fresh entry point. See fork_child_entry in
                    kernel/sched_switch.asm for the other half of this. */
                 SyscallRegs *regs_copy = (SyscallRegs *)kmalloc(sizeof(SyscallRegs));
-                *regs_copy = *regs;
+                if (regs_copy) *regs_copy = *regs;
 
                 extern void fork_child_entry(void *arg);
-                Thread *child_thread = thread_create_ex_tls(fork_child_entry, regs_copy, child, sched_current()->tls_base);
-                if (child_thread) { child_thread->id = child->pid; /* main thread: tid == pid */
+                Thread *child_thread = !regs_copy ? NULL : thread_new(fork_child_entry, regs_copy, child, sched_current()->tls_base);
+                if (!child_thread) {
+                    if (regs_copy) kfree(regs_copy);
+                    process_teardown(child);
+                    child->exit_marked = child->reaped = true;
+                    child->exited = true;
+                    sched_current()->fork_child = NULL;
+                    return (uint64_t)-12; /* -ENOMEM */
+                }
+                                  { child_thread->id = child->pid; /* main thread: tid == pid */
                                     child_thread->user_gs_base = sched_current()->user_gs_base;
                                     child_thread->alt_sp = sched_current()->alt_sp;   /* fork keeps it */
                                     child_thread->alt_size = sched_current()->alt_size;
                                     signal_inherit(child_thread, true); }
                 child->main_thread = child_thread;
-                child->thread_count = 1;
+                if (!sched_current()->fork_hold) thread_start(child_thread);
 
 
                 return pid_to_ns(child->pid, parent); /* the child's pid as the parent sees it */
@@ -5563,17 +5580,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    timer tick (kernel/irq.c). It once ended only the caller,
                    and later waits retried after the wake: WebKit's child
                    processes then never saw their parent go. */
-                extern Thread *sched_get_thread_list(void);
-                Thread *start = sched_get_thread_list(), *it = start;
-                int guard = 0;
-                if (it) do {
-                    if (it->proc == proc && it != sched_current() &&
-                        it->state != THREAD_STATE_TERMINATED) {
-                        __atomic_or_fetch(&it->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
-                        sched_unblock(it, -LNX_EINTR);
-                    }
-                    it = it->next;
-                } while (it != start && ++guard < 100000);
+                uint64_t tf = tasks_lock();
+                process_kill_threads(proc, sched_current());
+                tasks_unlock(tf);
                 process_mark_exited(proc, ((int)a1 & 0xFF) << 8);
                 thread_exit();
                 return 0;
@@ -8677,7 +8686,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (copy_from_user(&m, (const void *)a1, 8) != 0) return (uint64_t)-14;
                 uint64_t want = (m << 1) & ~((1ULL << 9) | (1ULL << 19));
                 Thread *st = sched_current();
-                Thread *mt = proc->main_thread;
                 uint64_t deadline = ~0ULL;
                 bool once = false;
                 if (a3) {
@@ -8690,13 +8698,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 for (;;) {
                     Thread *from = st;
                     uint64_t pend = __atomic_load_n(&st->sig_pending, __ATOMIC_SEQ_CST) & want;
+                    /* (the main thread's too -- it may exit while we sleep) */
+                    uint64_t tf = tasks_lock();
+                    Thread *mt = proc->main_thread;
                     if (!pend && mt && mt != st && mt->state != THREAD_STATE_TERMINATED) {
                         pend = __atomic_load_n(&mt->sig_pending, __ATOMIC_SEQ_CST) & want;
                         from = mt;
                     }
+                    int sig = pend ? __builtin_ctzll(pend) : 0;
+                    if (pend) __atomic_and_fetch(&from->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
+                    tasks_unlock(tf);
                     if (pend) {
-                        int sig = __builtin_ctzll(pend);
-                        __atomic_and_fetch(&from->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
                         if (a2) {
                             int32_t si[32];
                             memset(si, 0, sizeof si);
