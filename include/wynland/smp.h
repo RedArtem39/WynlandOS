@@ -52,7 +52,10 @@ typedef struct Cpu {
     struct Thread *current;      /* the thread running here */
     struct Thread *idle;         /* this core's idle thread (never runs elsewhere) */
     uint64_t cr3;                /* the page tables loaded here */
-    volatile uint32_t tlb_flush; /* set by tlb_shootdown(), cleared once flushed */
+    /* tlb_shootdown()s asked of this core, and the last one it has flushed
+       for. Numbers, not a flag: with two cores asking at once the flag one
+       set between the flush and its clearing was lost */
+    volatile uint32_t tlb_asked, tlb_done;
     volatile bool online;
     bool prof_exc;               /* the big lock held for an exception from user code (its profile) */
     /* where its 1 kHz ticks went (kernel/irq.c tick_account; /proc/stat) */

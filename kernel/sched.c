@@ -3,6 +3,7 @@
  */
 
 #include <wynland/sched.h>
+#include <wynland/lockdep.h>
 #include <wynland/heap.h>
 #include <wynland/irq.h>
 #include <wynland/process.h>
@@ -397,7 +398,7 @@ void sched_terminate(Thread *t)
         rq_del(t);
         timer_del(t);
         t->state = THREAD_STATE_TERMINATED;
-        g_dead++;
+        __atomic_add_fetch(&g_dead, 1, __ATOMIC_RELAXED);
         reaper_kick();
     }
     spin_unlock_irqrestore(&g_sched_lock, f);
@@ -652,7 +653,9 @@ void thread_exit(void) {
            i.e. any process could panic the kernel just by exiting. */
         uint64_t ua = (uint64_t)(uintptr_t)current_thread->clear_tid;
         if ((ua & 3) == 0 && user_prepare_write(ua, sizeof(uint32_t))) {
-            *current_thread->clear_tid = 0;
+            extern int copy_to_user(void *udst, const void *ksrc, uint64_t len);
+            uint32_t zero = 0;
+            copy_to_user((void *)(uintptr_t)ua, &zero, sizeof(zero));
             futex_wake_user(ua, 1);
         }
         current_thread->clear_tid = NULL;
@@ -774,6 +777,7 @@ static void sweep_dead(void)
                 }
             }
 
+            { extern void signal_thread_free(Thread *t); signal_thread_free(to_free); }
             if (to_free->stack_orig) {
                 kfree(to_free->stack_orig);
             }
@@ -800,7 +804,9 @@ static void reaper_thread(void *arg)
         /* a dead thread still on its core (its last moments in
            thread_exit()): looked at again shortly */
         if (g_dead) sched_block_ms(&g_reap, timer_get_ms() + 5);
-        else sched_block(&g_reap, SCHED_NO_DEADLINE);   /* sched_terminate() wakes it */
+        /* sched_terminate() wakes it; one between the look at g_dead and the
+           sleep finds nobody to wake: a look a second for that */
+        else sched_block_ms(&g_reap, timer_get_ms() + 1000);
     }
 }
 
@@ -1071,12 +1077,16 @@ static int64_t sched_block_until(void *wq, uint64_t wake_deadline, uint64_t wake
         if (rflags & 0x200) __asm__ volatile("sti");
         return -4; /* -EINTR */
     }
+    if (__builtin_expect(g_lockdep, 0)) lockdep_sleep(drop ? drop->name : NULL);
     /* the big lock's deferred interrupt work wakes wait queues: not with
        the caller's lock held (it may be the wait queues' own) -- left to
        the lock's next holder or the next tick */
     if (drop) spin_lock(&g_sched_lock);
     else sched_lock_for_switch();
-    if (t->state == THREAD_STATE_TERMINATED || (intr && signal_waiting(t))) {   /* killed meanwhile (another core) */
+    /* killed meanwhile (another core): looked at again under the lock -- a
+       SIGKILL between the check above and here woke nobody, and the thread
+       slept on with its process gone */
+    if (t->state == THREAD_STATE_TERMINATED || sched_dying() || (intr && signal_waiting(t))) {
         spin_unlock(&g_sched_lock);
         if (drop) spin_unlock(drop);
         if (rflags & 0x200) __asm__ volatile("sti");
@@ -1376,3 +1386,16 @@ bool sched_kill_thread(uint64_t id) {
     return found;
 }
 
+
+/* every thread, for the log of a machine that is stuck: no lock (the other
+   cores are stopped, one may hold it), so a bound on the walk */
+void sched_each_thread(void (*f)(Thread *t))
+{
+    Thread *t = thread_list;
+    if (!t) return;
+    for (int i = 0; i < 4096; i++) {
+        if (t->stack_orig && t->state != THREAD_STATE_TERMINATED) f(t);
+        t = t->next;
+        if (!t || t == thread_list) break;
+    }
+}

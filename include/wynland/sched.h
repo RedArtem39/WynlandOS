@@ -47,6 +47,7 @@ typedef struct Thread {
     struct Process *proc;     // Process this thread belongs to (address space, fd table)
     struct Thread *next;
     /* ---- Phase 22a: real blocking (sleep/wake) support ---- */
+    void *want_mtx;           /* the KMutex it is asleep for (kernel/kmutex.c), for the log */
     void *wq;                 /* opaque wait queue this thread is parked on
                                  (futex.c-owned; NULL while runnable). Because
                                  every thread owns a persistent kernel stack,
@@ -139,6 +140,19 @@ typedef struct Thread {
        its own (data through a kernel buffer): a disk command gives the big
        lock back while it waits (drivers/fs/ahci.c) */
     bool     fs_unlocked;
+    /* the open files its system call works on (kernel/syscall.c fd_hold()):
+       their numbers, and the wrappers those meant when the call began */
+    uint64_t        held_no[2];
+    void    *held_file[2];           /* VfsFile * */
+    uint8_t         held_n;
+    /* clone() to the fork it runs: a vfork is wanted; the process made (its
+       pid as the caller sees it can be another number) */
+    bool            fork_share_mm;
+    void           *fork_child;    /* Process * */
+    /* mmap() of a GPU buffer: its frames, a reference on each already
+       (kernel/syscall.c gpu_pin()); 0: none, or not there */
+    uint64_t        mmap_phys;
+    uint8_t  lockdep_held[16];     /* the sleeping locks it holds (kernel/lockdep.c) */
     /* the last page fault the page tables already allowed (kernel/idt.c):
        where, when (TSC), and how many times in a row */
     uint64_t spurious_addr;

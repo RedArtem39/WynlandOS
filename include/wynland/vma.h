@@ -102,6 +102,9 @@ void vma_print_stack(struct Process *proc, uint64_t rsp);
    True when the page is now mapped -- the faulting access can be retried.
    Called by the page fault handler and by the user-copy checks. */
 bool vma_fault_in(struct Process *proc, uint64_t addr, uint32_t access);
+/* the same for the faults that need nothing but the address space (its lock
+   held): a fresh anonymous page, a copy on write. false: the full way. */
+bool vma_fault_fast(struct Process *proc, uint64_t addr, uint32_t access, uint64_t err);
 
 /* Update the prot field of every VMA overlapping [start,end), splitting
    VMAs at the boundary where the requested range only partially covers

@@ -1,8 +1,8 @@
+#include <wynland/lockdep.h>
 #include <wynland/types.h>
 #include "sysargs32.h"
 #include <wynland/sched.h>
 #include <wynland/vfs.h>
-#include <wynland/auth.h>
 #include <wynland/random.h>
 #include <wynland/hda.h>
 #include <wynland/vmm.h>
@@ -285,7 +285,7 @@ static ShmSegment g_shm_segments[MAX_SHM_SEGMENTS];
    the current thread: a sleep must end with -EINTR. */
 static bool sleep_interrupted(void) {
     Thread *t = sched_current();
-    return t && (t->sig_pending & (~t->sig_mask | (1ULL << 9)));
+    return signal_actionable(t);
 }
 
 /* ppoll()/pselect6() with a signal mask: it is in place while they wait.
@@ -345,7 +345,7 @@ static int64_t pipe_write(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonblo
     while (PIPE_BUF_SIZE - pipe->count < need) {
         if (pipe->is_pipe && pipe->readers == 0) { spin_unlock_irqrestore(&pipe->lock, f); return -32; }
         if (nonblock) { spin_unlock_irqrestore(&pipe->lock, f); return -11; }
-        if (sched_dying()) { spin_unlock_irqrestore(&pipe->lock, f); return -4; }
+        if (sched_dying() || sleep_interrupted()) { spin_unlock_irqrestore(&pipe->lock, f); return -4; }
         waitqueue_wait_locked(&pipe->write_wq, timer_get_ms() + PIPE_WAIT_RETRY_TICKS * 10, &pipe->lock);
         spin_lock(&pipe->lock);
     }
@@ -375,7 +375,7 @@ static int64_t pipe_read(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonbloc
     while (pipe->count == 0) {
         if (pipe->is_pipe && pipe->writers == 0) { spin_unlock_irqrestore(&pipe->lock, f); return 0; } /* EOF */
         if (nonblock) { spin_unlock_irqrestore(&pipe->lock, f); return -11; }
-        if (sched_dying()) { spin_unlock_irqrestore(&pipe->lock, f); return -4; }
+        if (sched_dying() || sleep_interrupted()) { spin_unlock_irqrestore(&pipe->lock, f); return -4; }
         waitqueue_wait_locked(&pipe->read_wq, timer_get_ms() + PIPE_WAIT_RETRY_TICKS * 10, &pipe->lock);
         spin_lock(&pipe->lock);
     }
@@ -401,7 +401,7 @@ static int64_t eventfd_read(KPipe *kp, uint64_t ubuf, uint64_t len, bool nonbloc
     uint64_t f = spin_lock_irqsave(&kp->lock);
     while (kp->evcount == 0) {
         if (nonblock) { spin_unlock_irqrestore(&kp->lock, f); return -11; } /* -EAGAIN */
-        if (sched_dying()) { spin_unlock_irqrestore(&kp->lock, f); return -4; }
+        if (sched_dying() || sleep_interrupted()) { spin_unlock_irqrestore(&kp->lock, f); return -4; }
         waitqueue_wait_locked(&kp->read_wq, timer_get_ms() + PIPE_WAIT_RETRY_TICKS * 10, &kp->lock);
         spin_lock(&kp->lock);
     }
@@ -423,7 +423,7 @@ static int64_t eventfd_write(KPipe *kp, uint64_t ubuf, uint64_t len, bool nonblo
     uint64_t f = spin_lock_irqsave(&kp->lock);
     while (EVENTFD_MAX - kp->evcount < v) {
         if (nonblock) { spin_unlock_irqrestore(&kp->lock, f); return -11; } /* -EAGAIN */
-        if (sched_dying()) { spin_unlock_irqrestore(&kp->lock, f); return -4; }
+        if (sched_dying() || sleep_interrupted()) { spin_unlock_irqrestore(&kp->lock, f); return -4; }
         waitqueue_wait_locked(&kp->write_wq, timer_get_ms() + PIPE_WAIT_RETRY_TICKS * 10, &kp->lock);
         spin_lock(&kp->lock);
     }
@@ -526,13 +526,6 @@ extern void kfree(void *ptr);
 
 /* ---- process lifecycle helpers (wait4/waitid/kill/exit_group) ---- */
 
-/* Set by the clone() process path right before it runs the fork code for a
-   vfork (CLONE_VM|CLONE_VFORK); consumed there. Syscalls run under the kernel
-   lock with interrupts off, so nothing can observe it in between. */
-static bool g_fork_share_mm = false;
-/* the process the last fork made (clone() looks at it: its pid as the
-   caller sees it can be another number) */
-static Process *g_last_fork_child;
 
 #define LNX_ECHILD 10
 #define LNX_EINTR  4
@@ -571,7 +564,7 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
         if (!have_child) return -LNX_ECHILD;
         if (nohang) return 0;
         Thread *t = sched_current();
-        if ((t->sig_pending & ~t->sig_mask) || sched_dying()) return -LNX_EINTR;
+        if (signal_actionable(t) || sched_dying()) return -LNX_EINTR;
         /* short slices: a wake can race the scan above */
         waitqueue_wait_ms(&caller->child_wq, timer_get_ms() + 50);
     }
@@ -581,7 +574,10 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
 static bool may_signal(Process *p)
 {
     Process *me = sched_current()->proc;
-    return me->uid == 0 || me->uid == p->uid;
+    /* as Linux: our real or effective id is its real or saved one -- so a
+       user can end the setuid program they started (ary at its prompt) */
+    return me->uid == 0 || me->uid == p->ruid || me->uid == p->suid ||
+           me->ruid == p->ruid || me->ruid == p->suid;
 }
 
 /* Deliver `sig` to process `p` (its main thread); sig 0 = existence
@@ -2120,8 +2116,16 @@ static inline void pos_store(VfsFile *f) {
     if (f->node.first_cluster < 0xFFFFFF00u && f->pos) f->pos->pos = f->offset;
 }
 
+/* A GPU file's reference may take the driver's mutex: i915's does,
+   virtio-gpu's does not -- so it is said for both, or the check of the
+   locks' order (kernel/lockdep.c) sees nothing in QEMU of what deadlocks
+   on the hardware. */
+static bool gpu_file(uint32_t fc) { return IS_DRM_DEV(fc) || fc == DRM_PRIME_FD || fc == DRM_SYNC_FD; }
+
 void kfile_get(VfsFile *f) {
+    f->users = 0; f->closed = false;      /* the original's, copied along */
     uint32_t fc = f->node.first_cluster;
+    if (gpu_file(fc)) { lockdep_enter("drm"); lockdep_leave("drm"); }
     if (fc < 0xFFFFFF00u && f->pos) f->pos->refs++;
     if (fc == USOCK_FD) usock_ref((int)f->current_cluster);
     else if (fc == MEMFD_FD) memfd_ref((int)f->current_cluster);
@@ -2302,7 +2306,79 @@ static int64_t plock_fcntl(VfsFile *f, int cmd, uint64_t arg) {
     }
 }
 
+/* The open files a system call works on stay for as long as it runs: a
+   close() (dup2, exit) by another thread meanwhile takes the fd away at
+   once, the file goes when the last call on it returns -- as on Linux. The
+   wrapper was freed under a read() asleep on the filesystem's mutex. */
+/* What fd means to the system call under way: the file held for it since
+   the call began -- not what another thread's close() and open() have put
+   under that number meanwhile (nothing holds that one) -- else the table's. */
+static VfsFile *fd_file(VfsFile **table, uint64_t fd) {
+    Thread *t = sched_current();
+    for (int i = 0; i < t->held_n; i++) if (t->held_no[i] == fd) return t->held_file[i];
+    return table[fd];
+}
+
+static VfsFile *fd_hold(Process *p, uint64_t fd) {
+    if (!p || fd >= MAX_OPEN_FILES) return NULL;
+    uint64_t f = spin_lock_irqsave(&g_fdtab_lock);
+    VfsFile *vf = fd_file(p->fd_table, fd);
+    if (vf) vf->users++;
+    spin_unlock_irqrestore(&g_fdtab_lock, f);
+    return vf;
+}
+
+static void fd_release(VfsFile *vf) {
+    if (!vf) return;
+    uint64_t f = spin_lock_irqsave(&g_fdtab_lock);
+    bool last = --vf->users == 0 && vf->closed;
+    if (last) vf->closed = false;
+    spin_unlock_irqrestore(&g_fdtab_lock, f);
+    if (!last) return;
+    bkl_lock();
+    kfile_close(vf);
+}
+
+/* mmap() of a GPU buffer (a DRM node's offset, a dma-buf): its frames, each
+   with a reference; 0: not such a file, or no such buffer */
+static uint64_t gpu_pin(const VfsFile *f, uint64_t len, uint64_t offset) {
+    uint64_t phys = 0;
+    if (len == 0 || len > USER_MAP_LEN_MAX) return 0;
+    len = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (f->node.first_cluster == DRM_PRIME_FD) return drm_prime_mmap_lookup(f->current_cluster, offset, len, &phys) ? 0 : phys;
+    if (IS_DRM_DEV(f->node.first_cluster)) return drm_mmap_lookup(f->current_cluster, offset, len, &phys) ? 0 : phys;
+    return 0;
+}
+
+/* which arguments of system call num are fds it may sleep on: bit 0 a1,
+   bit 2 a3, bit 4 a5 (not close() and dup: they take the fd away) */
+static uint32_t fd_args(uint64_t num) {
+    switch (num) {
+        case 0: case 1: case 5: case 8: case 16: case 17: case 18: case 19: case 20:
+        case 42: case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50: case 51:
+        case 52: case 54: case 55: case 72: case 73: case 74: case 75: case 77: case 78:
+        case 81: case 91: case 93: case 138: case 187: case 217: case 221: case 232:
+        case 257: case 258: case 259: case 260: case 261: case 262: case 263: case 265: case 266:
+        case 267: case 268: case 269: case 277: case 280: case 281: case 285: case 286: case 287:
+        case 288: case 295: case 296: case 299: case 306: case 307: case 327: case 328: case 332:
+        case 437: case 439: case 441:
+            return 1;
+        case 40: return 1 | 2;                             /* sendfile(out, in, ...) */
+        case 233: case 264: case 275: case 316: case 326:  /* epoll_ctl renameat splice copy_file_range */
+            return 1 | 4;
+        case 9: return 16;                                 /* mmap */
+    }
+    return 0;
+}
+
 void kfile_close(VfsFile *f) {
+    {   /* in use by a system call: its fd_release() comes here again */
+        uint64_t uf = spin_lock_irqsave(&g_fdtab_lock);
+        bool busy = f->users > 0;
+        if (busy) f->closed = true;
+        spin_unlock_irqrestore(&g_fdtab_lock, uf);
+        if (busy) return;
+    }
     if (f->node.first_cluster < 0xFFFFFF00u && f->pos && --f->pos->refs == 0) kfree(f->pos);
     f->pos = NULL;
     flock_drop(f);
@@ -2311,6 +2387,11 @@ void kfile_close(VfsFile *f) {
        g_fdtab_lock (and done with f) once this gets it */
     { uint64_t bf = spin_lock_irqsave(&g_fdtab_lock); spin_unlock_irqrestore(&g_fdtab_lock, bf); }
     uint32_t fc = f->node.first_cluster;
+    if (gpu_file(fc)) { lockdep_enter("drm"); lockdep_leave("drm"); }
+    /* a DRM fd is a reference to its client, however it goes: close() let
+       it go itself, before the fd was out of the table (an ioctl running on
+       it kept a freed client), and exec's close-on-exec not at all */
+    if (IS_DRM_DEV(fc)) drm_release(f->current_cluster, 0, true);
     if (fc == SOCK_FD_TCP) {
         if (f->current_cluster != TCP_FD_NOT_CONNECTED) {
             TcpConnection *conn = tcp_get_connection((int)f->current_cluster);
@@ -2365,7 +2446,7 @@ void kfile_close(VfsFile *f) {
         bool last = kp->readers == 0 && kp->writers == 0, free_now = false;
         if (last) {
             g_pipes[idx] = NULL;
-            if (kp->users) kp->dead = true;      /* a read/write in progress frees it */
+            if (kp->users) { kp->dead = true; kp->users++; }   /* a read/write in progress, or we below, free it */
             else free_now = true;
         }
         spin_unlock_irqrestore(&g_pipe_lock, pf);
@@ -2373,8 +2454,9 @@ void kfile_close(VfsFile *f) {
         if (free_now) {
             kfree(kp);
         } else if (last) {
-            waitqueue_wake_all(&kp->read_wq);    /* (its user holds the KPipe: still there) */
+            waitqueue_wake_all(&kp->read_wq);    /* (held: its user may leave after the first wake) */
             waitqueue_wake_all(&kp->write_wq);
+            kpipe_put(kp);
         } else {
             /* last writer gone: blocked readers see EOF; last reader gone:
                blocked writers see EPIPE; poll() re-evaluates */
@@ -2598,13 +2680,20 @@ static int64_t kobj_writev(VfsFile *f, uint32_t oflags, const UIoVecR *iov, int 
 /* Store a u32 into ANOTHER process's user memory (a fork child that hasn't
    run yet). A COW-shared page is split first so the write lands only in
    that process. Used for clone()'s CLONE_CHILD_SETTID on the fork path. */
-static bool poke_user_u32(PageTable *pml4, uint64_t va, uint32_t val) {
+static bool poke_user_u32_mm(Process *q, uint64_t va, uint32_t val);
+static bool poke_user_u32(Process *q, uint64_t va, uint32_t val) {
+    KMutex *mm = q->mm;
+    kmutex_lock(mm);                          /* (it may be running already) */
+    bool ok = poke_user_u32_mm(q, va, val);
+    kmutex_unlock(mm);
+    return ok;
+}
+static bool poke_user_u32_mm(Process *q, uint64_t va, uint32_t val) {
+    PageTable *pml4 = q->pml4;
+    if (!pml4) return false;
     if ((va & 3) || !va) return false;
     uint64_t page = va & ~(PAGE_SIZE - 1);
-    if (pte_swapped(vmm_get_pte_raw(pml4, page))) {   /* in swap (the parent's was): back first */
-        for (Process *q = process_list_head(); q; q = q->next)
-            if (q->pml4 == pml4) { vma_fault_in(q, page, VMA_PROT_WRITE); break; }
-    }
+    if (pte_swapped(vmm_get_pte_raw(pml4, page))) vma_fault_in(q, page, VMA_PROT_WRITE);   /* in swap (the parent's was): back first */
     uint64_t flags = vmm_get_page_flags(pml4, page);
     uint64_t phys = vmm_get_phys(pml4, page);
     if (!(flags & PAGE_PRESENT) || !(flags & PAGE_USER) || !phys) return false;
@@ -3053,46 +3142,55 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
     return n;
 }
 
-/* read()/write() on an ext2 file: through a kernel buffer, in the
-   filesystem's mutex for the whole call (a concurrent close() of the fd
-   waits in vfs_close(): the wrapper stays), so the disk commands may give
+/* read()/write() on an ext2 file: through a kernel buffer. The filesystem's
+   mutex is held for each piece's disk work, and the disk commands may give
    the big lock back (Thread.fs_unlocked): the filesystem then touches no
    user memory, nothing else of the big lock's. The copies to and from the
-   user are made in the big lock. */
+   user are made outside the mutex: one may fault, and a fault that waits
+   for another lock of the process's (its memory) while everybody else
+   waits for the disk is a deadlock. The file stays: fd_hold(). */
 #define FILE_RW_CHUNK (128 * 1024)
-static int64_t file_rw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len) {
+#define AT_POS (~0ULL)
+/* at: where in the file; AT_POS: at its position, which moves on */
+static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, uint64_t at) {
     extern KMutex g_fs_mutex;
-    if (len == 0) return is_write ? vfs_write(f, (const void *)ubuf, 0) : 0;
+    if (len == 0) return is_write && at == AT_POS ? vfs_write(f, (const void *)ubuf, 0) : 0;
+    const bool disk = f->node.first_cluster < 0xFFFFFF00u;   /* (else a device's node) */
+    if (at != AT_POS) {
+        if ((int64_t)at < 0) return -22;                     /* -EINVAL */
+        if (at > 0xFFFFFFFFull) return is_write ? -27 : 0;   /* -EFBIG; past the end */
+    }
     uint64_t cap = len < FILE_RW_CHUNK ? len : FILE_RW_CHUNK;
     uint8_t *kb = (uint8_t *)kmalloc(cap);
-    if (!kb) return -12;
+    /* pread and pwrite leave the position alone: they work on a copy */
+    VfsFile *w = at == AT_POS ? f : (VfsFile *)kmalloc(sizeof(VfsFile));
+    if (!kb || !w) { if (kb) kfree(kb); if (w && w != f) kfree(w); return -12; }
     Thread *t = sched_current();
-    kmutex_lock(&g_fs_mutex);
-    pos_load(f);                          /* the open file's position (another process may have moved it) */
     int64_t total = 0;
     while ((uint64_t)total < len) {
         uint32_t n = (uint32_t)(len - (uint64_t)total < cap ? len - (uint64_t)total : cap);
         int r;
-        if (is_write) {
-            if (copy_from_user(kb, (const void *)(ubuf + (uint64_t)total), n) != 0) { if (!total) total = -14; break; }
-            t->fs_unlocked = true;
-            r = vfs_write(f, kb, n);
-            t->fs_unlocked = false;
-        } else {
-            t->fs_unlocked = true;
-            r = vfs_read(f, kb, n);
-            t->fs_unlocked = false;
-            if (r > 0 && copy_to_user((void *)(ubuf + (uint64_t)total), kb, (uint64_t)r) != 0) { if (!total) total = -14; break; }
-        }
+        if (is_write && copy_from_user(kb, (const void *)(ubuf + (uint64_t)total), n) != 0) { if (!total) total = -14; break; }
+        if (disk) kmutex_lock(&g_fs_mutex);
+        if (w == f) pos_load(f);              /* the open file's position (another process may have moved it) */
+        else { *w = *f; w->pos = NULL; w->offset = (uint32_t)(at + (uint64_t)total); }
+        t->fs_unlocked = disk;
+        r = is_write ? vfs_write(w, kb, n) : (int)vfs_read(w, kb, n);
+        t->fs_unlocked = false;
+        if (w == f) pos_store(f);
+        else if (is_write) { f->node.size = w->node.size; f->dirty = w->dirty; }
+        if (disk) kmutex_unlock(&g_fs_mutex);
         if (r < 0) { if (!total) total = r; break; }
+        if (!is_write && r > 0 && copy_to_user((void *)(ubuf + (uint64_t)total), kb, (uint64_t)r) != 0) { if (!total) total = -14; break; }
         total += r;
         if ((uint32_t)r < n) break;
     }
-    pos_store(f);
-    kmutex_unlock(&g_fs_mutex);
+    if (w != f) kfree(w);
     kfree(kb);
     return total;
 }
+static int64_t file_rw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len) { return file_io(f, is_write, ubuf, len, AT_POS); }
+static int64_t file_prw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, uint64_t at) { return file_io(f, is_write, ubuf, len, at); }
 
 /* for the big lock's profile: what a read()/write() is on (Thread.prof_sub) */
 static bool std_console(Process *p, uint64_t fd);
@@ -3161,9 +3259,11 @@ void process_teardown(Process *proc) {
         VfsFile *f = proc->fd_table[i];
         if (!f) continue;
         proc->fd_table[i] = NULL;
+        f->users = 0;                 /* no thread of it is left to be in a call */
         if (IS_DRM_DEV(f->node.first_cluster)) {
             /* can't wait for the host from here: deferred to the next ioctl */
             drm_release(f->current_cluster, proc->pid, false);
+            f->current_cluster = 0;   /* (done: not again in kfile_close()) */
         }
         kfile_close(f);
     }
@@ -3172,6 +3272,8 @@ void process_teardown(Process *proc) {
        (kernel/procfs.c) look at it under it */
     bool had_bkl = g_bkl_owner == (int32_t)this_cpu()->id;
     if (!had_bkl) bkl_lock();
+    KMutex *mm = proc->mm;
+    kmutex_lock(mm);
     vma_free_list(proc);
 
     /* Real address-space teardown: walks the actual page tables (never a
@@ -3185,6 +3287,7 @@ void process_teardown(Process *proc) {
         vmm_destroy_process_pml4(proc->pml4);
         proc->pml4 = NULL;
     }
+    kmutex_unlock(mm);
     if (!had_bkl) bkl_drop();
 }
 
@@ -3357,7 +3460,34 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     if (tr && (num == 0 || num == 7 || num == 23 || num == 270 || num == 271 || num == 61 || num == 202 || num == 232 || num == 281))
         strace_line(tpid, num, a1, a2, a3, (uint64_t)-1000);   /* blocking calls: also on entry */
     gate->in_syscall++;
+    uint32_t fda = fd_args(num);
+    VfsFile *h1 = (fda & 1) ? fd_hold(gate->proc, a1) : NULL, *h2 = NULL;
+    uint64_t no2 = (fda & 2) ? a2 : (fda & 4) ? a3 : a5;
+    if (fda & ~1u) h2 = fd_hold(gate->proc, no2);
+    /* (a nested call: the outer one's come back after) */
+    uint64_t was_no[2] = { gate->held_no[0], gate->held_no[1] };
+    VfsFile *was_file[2] = { gate->held_file[0], gate->held_file[1] };
+    uint8_t was_n = gate->held_n;
+    gate->held_n = 0;
+    if (fda & 1) { gate->held_no[0] = a1; gate->held_file[0] = h1; gate->held_n = 1; }
+    if (fda & ~1u) { gate->held_no[gate->held_n] = no2; gate->held_file[gate->held_n++] = h2; }
+    /* The calls that change the address space hold its lock throughout: mmap
+       mprotect munmap brk mremap mincore madvise shmat shmdt
+       pkey_mprotect. (fork and execve: where they do it.) */
+    KMutex *mem = gate->proc && (num == 9 || num == 10 || num == 11 || num == 12 || num == 25 || num == 27 || num == 28 ||
+                                 num == 30 || num == 67 || num == 329) ? gate->proc->mm : NULL;
+    if (num == 9 && h2) gate->mmap_phys = gpu_pin(h2, a2, regs->r9);   /* (before the memory: the driver's mutex) */
+    if (mem) kmutex_lock(mem);
     uint64_t r = syscall_dispatch(num, a1, a2, a3, a4, a5, regs);
+    if (mem) kmutex_unlock(mem);
+    if (num == 9 && gate->mmap_phys) {                                /* refused: the references back */
+        for (uint64_t i = 0; i < a2; i += PAGE_SIZE) pmm_free_page((void *)(uintptr_t)(gate->mmap_phys + i));
+        gate->mmap_phys = 0;
+    }
+    gate->held_n = was_n;
+    for (int i = 0; i < 2; i++) { gate->held_no[i] = was_no[i]; gate->held_file[i] = was_file[i]; }
+    fd_release(h1);
+    fd_release(h2);
     gate->in_syscall--;
     if (tr) strace_line(tpid, num, a1, a2, a3, r);
     Process *p = sched_current()->proc;   /* after execve: the new image's */
@@ -3481,10 +3611,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             if (a3 != 0 && !user_prepare_write(a2, a3)) {
                 return (uint64_t)-14; /* -EFAULT */
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && fd_table[a1]->node.first_cluster == SIGNALFD_FD) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SIGNALFD_FD) {
                 /* one struct signalfd_siginfo (128 bytes) per signal taken */
                 if (a3 < 128) return (uint64_t)-22;
-                const uint64_t smask = sigfd_mask(fd_table[a1]);   /* not the file: it may be closed meanwhile */
+                const uint64_t smask = sigfd_mask(fd_file(fd_table, a1));   /* not the file: it may be closed meanwhile */
                 Thread *me = sched_current();
                 uint64_t deadline = SCHED_NO_DEADLINE;
                 for (;;) {
@@ -3492,7 +3622,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (pend) {
                         int sig = 1;
                         while (!(pend & (1ULL << sig))) sig++;
-                        me->sig_pending &= ~(1ULL << sig);
+                        __atomic_and_fetch(&me->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
                         uint8_t si[128];
                         memset(si, 0, sizeof(si));
                         *(uint32_t *)si = (uint32_t)sig;              /* ssi_signo */
@@ -3505,11 +3635,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     waitqueue_wait_ms(&g_poll_any_wq, timer_get_ms() + 50);
                 }
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && fd_table[a1]->node.first_cluster == PROCNS_FD) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == PROCNS_FD) {
                 char kb[64];
-                int64_t n = sandbox_proc_read((int)fd_table[a1]->current_cluster,
-                                              fd_table[a1]->dir_entry_sector, kb, sizeof(kb));
-                VfsFile *pf = fd_table[a1];
+                int64_t n = sandbox_proc_read((int)fd_file(fd_table, a1)->current_cluster,
+                                              fd_file(fd_table, a1)->dir_entry_sector, kb, sizeof(kb));
+                VfsFile *pf = fd_file(fd_table, a1);
                 if (n < 0) return (uint64_t)n;
                 if (pf->offset >= (uint64_t)n) return 0;
                 uint64_t c = (uint64_t)n - pf->offset;
@@ -3518,8 +3648,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 pf->offset += (uint32_t)c;
                 return c;
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && IS_DRM_DEV(fd_table[a1]->node.first_cluster)) {
-                return (uint64_t)drm_read(fd_table[a1]->current_cluster, a2, a3,
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && IS_DRM_DEV(fd_file(fd_table, a1)->node.first_cluster)) {
+                return (uint64_t)drm_read(fd_file(fd_table, a1)->current_cluster, a2, a3,
                                           (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
             }
             if (a1 == 0 && std_console(proc, 0)) { // stdin
@@ -3561,55 +3691,55 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 return read_bytes;
             }
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-1;
             }
-            if (is_kobj_fd(fd_table[a1])) {
+            if (is_kobj_fd(fd_file(fd_table, a1))) {
                 UIoVecW v = { (uint8_t *)a2, a3 };
-                return (uint64_t)kobj_readv(fd_table[a1], fd_oflags[a1], &v, 1);
+                return (uint64_t)kobj_readv(fd_file(fd_table, a1), fd_oflags[a1], &v, 1);
             }
             /* (the DRM device's PCI vendor/device: read by the VFS --
                drivers/fs/ext2.c sysfs_drm_attr -- virtio-gpu's or the Intel
                GPU's, whichever is there; they used to be fixed virtio strings
                here) */
-            if (fd_table[a1]->node.first_cluster == 0xFFFFFFFA || fd_table[a1]->node.first_cluster == 0xFFFFFFFC) {
-                uint32_t pipe_idx = fd_table[a1]->current_cluster;
+            if (fd_file(fd_table, a1)->node.first_cluster == 0xFFFFFFFA || fd_file(fd_table, a1)->node.first_cluster == 0xFFFFFFFC) {
+                uint32_t pipe_idx = fd_file(fd_table, a1)->current_cluster;
                 if (pipe_idx < MAX_PIPES && g_pipes[pipe_idx] != NULL) {
                     /* O_NONBLOCK: an empty pipe is -EAGAIN, not a sleep.
                        Poll-driven loops (the Zerp compositor drains every
                        client's pipe each frame) depend on this -- without
                        it one quiet client parked the whole compositor. */
                     KPipe *kp = g_pipes[pipe_idx];
-                    return (uint64_t)kpipe_io(kp, fd_table[a1]->node.first_cluster, false, a2, a3,
+                    return (uint64_t)kpipe_io(kp, fd_file(fd_table, a1)->node.first_cluster, false, a2, a3,
                                               (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
                 }
                 return (uint64_t)-1;
             }
-            if (fd_table[a1]->node.first_cluster == SOCK_FD_TCP) {
-                if (fd_table[a1]->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
-                TcpConnection *conn = tcp_get_connection((int)fd_table[a1]->current_cluster);
+            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP) {
+                if (fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
+                TcpConnection *conn = tcp_get_connection((int)fd_file(fd_table, a1)->current_cluster);
                 if (!conn) return (uint64_t)-104; // ECONNRESET
                 if ((fd_oflags[a1] & LINUX_O_NONBLOCK) && !tcp_conn_readable(conn))
                     return (uint64_t)-11; /* -EAGAIN: it used to block regardless */
                 int n = tcp_recv(conn, (void *)a2, (uint32_t)a3);
-                if (n < 0) return (uint64_t)-1;
+                if (n < 0) return (uint64_t)(int64_t)n;
                 return (uint64_t)n;
             }
-            if (fd_table[a1]->node.first_cluster == SOCK_FD_UDP) {
-                if ((fd_oflags[a1] & LINUX_O_NONBLOCK) && !udp_socket_readable((int)fd_table[a1]->current_cluster))
+            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP) {
+                if ((fd_oflags[a1] & LINUX_O_NONBLOCK) && !udp_socket_readable((int)fd_file(fd_table, a1)->current_cluster))
                     return (uint64_t)-11; /* -EAGAIN */
-                int n = udp_socket_recvfrom((int)fd_table[a1]->current_cluster, (void *)a2, (uint32_t)a3, NULL, NULL);
-                if (n < 0) return (uint64_t)-1;
+                int n = udp_socket_recvfrom((int)fd_file(fd_table, a1)->current_cluster, (void *)a2, (uint32_t)a3, NULL, NULL);
+                if (n < 0) return (uint64_t)(int64_t)n;
                 return (uint64_t)n;
             }
-            if (fd_table[a1]->node.first_cluster == PTY_FD_MASTER || fd_table[a1]->node.first_cluster == PTY_FD_SLAVE) {
-                return (uint64_t)pty_read((int)fd_table[a1]->current_cluster,
-                                          fd_table[a1]->node.first_cluster == PTY_FD_MASTER,
+            if (fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER || fd_file(fd_table, a1)->node.first_cluster == PTY_FD_SLAVE) {
+                return (uint64_t)pty_read((int)fd_file(fd_table, a1)->current_cluster,
+                                          fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER,
                                           (void *)a2, (uint32_t)a3, (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
             }
-            if (fd_table[a1]->node.first_cluster < 0xFFFFFF00u)   /* an ext2 file */
-                return (uint64_t)file_rw(fd_table[a1], false, a2, a3);
-            return vfs_read(fd_table[a1], (void *)a2, (uint32_t)a3);
+            if (fd_file(fd_table, a1)->node.first_cluster < 0xFFFFFF00u)   /* an ext2 file */
+                return (uint64_t)file_rw(fd_file(fd_table, a1), false, a2, a3);
+            return vfs_read(fd_file(fd_table, a1), (void *)a2, (uint32_t)a3);
             
         case 1: // SYS_write (Linux standard)
             /* Same fix as SYS_read above: only take the raw
@@ -3644,23 +3774,23 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 return a3;
             }
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-1;
             }
-            if (is_kobj_fd(fd_table[a1])) {
+            if (is_kobj_fd(fd_file(fd_table, a1))) {
                 UIoVecR v = { (const uint8_t *)a2, a3 };
-                return (uint64_t)kobj_writev(fd_table[a1], fd_oflags[a1], &v, 1);
+                return (uint64_t)kobj_writev(fd_file(fd_table, a1), fd_oflags[a1], &v, 1);
             }
-            if (fd_table[a1]->node.first_cluster == PROCNS_FD) {
+            if (fd_file(fd_table, a1)->node.first_cluster == PROCNS_FD) {
                 if ((fd_oflags[a1] & 3) == LINUX_O_RDONLY) return (uint64_t)-9;
                 char kb[64];
                 if (a3 >= sizeof(kb)) return (uint64_t)-22;
                 if (copy_from_user(kb, (const void *)a2, a3) != 0) return (uint64_t)-14;
-                return (uint64_t)sandbox_proc_write((int)fd_table[a1]->current_cluster,
-                                                    fd_table[a1]->dir_entry_sector, kb, (uint32_t)a3);
+                return (uint64_t)sandbox_proc_write((int)fd_file(fd_table, a1)->current_cluster,
+                                                    fd_file(fd_table, a1)->dir_entry_sector, kb, (uint32_t)a3);
             }
-            if (fd_table[a1]->node.first_cluster == 0xFFFFFFFB || fd_table[a1]->node.first_cluster == 0xFFFFFFFC) {
-                uint32_t pipe_idx = fd_table[a1]->current_cluster;
+            if (fd_file(fd_table, a1)->node.first_cluster == 0xFFFFFFFB || fd_file(fd_table, a1)->node.first_cluster == 0xFFFFFFFC) {
+                uint32_t pipe_idx = fd_file(fd_table, a1)->current_cluster;
                 if (pipe_idx < MAX_PIPES && g_pipes[pipe_idx] != NULL) {
                     /* Non-blocking + atomic (POSIX PIPE_BUF): a small message either
                        fits whole or fails, never a torn half-message; a larger
@@ -3669,32 +3799,32 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        IF=0 (SFMASK) and pipe_write() only sleeps when it
                        can't proceed, which these checks rule out. */
                     KPipe *kp = g_pipes[pipe_idx];
-                    return (uint64_t)kpipe_io(kp, fd_table[a1]->node.first_cluster, true, a2, a3,
+                    return (uint64_t)kpipe_io(kp, fd_file(fd_table, a1)->node.first_cluster, true, a2, a3,
                                               (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
                 }
                 return (uint64_t)-1;
             }
-            if (fd_table[a1]->node.first_cluster == SOCK_FD_TCP) {
-                if (fd_table[a1]->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
-                TcpConnection *conn = tcp_get_connection((int)fd_table[a1]->current_cluster);
+            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP) {
+                if (fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
+                TcpConnection *conn = tcp_get_connection((int)fd_file(fd_table, a1)->current_cluster);
                 if (!conn) return (uint64_t)-104; // ECONNRESET
                 int n = tcp_send(conn, (const void *)a2, (uint32_t)a3);
                 if (n < 0) return (uint64_t)-1;
                 return (uint64_t)n;
             }
-            if (fd_table[a1]->node.first_cluster == SOCK_FD_UDP) {
-                int n = udp_socket_sendto((int)fd_table[a1]->current_cluster, (const void *)a2, (uint32_t)a3, 0, 0);
+            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP) {
+                int n = udp_socket_sendto((int)fd_file(fd_table, a1)->current_cluster, (const void *)a2, (uint32_t)a3, 0, 0);
                 if (n < 0) return (uint64_t)-1;
                 return (uint64_t)n;
             }
-            if (fd_table[a1]->node.first_cluster == PTY_FD_MASTER || fd_table[a1]->node.first_cluster == PTY_FD_SLAVE) {
-                return (uint64_t)pty_write((int)fd_table[a1]->current_cluster,
-                                           fd_table[a1]->node.first_cluster == PTY_FD_MASTER,
+            if (fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER || fd_file(fd_table, a1)->node.first_cluster == PTY_FD_SLAVE) {
+                return (uint64_t)pty_write((int)fd_file(fd_table, a1)->current_cluster,
+                                           fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER,
                                            (const void *)a2, (uint32_t)a3, (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
             }
-            if (fd_table[a1]->node.first_cluster < 0xFFFFFF00u)   /* an ext2 file */
-                return (uint64_t)file_rw(fd_table[a1], true, a2, a3);
-            return vfs_write(fd_table[a1], (const void *)a2, (uint32_t)a3);
+            if (fd_file(fd_table, a1)->node.first_cluster < 0xFFFFFF00u)   /* an ext2 file */
+                return (uint64_t)file_rw(fd_file(fd_table, a1), true, a2, a3);
+            return vfs_write(fd_file(fd_table, a1), (const void *)a2, (uint32_t)a3);
 
         case 20: // SYS_writev (Linux standard)
             {
@@ -3741,16 +3871,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     return total_written;
                 }
 
-                if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+                if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                     return (uint64_t)-1;
                 }
-                if (is_kobj_fd(fd_table[a1])) {
+                if (is_kobj_fd(fd_file(fd_table, a1))) {
                     UIoVecR v[IOV_MAX_LOCAL];
                     for (int i = 0; i < iovcnt; i++) {
                         v[i].base = (const uint8_t *)kiov[i].iov_base;
                         v[i].len = kiov[i].iov_base ? kiov[i].iov_len : 0;
                     }
-                    return (uint64_t)kobj_writev(fd_table[a1], fd_oflags[a1], v, iovcnt);
+                    return (uint64_t)kobj_writev(fd_file(fd_table, a1), fd_oflags[a1], v, iovcnt);
                 }
                 /* Everything else: one write() per entry, so pipes/PTYs/TCP
                    get their own paths instead of vfs_write(). */
@@ -3838,8 +3968,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 return (uint64_t)-9; /* -EBADF */
             }
             if (a1 <= 2) proc->std_closed |= (uint8_t)(1u << a1);
-            if (IS_DRM_DEV(fd_table[a1]->node.first_cluster))
-                drm_release(fd_table[a1]->current_cluster, proc->pid, true);
             /* The next open()/socket() reusing this number must not inherit
                this fd's O_NONBLOCK or FD_CLOEXEC (only some creators set
                them). */
@@ -3869,8 +3997,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (!(a3 & 4) && fd <= 2) proc->std_closed |= (uint8_t)(1u << fd);
                     if (!fd_table[fd]) continue;
                     if (a3 & 4) { fd_flags[fd] |= FD_CLOEXEC; continue; }  /* CLOSE_RANGE_CLOEXEC */
-                    if (IS_DRM_DEV(fd_table[fd]->node.first_cluster))
-                        drm_release(fd_table[fd]->current_cluster, proc->pid, true);
                     fd_oflags[fd] = 0;
                     fd_flags[fd] = 0;
                     VfsFile *f = fd_table[fd];
@@ -3928,29 +4054,29 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 8: // SYS_lseek (Linux standard)
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-9; /* -EBADF */
             }
             {
-                uint32_t sfc = fd_table[a1]->node.first_cluster;
+                uint32_t sfc = fd_file(fd_table, a1)->node.first_cluster;
                 if (sfc == USOCK_FD || sfc == TIMERFD_FD || sfc == INOTIFY_FD || sfc == 0xFFFFFFFA || sfc == 0xFFFFFFFB ||
                     sfc == 0xFFFFFFFC || sfc == SOCK_FD_TCP || sfc == SOCK_FD_UDP ||
                     sfc == PTY_FD_MASTER || sfc == PTY_FD_SLAVE) return (uint64_t)-29; /* -ESPIPE */
                 if (sfc == DEV_NULL || sfc == 0xFFFFFFED || sfc == DEV_URANDOM) return 0;
             }
-            if (fd_table[a1]->node.first_cluster == MEMFD_FD) {
-                int64_t base = (a3 == 0) ? 0 : (a3 == 1) ? (int64_t)fd_table[a1]->offset
-                             : (a3 == 2) ? (int64_t)memfd_size((int)fd_table[a1]->current_cluster) : -1;
+            if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD) {
+                int64_t base = (a3 == 0) ? 0 : (a3 == 1) ? (int64_t)fd_file(fd_table, a1)->offset
+                             : (a3 == 2) ? (int64_t)memfd_size((int)fd_file(fd_table, a1)->current_cluster) : -1;
                 if (base < 0) return (uint64_t)-22; /* -EINVAL (SEEK_DATA/HOLE unsupported) */
                 int64_t pos = base + (int64_t)a2;
                 if (pos < 0 || pos > 0xFFFFFFFFLL) return (uint64_t)-22;
-                fd_table[a1]->offset = (uint32_t)pos;
+                fd_file(fd_table, a1)->offset = (uint32_t)pos;
                 return (uint64_t)pos;
             }
             {
                 /* the new offset is the result (vfs_seek says only ok or
                    not): programs check lseek(fd, off, SEEK_SET) == off */
-                VfsFile *f = fd_table[a1];
+                VfsFile *f = fd_file(fd_table, a1);
                 pos_load(f);
                 int64_t size = (int64_t)f->node.size, cur = (int64_t)f->offset, off = (int64_t)a2, pos;
                 switch (a3) {
@@ -4017,7 +4143,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 // Check if mapping the framebuffer character device /dev/fb0
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL && fd_table[fd]->node.first_cluster == 0xFFFFFFF0) {
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL && fd_file(fd_table, a5)->node.first_cluster == 0xFFFFFFF0) {
                     if (!g_boot_info) return 0;
                     extern uint64_t fb_active_phys_addr(void);
                     uint64_t fb_phys = fb_active_phys_addr();
@@ -4057,8 +4183,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 /* /dev/wynhw (kernel/hwdev.c): a BAR or a DMA buffer by its
                    physical address -- root's, outside any sandbox */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == DEV_HW) {
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    fd_file(fd_table, a5)->node.first_cluster == DEV_HW) {
                     extern int hwdev_mmap_check(uint64_t phys, uint64_t len, uint64_t *cache);
                     if (!sandbox_capable_host(sched_current()->proc, 17 /* CAP_SYS_RAWIO */)) return (uint64_t)-1;
                     uint64_t cache = 0;
@@ -4079,10 +4205,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 // dma-buf (PRIME fd): the same BO pages, from offset 0
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == DRM_PRIME_FD) {
-                    uint64_t bo_phys;
-                    if (drm_prime_mmap_lookup(fd_table[fd]->current_cluster, offset, size_aligned, &bo_phys) != 0)
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    fd_file(fd_table, a5)->node.first_cluster == DRM_PRIME_FD) {
+                    uint64_t bo_phys = sched_current()->mmap_phys;   /* gpu_pin() */
+                    if (!bo_phys)
                         return (uint64_t)-22; /* -EINVAL */
                     uint64_t virt_addr = addr & ~(uint64_t)(PAGE_SIZE - 1);
                     if (!(flags & 0x10) || virt_addr == 0) { // MAP_FIXED is 0x10
@@ -4097,17 +4223,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     PageTable *pml4 = vmm_get_current_pml4();
                     for (uint64_t i = 0; i < pages; i++) {
                         user_unmap_page(pml4, virt_addr + i * PAGE_SIZE);
-                        pmm_page_incref((void *)(uintptr_t)(bo_phys + i * PAGE_SIZE));
                         vmm_map_page(pml4, virt_addr + i * PAGE_SIZE, bo_phys + i * PAGE_SIZE, pflags);
                     }
+                    sched_current()->mmap_phys = 0;      /* the references are the mapping's */
                     return virt_addr;
                 }
 
                 // DRM buffer object (VIRTGPU_MAP offset): the BO owns the pages
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    IS_DRM_DEV(fd_table[fd]->node.first_cluster)) {
-                    uint64_t bo_phys;
-                    if (drm_mmap_lookup(fd_table[fd]->current_cluster, offset, size_aligned, &bo_phys) != 0)
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    IS_DRM_DEV(fd_file(fd_table, a5)->node.first_cluster)) {
+                    uint64_t bo_phys = sched_current()->mmap_phys;   /* gpu_pin() */
+                    if (!bo_phys)
                         return (uint64_t)-22; /* -EINVAL */
                     uint64_t virt_addr = addr & ~(uint64_t)(PAGE_SIZE - 1);
                     if (!(flags & 0x10) || virt_addr == 0) { // MAP_FIXED is 0x10
@@ -4122,15 +4248,15 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     PageTable *pml4 = vmm_get_current_pml4();
                     for (uint64_t i = 0; i < pages; i++) {
                         user_unmap_page(pml4, virt_addr + i * PAGE_SIZE);
-                        pmm_page_incref((void *)(uintptr_t)(bo_phys + i * PAGE_SIZE));
                         vmm_map_page(pml4, virt_addr + i * PAGE_SIZE, bo_phys + i * PAGE_SIZE, pflags);
                     }
+                    sched_current()->mmap_phys = 0;      /* the references are the mapping's */
                     return virt_addr;
                 }
 
                 // Check if mapping a SHM segment (SYS_shm_create, case 407)
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL && fd_table[fd]->node.first_cluster == 0xFFFFFFFD) {
-                    int seg_idx = (int)fd_table[fd]->current_cluster;
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL && fd_file(fd_table, a5)->node.first_cluster == 0xFFFFFFFD) {
+                    int seg_idx = (int)fd_file(fd_table, a5)->current_cluster;
                     if (seg_idx < 0 || seg_idx >= MAX_SHM_SEGMENTS || g_shm_segments[seg_idx].phys_addr == 0) {
                         return (uint64_t)-1;
                     }
@@ -4167,9 +4293,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    PAGE_SHARED_REF tells munmap()/teardown to drop it and
                    fork() to take one for the child. MAP_PRIVATE falls through to the
                    generic path, which copies. */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == MEMFD_FD && (flags & 0x01 /* MAP_SHARED */)) {
-                    int mi = (int)fd_table[fd]->current_cluster;
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    fd_file(fd_table, a5)->node.first_cluster == MEMFD_FD && (flags & 0x01 /* MAP_SHARED */)) {
+                    int mi = (int)fd_file(fd_table, a5)->current_cluster;
                     if (offset & (PAGE_SIZE - 1)) return (uint64_t)-22; /* -EINVAL */
                     /* a read-only fd maps no writable shared view (Linux: -EACCES) --
                        Chromium's read-only shared memory relies on it */
@@ -4178,7 +4304,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     /* nothing mapped yet: each page comes on its first touch
                        (kernel/vma.c, VMA_MEMFD) -- they were all taken here,
                        so a big buffer cost its whole size at once */
-                    VmaFile *mfile = vma_file_memfd(fd_table[fd]);
+                    VmaFile *mfile = vma_file_memfd(fd_file(fd_table, a5));
                     if (!mfile) return (uint64_t)-12;
                     PageTable *pml4 = vmm_get_current_pml4();
                     Process *mproc = sched_current()->proc;
@@ -4293,16 +4419,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    would touch. Device and memfd mappings keep their own
                    paths above/below. */
                 if (!(flags & 0x20) && !(flags & 0x8000) &&
-                    fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    !fd_table[fd]->node.is_dir &&
-                    fd_table[fd]->node.first_cluster < 0xFFFFFF00u) {
+                    fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    !fd_file(fd_table, a5)->node.is_dir &&
+                    fd_file(fd_table, a5)->node.first_cluster < 0xFFFFFF00u) {
                     /* MAP_SHARED: one frame per page for every shared
                        mapping, written back (kernel/vma.c); writable only
                        through a descriptor open for writing, as on Linux */
                     const bool shared = (flags & 0x01) != 0;
                     if (shared && (offset & (PAGE_SIZE - 1))) return (uint64_t)-22;                  /* -EINVAL */
                     if (shared && (prot & 0x2) && (fd_oflags[fd] & 3) != 2) return (uint64_t)-13; /* -EACCES */
-                    VmaFile *vf = vma_file_new(fd_table[fd]);
+                    VmaFile *vf = vma_file_new(fd_file(fd_table, a5));
                     if (vf) {   /* else: read it all below, as before */
                         uint32_t fprot = (uint32_t)prot & (VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC);
                         if (!vma_insert_file(sched_current()->proc, virt_addr, virt_addr + size_aligned,
@@ -4347,17 +4473,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 // If not MAP_ANONYMOUS (0x20), load file contents
                 if (!(flags & 0x20)) {
-                    if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                        fd_table[fd]->node.first_cluster == MEMFD_FD) {
+                    if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                        fd_file(fd_table, a5)->node.first_cluster == MEMFD_FD) {
                         /* MAP_PRIVATE memfd: a private copy of its contents */
-                        memfd_pread((int)fd_table[fd]->current_cluster, offset, (void *)(uintptr_t)virt_addr, len);
-                    } else if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL) {
-                        VfsFile *file = fd_table[fd];
-                        uint32_t prev_pos = file->offset;
-                        vfs_seek(file, (int32_t)offset, 0); // SEEK_SET is 0
-                        uint32_t read_bytes = vfs_read(file, (void *)(uintptr_t)virt_addr, (uint32_t)len);
-                        vfs_seek(file, (int32_t)prev_pos, 0); // restore file position
-                        (void)read_bytes;
+                        memfd_pread((int)fd_file(fd_table, a5)->current_cluster, offset, (void *)(uintptr_t)virt_addr, len);
+                    } else if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL) {
+                        (void)file_prw(fd_file(fd_table, (uint64_t)fd), false, virt_addr, len, offset);
                     }
                 }
 
@@ -4731,23 +4852,18 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return signal_rt_return(regs);
 
         case 17: // SYS_pread64 (Linux standard)
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-9; /* -EBADF */
             }
             if (a3 != 0 && !user_prepare_write(a2, a3)) {
                 return (uint64_t)-14; /* -EFAULT */
             }
-            if (fd_table[a1]->node.first_cluster == MEMFD_FD) {
-                return (uint64_t)memfd_pread((int)fd_table[a1]->current_cluster, a4, (void *)a2, a3);
+            if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD) {
+                return (uint64_t)memfd_pread((int)fd_file(fd_table, a1)->current_cluster, a4, (void *)a2, a3);
             }
-            if (fd_table[a1]->node.first_cluster == USOCK_FD) return (uint64_t)-29; /* -ESPIPE */
+            if (fd_file(fd_table, a1)->node.first_cluster == USOCK_FD) return (uint64_t)-29; /* -ESPIPE */
             {
-                VfsFile *file = fd_table[a1];
-                uint32_t prev_pos = file->offset;
-                vfs_seek(file, (int32_t)a4, 0); // SEEK_SET
-                uint32_t read_bytes = vfs_read(file, (void *)a2, (uint32_t)a3);
-                vfs_seek(file, (int32_t)prev_pos, 0); // restore pos
-                return read_bytes;
+                return (uint64_t)file_prw(fd_file(fd_table, a1), false, a2, a3, a4);
             }
 
         case 12: // SYS_brk (Linux standard)
@@ -4905,20 +5021,21 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (nsr) return (uint64_t)nsr;
                 uint64_t saved_rsp = regs->rsp;
                 if (a2) regs->rsp = a2;           /* child runs on the given stack */
-                g_fork_share_mm = vfork_mode;
-                g_last_fork_child = NULL;
+                Thread *self = sched_current();
+                self->fork_share_mm = vfork_mode;
+                self->fork_child = NULL;
                 uint64_t cpid = syscall_dispatcher(57, 0, 0, 0, 0, 0, regs);
-                g_fork_share_mm = false;
+                self->fork_share_mm = false;
                 regs->rsp = saved_rsp;
                 if ((int64_t)cpid < 0) { sandbox_clone_abort(); return cpid; }
-                Process *cp = g_last_fork_child;
+                Process *cp = (Process *)self->fork_child;
                 if (cp) sandbox_clone_apply(cp, a1);
                 Thread *ct = cp ? cp->main_thread : NULL;
                 if (ct) {
                     uint32_t ctidv = (uint32_t)pid_to_ns(ct->id, cp);   /* its own tid, as it sees it */
-                    if ((a1 & 0x01000000) && a4) poke_user_u32(cp->pml4, a4, ctidv); /* CLONE_CHILD_SETTID */
+                    if ((a1 & 0x01000000) && a4) poke_user_u32(cp, a4, ctidv); /* CLONE_CHILD_SETTID */
                     if (a1 & 0x00200000) ct->clear_tid = (uint32_t *)a4;             /* CLONE_CHILD_CLEARTID */
-                    if ((a1 & 0x00100000) && a3) *(int *)(uintptr_t)a3 = (int)cpid;  /* CLONE_PARENT_SETTID: ours */
+                    if ((a1 & 0x00100000) && a3) { int pv = (int)cpid; copy_to_user((void *)a3, &pv, sizeof(pv)); }  /* CLONE_PARENT_SETTID: ours */
                 }
                 if (vfork_mode && cp) {
                     extern uint64_t timer_get_ms(void);
@@ -4959,6 +5076,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* CLONE_SETTLS (0x80000): tls = a5, user half only (see
                    arch_prctl). Without the flag the child keeps ours. */
                 t->alt_sp = t->alt_size = 0;   /* a new thread has no signal stack (Linux) */
+                signal_inherit(t, false);
                 if (a1 & 0x80000) t->tls_base = (a5 < 0x0000800000000000ULL) ? a5 : 0;
                 else              t->tls_base = sched_current()->tls_base;
                 t->user_gs_base = sched_current()->user_gs_base;   /* (as Linux: a new thread keeps it) */
@@ -5007,17 +5125,25 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 Process *parent = sched_current()->proc;
                 {
                     int64_t fr = sandbox_fork_check(parent);   /* its pid namespace takes it */
-                    if (fr) { g_fork_share_mm = false; return (uint64_t)fr; }
+                    if (fr) { sched_current()->fork_share_mm = false; return (uint64_t)fr; }
                 }
 
                 /* vfork: the child borrows the parent's address space as-is
                    (no copy, no COW) -- see Process.vfork_shared. */
-                bool share_mm = g_fork_share_mm;
-                g_fork_share_mm = false;
+                bool share_mm = sched_current()->fork_share_mm;
+                sched_current()->fork_share_mm = false;
                 PageTable *child_pml4 = share_mm ? parent->pml4 : vmm_new_process_pml4();
                 if (!child_pml4) return (uint64_t)-12; /* -ENOMEM */
 
+                /* The parent's memory held for its copy -- the page tables,
+                   the VMAs, the heap's bounds -- and let go before the open
+                   files: a dma-buf's reference takes the GPU driver's mutex,
+                   whose holder may be waiting for this memory (a deadlock
+                   that stopped the whole desktop on the laptop). */
+                KMutex *parent_mm = parent->mm;
+                kmutex_lock(parent_mm);
                 if (!share_mm && !vmm_cow_clone_user_pages(parent->pml4, child_pml4)) {
+                    kmutex_unlock(parent_mm);
                     /* Unwinds whatever pages THIS call managed to
                        COW-share before hitting OOM (each was refcounted
                        on both sides -- freeing here drops the child's
@@ -5032,6 +5158,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 Process *child = process_create(child_pml4);
                 if (!child) {
+                    kmutex_unlock(parent_mm);
                     if (!share_mm) vmm_destroy_process_pml4(child_pml4);
                     return (uint64_t)-12; /* -ENOMEM */
                 }
@@ -5053,7 +5180,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 memcpy(child->sig_acts, parent->sig_acts, sizeof(parent->sig_acts));
                 /* seccomp, capabilities, chroot, namespaces (kernel/sandbox.c) */
                 sandbox_fork(child, parent);
-                g_last_fork_child = child;
+                sched_current()->fork_child = child;
+                if (share_mm) child->mm = parent->mm;        /* one address space: one lock */
                 /* Heap pages themselves were already deep-copied/COW-shared
                    by vmm_cow_clone_user_pages() above (they're ordinary
                    PAGE_USER leaves in that range, same as any other); this
@@ -5073,6 +5201,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    munmap/the page fault handler's vma_find() lookups work
                    identically in both processes after the fork. */
                 vma_clone_list(child, parent);
+                kmutex_unlock(parent_mm);
 
                 /* fork() inherits every open fd as-is -- FD_CLOEXEC only
                    matters across an exec(), which fork() alone doesn't do.
@@ -5108,7 +5237,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (child_thread) { child_thread->id = child->pid; /* main thread: tid == pid */
                                     child_thread->user_gs_base = sched_current()->user_gs_base;
                                     child_thread->alt_sp = sched_current()->alt_sp;   /* fork keeps it */
-                                    child_thread->alt_size = sched_current()->alt_size; }
+                                    child_thread->alt_size = sched_current()->alt_size;
+                                    signal_inherit(child_thread, true); }
                 child->main_thread = child_thread;
                 child->thread_count = 1;
 
@@ -5252,6 +5382,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* The old image's bookkeeping goes only now, past the target
                    check: freed before it, a failing execve() returned into an
                    image whose untouched lazy pages could no longer fault in. */
+                /* The new image is made under the process's own lock (a vfork
+                   child's so far was its parent's), held to the end of
+                   elf_load(). */
+                KMutex *own_mm = &exec_proc->mm_own;
+                kmutex_lock(own_mm);
                 vma_free_list(exec_proc);
 
                 /* Same reasoning as the VMA list above: the old image's heap
@@ -5280,10 +5415,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (exec_vfork) {
                     PageTable *own = vmm_new_process_pml4();
                     if (!own) {
+                        kmutex_unlock(own_mm);
                         for (int k = 0; k < argc_e; k++) kfree(argv_bufs_e[k]);
                         for (int k = 0; k < envc_e; k++) kfree(envp_bufs_e[k]);
                         return (uint64_t)-12; /* -ENOMEM, parent's memory untouched */
                     }
+                    exec_proc->mm = own_mm;
                     exec_proc->pml4 = own;
                     exec_proc->vfork_shared = false;
                     pml4 = own;
@@ -5301,8 +5438,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    syscall exit path FXRSTORs this image) */
                 thread_fx_default(thread_fx_user(sched_current()));
 
+                /* A setuid/setgid program runs as its file's owner/group
+                   (elf_load does it, on the file it opened). Not with
+                   no_new_privs, nor inside a user namespace (a chroot of its
+                   own could hold any setuid file), nor while other threads
+                   of the caller live: exec does not end them here, and they
+                   would be root too. */
+                exec_proc->exec_setid = !sandbox_exec_ignores_setid(exec_proc) && exec_proc->thread_count <= 1;
                 bool execve_ok = elf_load(kernel_path, &entry_point, &stack_top, pml4,
                                           have_argv_e ? kargv_e : NULL, have_envp_e ? kenvp_e : NULL, exec_proc);
+                kmutex_unlock(own_mm);
+                exec_proc->exec_setid = false;
                 for (int k = 0; k < argc_e; k++) kfree(argv_bufs_e[k]);
                 for (int k = 0; k < envc_e; k++) kfree(envp_bufs_e[k]);
                 if (!execve_ok) {
@@ -5346,18 +5492,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     uint32_t k = 0;
                     while (rp[k] && k < sizeof(exec_proc->exe_path) - 1) { exec_proc->exe_path[k] = rp[k]; k++; }
                     exec_proc->exe_path[k] = 0;
-                }
-                /* a setuid/setgid program runs as its file's owner/group */
-                {
-                    VfsStat xst;
-                    if (vfs_stat(kernel_path, &xst) && !xst.is_dir) {
-                        /* not with no_new_privs, nor inside a user namespace
-                           (a chroot of its own could hold any setuid file) */
-                        if (!sandbox_exec_ignores_setid(exec_proc)) {
-                            if (xst.mode & 04000) exec_proc->uid = exec_proc->suid = xst.uid;
-                            if (xst.mode & 02000) exec_proc->gid = exec_proc->sgid = xst.gid;
-                        }
-                    }
                 }
                 sandbox_exec(exec_proc);
                 signal_exec_reset(sched_current(), exec_proc);
@@ -5633,58 +5767,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 return child->pid;
             }
 
-        case 409: // SYS_wynland_elevate(password_ptr) -- Phase 5's minimal
-                   // password gate. Not cryptographically secure -- a
-                   // plain string compare against a constant compiled
-                   // into the kernel (no crypto library exists in this
-                   // tree). A real, working, auditable authentication
-                   // boundary, not a hardened one; documented as such
-                   // rather than overclaimed. On match, elevates the
-                   // CALLING process's own uid to 0 IN PLACE (like `su`,
-                   // not spawning a new process) -- any command it later
-                   // runs via SYS_spawn_argv (408, PROC_UID_INHERIT)
-                   // correctly inherits uid 0.
-            {
-                /* Checked against the salted hash in /etc/shadow
-                   (kernel/auth.c); it was a constant in this file.
-                   -ENOENT: no root password yet (`ary login` sets one). */
-                if (!a1) return (uint64_t)-14;
-                char given[128];
-                if (strncpy_from_user(given, (const void *)a1, sizeof(given)) < 0) {
-                    return (uint64_t)-14; /* -EFAULT */
-                }
-                if (!auth_root_password_set()) return (uint64_t)-2;
-                if (auth_check_root(given)) {
-                    Process *ep = sched_current()->proc;
-                    ep->uid = ep->ruid = ep->suid = 0;
-                    ep->gid = ep->rgid = ep->sgid = 0;
-                    return 0;
-                }
-                /* like sudo: a wrong password costs a couple of seconds,
-                   so guessing it by brute force is not practical */
-                sched_sleep_ms(2000);
-                return (uint64_t)-13; /* -EACCES */
-            }
-
-        case 413: // SYS_ary_passwd(new_password, old_password): set the root
-                  // password. Allowed for root, or with the current password.
-                  // (It also let anyone set the first one, which with user
-                  // accounts -- where none is usually set -- was a way to
-                  // root through 409. Setting the first one is root's now.)
-            {
-                char npw[128], opw[128] = {0};
-                if (!a1 || strncpy_from_user(npw, (const void *)a1, sizeof(npw)) < 0) return (uint64_t)-14;
-                if (a2 && strncpy_from_user(opw, (const void *)a2, sizeof(opw)) < 0) return (uint64_t)-14;
-                if (!npw[0]) return (uint64_t)-22; /* -EINVAL: empty */
-                bool allowed = sched_current()->proc->uid == 0 ||
-                               (a2 && auth_root_password_set() && auth_check_root(opw));
-                if (!allowed) { sched_sleep_ms(2000); return (uint64_t)-13; } /* -EACCES */
-                return auth_set_root(npw) ? 0 : (uint64_t)-5; /* -EIO */
-            }
-
-        case 414: // SYS_ary_status: 1 when a root password is set, else 0
-            return auth_root_password_set() ? 1 : 0;
-
         case 105: // SYS_setuid(uid): root sets all three; others only the effective one, to an id they have
             {
                 Process *pr = sched_current()->proc;
@@ -5698,8 +5780,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 91:  // SYS_fchmod(fd, mode): GLib's g_file_set_contents() sets the mode this way
             {
-                if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;   /* -EBADF */
-                int r = vfs_fchmod(fd_table[a1], (uint32_t)a2);
+                if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;   /* -EBADF */
+                int r = vfs_fchmod(fd_file(fd_table, a1), (uint32_t)a2);
                 return r > 0 ? 0 : r == 0 ? (uint64_t)-1 /* -EPERM */ : (uint64_t)-22; /* -EINVAL */
             }
 
@@ -5899,8 +5981,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 void *argp = (void *)a3;
 
                 /* /dev/wynhw: raw PCI for a user-space driver (kernel/hwdev.c) */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] &&
-                    fd_table[fd]->node.first_cluster == DEV_HW) {
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) &&
+                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DEV_HW) {
                     extern int hwdev_ioctl(uint64_t req, void *argp);
                     if (!sandbox_capable_host(proc, 17 /* CAP_SYS_RAWIO */)) return (uint64_t)-1;
                     return (uint64_t)(int64_t)hwdev_ioctl(request, argp);
@@ -5909,9 +5991,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* the network interfaces by name (glibc's if_nametoindex,
                    bubblewrap bringing up a network namespace's loopback): "lo",
                    index 1, up; eth0 when the network is the host's */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] &&
-                    (fd_table[fd]->node.first_cluster == USOCK_FD || fd_table[fd]->node.first_cluster == SOCK_FD_TCP ||
-                     fd_table[fd]->node.first_cluster == SOCK_FD_UDP) &&
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) &&
+                    (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == USOCK_FD || fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_TCP ||
+                     fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_UDP) &&
                     (request == 0x8933 || request == 0x8913 || request == 0x8914 || request == 0x8910)) {
                     uint8_t ifr[40];
                     if (copy_from_user(ifr, argp, sizeof(ifr)) != 0) return (uint64_t)-14;
@@ -5935,7 +6017,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 /* any fd: FIONBIO sets O_NONBLOCK (Python's setblocking() for
                    sockets), FIOCLEX/FIONCLEX the close-on-exec flag */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
                     (request == 0x5421 || request == 0x5451 || request == 0x5450)) {
                     if (request == 0x5451) { fd_flags[fd] |= FD_CLOEXEC; return 0; }
                     if (request == 0x5450) { fd_flags[fd] &= ~FD_CLOEXEC; return 0; }
@@ -5946,10 +6028,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 /* FIONREAD on a pipe: what is waiting in it (QProcess reads
                    that much; without it, a byte per wakeup -- and loses the rest) */
-                if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    (fd_table[fd]->node.first_cluster == 0xFFFFFFFA || fd_table[fd]->node.first_cluster == 0xFFFFFFFB) &&
-                    fd_table[fd]->current_cluster < MAX_PIPES && g_pipes[fd_table[fd]->current_cluster]) {
-                    KPipe *p = g_pipes[fd_table[fd]->current_cluster];
+                if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == 0xFFFFFFFA || fd_file(fd_table, (uint64_t)fd)->node.first_cluster == 0xFFFFFFFB) &&
+                    fd_file(fd_table, (uint64_t)fd)->current_cluster < MAX_PIPES && g_pipes[fd_file(fd_table, (uint64_t)fd)->current_cluster]) {
+                    KPipe *p = g_pipes[fd_file(fd_table, (uint64_t)fd)->current_cluster];
                     int n = p->is_eventfd ? 8 : (int)p->count;
                     return copy_to_user(argp, &n, 4) ? (uint64_t)-14 : 0;
                 }
@@ -5957,35 +6039,35 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    send copies it all to the peer's queue) -- Firefox's Wayland
                    proxy: "Inappropriate ioctl for device", no window */
                 if ((request == 0x541B || request == 0x5411) && fd >= 0 && fd < MAX_OPEN_FILES &&
-                    fd_table[fd] != NULL && fd_table[fd]->node.first_cluster == USOCK_FD) {
-                    int64_t n = request == 0x5411 ? 0 : usock_pending((int)fd_table[fd]->current_cluster);
+                    fd_file(fd_table, (uint64_t)fd) != NULL && fd_file(fd_table, (uint64_t)fd)->node.first_cluster == USOCK_FD) {
+                    int64_t n = request == 0x5411 ? 0 : usock_pending((int)fd_file(fd_table, (uint64_t)fd)->current_cluster);
                     if (n < 0) return (uint64_t)n;
                     int v = (int)n;
                     return copy_to_user(argp, &v, 4) ? (uint64_t)-14 : 0;
                 }
                 /* FIONREAD on inotify: the bytes of events waiting (Qt's
                    QFileSystemWatcher asks first, and reads nothing at 0) */
-                if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == INOTIFY_FD) {
-                    int n = (int)inotify_pending((int)fd_table[fd]->current_cluster);
+                if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == INOTIFY_FD) {
+                    int n = (int)inotify_pending((int)fd_file(fd_table, (uint64_t)fd)->current_cluster);
                     return copy_to_user(argp, &n, 4) ? (uint64_t)-14 : 0;
                 }
                 /* DRM render/card node: straight to the virtio-gpu DRM layer
                    (hot path -- EXECBUFFER per draw batch -- so before the
                    per-call serial log below). */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    IS_DRM_DEV(fd_table[fd]->node.first_cluster)) {
-                    return (uint64_t)drm_ioctl(&fd_table[fd]->current_cluster, request, a3);
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    IS_DRM_DEV(fd_file(fd_table, (uint64_t)fd)->node.first_cluster)) {
+                    return (uint64_t)drm_ioctl(&fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
                 }
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == DRM_SYNC_FD) {
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DRM_SYNC_FD) {
                     extern int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp);
-                    return (uint64_t)i915_syncfile_ioctl(fd_table[fd]->current_cluster, request, a3);
+                    return (uint64_t)i915_syncfile_ioctl(fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
                 }
                 /* /dev/dsp: OSS ioctls to the HD Audio driver */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    fd_table[fd]->node.first_cluster == DEV_DSP) {
-                    return (uint64_t)hda_dsp_ioctl(request, a3, &fd_table[fd]->current_cluster);
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DEV_DSP) {
+                    return (uint64_t)hda_dsp_ioctl(request, a3, &fd_file(fd_table, (uint64_t)fd)->current_cluster);
                 }
 
                 {
@@ -6000,11 +6082,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 // terminals: kernel/tty.c (TIOCGPTPEER makes an fd: here)
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL &&
-                    (fd_table[fd]->node.first_cluster == PTY_FD_MASTER ||
-                     fd_table[fd]->node.first_cluster == PTY_FD_SLAVE)) {
-                    int idx = (int)fd_table[fd]->current_cluster;
-                    bool master = fd_table[fd]->node.first_cluster == PTY_FD_MASTER;
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == PTY_FD_MASTER ||
+                     fd_file(fd_table, (uint64_t)fd)->node.first_cluster == PTY_FD_SLAVE)) {
+                    int idx = (int)fd_file(fd_table, (uint64_t)fd)->current_cluster;
+                    bool master = fd_file(fd_table, (uint64_t)fd)->node.first_cluster == PTY_FD_MASTER;
                     if (request == 0x5421) { /* FIONBIO */
                         int on;
                         if (copy_from_user(&on, argp, 4) != 0) return (uint64_t)-14;
@@ -6019,7 +6101,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 // Handle Framebuffer ioctl queries
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_table[fd] != NULL && fd_table[fd]->node.first_cluster == 0xFFFFFFF0) {
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL && fd_file(fd_table, (uint64_t)fd)->node.first_cluster == 0xFFFFFFF0) {
                     if (request == 0x4600) { // FBIOGET_VSCREENINFO
                         struct fb_var_screeninfo {
                             uint32_t xres;
@@ -6130,16 +6212,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 size_t total_read = 0;
-                if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) {
+                if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                     return (uint64_t)-9; /* -EBADF */
                 }
-                if (is_kobj_fd(fd_table[a1])) {
+                if (is_kobj_fd(fd_file(fd_table, a1))) {
                     UIoVecW v[IOV_MAX_LOCAL];
                     for (int i = 0; i < iovcnt; i++) {
                         v[i].base = (uint8_t *)kiov[i].iov_base;
                         v[i].len = kiov[i].iov_base ? kiov[i].iov_len : 0;
                     }
-                    return (uint64_t)kobj_readv(fd_table[a1], fd_oflags[a1], v, iovcnt);
+                    return (uint64_t)kobj_readv(fd_file(fd_table, a1), fd_oflags[a1], v, iovcnt);
                 }
                 /* Everything else: one read() per entry (pipes/PTYs/TCP get
                    their own paths instead of vfs_read()); stop at the first
@@ -6559,17 +6641,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 217: // SYS_getdents64 (Linux standard)
             {
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) {
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) {
                     return (uint64_t)-9; /* -EBADF */
                 }
                 if (a3 != 0 && !user_prepare_write(a2, a3)) {
                     return (uint64_t)-14; /* -EFAULT */
                 }
-                if (fd_table[fd]->node.first_cluster == PROCDIR_FD) {
+                if (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == PROCDIR_FD) {
                     /* a /proc directory: ".", "..", and for .../fd the open
                        descriptors (Python's subprocess and xargs close what
                        they list there); the offset counts entries */
-                    VfsFile *pf = fd_table[fd];
+                    VfsFile *pf = fd_file(fd_table, (uint64_t)fd);
                     const char *nm = pf->node.name;
                     uint32_t nl = 0;
                     while (nm[nl]) nl++;
@@ -6654,7 +6736,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     }
                     return used;
                 }
-                return (uint64_t)vfs_getdents(fd_table[fd], (void *)a2, (uint32_t)a3);
+                return (uint64_t)vfs_getdents(fd_file(fd_table, (uint64_t)fd), (void *)a2, (uint32_t)a3);
             }
 
         case 257: // SYS_openat (Linux standard) — open relative to dirfd
@@ -7113,20 +7195,20 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return (uint64_t)-38; /* -ENOSYS */
 
         case 77: // SYS_ftruncate(fd, length)
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) return (uint64_t)-9; /* -EBADF */
-            if (fd_table[a1]->node.first_cluster == MEMFD_FD) {
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
+            if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD) {
                 if ((int64_t)a2 < 0) return (uint64_t)-22;
-                return (uint64_t)memfd_truncate((int)fd_table[a1]->current_cluster, a2);
+                return (uint64_t)memfd_truncate((int)fd_file(fd_table, a1)->current_cluster, a2);
             }
             if ((fd_oflags[a1] & 3) == LINUX_O_RDONLY) return (uint64_t)-22;  /* -EINVAL: not open for writing */
             if ((int64_t)a2 < 0) return (uint64_t)-22;
             if (a2 > 0xFFFFFFFFull) return (uint64_t)-27;                     /* -EFBIG: 32-bit sizes */
-            return vfs_ftruncate(fd_table[a1], (uint32_t)a2) == 0 ? 0 : (uint64_t)-22;
+            return vfs_ftruncate(fd_file(fd_table, a1), (uint32_t)a2) == 0 ? 0 : (uint64_t)-22;
 
         case 285: // SYS_fallocate(fd, mode, offset, len)
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) return (uint64_t)-9; /* -EBADF */
-            if (fd_table[a1]->node.first_cluster == MEMFD_FD && a2 == 0) {
-                int mi = (int)fd_table[a1]->current_cluster;
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
+            if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD && a2 == 0) {
+                int mi = (int)fd_file(fd_table, a1)->current_cluster;
                 uint64_t end = a3 + a4;
                 if (end > memfd_size(mi)) return (uint64_t)memfd_truncate(mi, end);
                 return 0;
@@ -7134,19 +7216,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return (uint64_t)-95; /* -EOPNOTSUPP */
 
         case 18: // SYS_pwrite64(fd, buf, count, offset)
-            if (a1 >= MAX_OPEN_FILES || fd_table[a1] == NULL) return (uint64_t)-9; /* -EBADF */
+            if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
             if (a3 != 0 && !user_check_read(a2, a3)) return (uint64_t)-14; /* -EFAULT */
-            if (fd_table[a1]->node.first_cluster == MEMFD_FD) {
-                return (uint64_t)memfd_pwrite((int)fd_table[a1]->current_cluster, a4, (const void *)a2, a3);
+            if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD) {
+                return (uint64_t)memfd_pwrite((int)fd_file(fd_table, a1)->current_cluster, a4, (const void *)a2, a3);
             }
-            if (fd_table[a1]->node.first_cluster == USOCK_FD) return (uint64_t)-29; /* -ESPIPE */
+            if (fd_file(fd_table, a1)->node.first_cluster == USOCK_FD) return (uint64_t)-29; /* -ESPIPE */
             {
-                VfsFile *file = fd_table[a1];
-                uint32_t prev_pos = file->offset;
-                vfs_seek(file, (int32_t)a4, 0); // SEEK_SET
-                int written = vfs_write(file, (const void *)a2, (uint32_t)a3);
-                vfs_seek(file, (int32_t)prev_pos, 0); // restore pos
-                return (uint64_t)(int64_t)written;
+                return (uint64_t)file_prw(fd_file(fd_table, a1), true, a2, a3, a4);
             }
 
         case 63: // SYS_uname -- report as Linux so glibc-era software takes
@@ -7396,9 +7473,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 286: // SYS_timerfd_settime(fd, flags, new, old)
         case 287: // SYS_timerfd_gettime(fd, cur)
             {
-                if (a1 >= MAX_OPEN_FILES || !fd_table[a1] || fd_table[a1]->node.first_cluster != TIMERFD_FD)
+                if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1) || fd_file(fd_table, a1)->node.first_cluster != TIMERFD_FD)
                     return (uint64_t)-22; /* -EINVAL */
-                int ti = (int)fd_table[a1]->current_cluster;
+                int ti = (int)fd_file(fd_table, a1)->current_cluster;
                 struct lts { int64_t sec, nsec; };
                 struct { struct lts interval, value; } its;
                 uint64_t ov = 0, oi = 0;
@@ -7711,9 +7788,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 42: // SYS_connect
             {
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) return -9; // EBADF
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) return -9; // EBADF
 
-                VfsFile *file = fd_table[fd];
+                VfsFile *file = fd_file(fd_table, (uint64_t)fd);
                 /* an isolated network namespace has no IP network */
                 if (proc->netns && (file->node.first_cluster == SOCK_FD_TCP || file->node.first_cluster == SOCK_FD_UDP))
                     return (uint64_t)-101;   /* -ENETUNREACH */
@@ -7758,7 +7835,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* the handshake sleeps: another thread may have closed (and
                    freed) this fd meanwhile -- don't write through a stale
                    pointer */
-                if (fd_table[fd] != file) {
+                if (fd_file(fd_table, (uint64_t)fd) != file) {
                     tcp_close(tcp_get_connection(idx));
                     return -9; // EBADF
                 }
@@ -7774,9 +7851,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bkl_lock();
                 }
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) return -9; // EBADF
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) return -9; // EBADF
                 if (a3 != 0 && !user_check_read(a2, a3)) return -14; // EFAULT
-                VfsFile *file = fd_table[fd];
+                VfsFile *file = fd_file(fd_table, (uint64_t)fd);
                 if (file->node.first_cluster == NETLINK_FD) {      /* the address is the kernel's: ignored */
                     UIoVecR v = { (const uint8_t *)a2, a3 };
                     return (uint64_t)kobj_writev(file, fd_oflags[fd], &v, 1);
@@ -7826,9 +7903,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bkl_lock();
                 }
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) return -9; // EBADF
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) return -9; // EBADF
                 if (a3 != 0 && !user_prepare_write(a2, a3)) return -14; // EFAULT
-                VfsFile *file = fd_table[fd];
+                VfsFile *file = fd_file(fd_table, (uint64_t)fd);
                 if (file->node.first_cluster == NETLINK_FD) {
                     int64_t n = netlink_read_user(file, fd_oflags[fd], (uint8_t *)a2, a3, (int)a4, NULL);
                     if (n >= 0 && a5 && regs->r9) {                 /* from the kernel: sockaddr_nl, pid 0 */
@@ -7889,7 +7966,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         !tcp_conn_readable(conn))
                         return (uint64_t)-11; /* -EAGAIN */
                     int n = tcp_recv(conn, (void *)a2, (uint32_t)a3);
-                    if (n < 0) return (uint64_t)-1;
+                    if (n < 0) return (uint64_t)(int64_t)n;
                     return (uint64_t)n;
                 }
                 // Non-TCP/UDP fds: fall back to plain read() semantics
@@ -7904,14 +7981,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bkl_lock();
                 }
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) return (uint64_t)-9; // EBADF
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) return (uint64_t)-9; // EBADF
                 struct linux_msghdr mh;
                 if (!a2 || copy_from_user(&mh, (const void *)a2, sizeof(mh)) != 0) return (uint64_t)-14;
                 if (mh.msg_iovlen > IOV_MAX_LOCAL) return (uint64_t)-22; // EINVAL
 
                 if (!fd_is_usock(fd_table, (uint64_t)fd)) {
-                    if (proc->netns && (fd_table[fd]->node.first_cluster == SOCK_FD_TCP ||
-                                        fd_table[fd]->node.first_cluster == SOCK_FD_UDP))
+                    if (proc->netns && (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_TCP ||
+                                        fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_UDP))
                         return (uint64_t)-101;   /* -ENETUNREACH */
                     /* TCP/pipes etc.: no ancillary data here -- gather write */
                     return syscall_dispatcher(20, a1, mh.msg_iov, mh.msg_iovlen, 0, 0, regs);
@@ -7928,19 +8005,19 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bkl_lock();
                 }
                 int fd = (int)a1;
-                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_table[fd] == NULL) return (uint64_t)-9; // EBADF
+                if (fd < 0 || fd >= MAX_OPEN_FILES || fd_file(fd_table, (uint64_t)fd) == NULL) return (uint64_t)-9; // EBADF
                 struct linux_msghdr mh;
                 if (!a2 || copy_from_user(&mh, (const void *)a2, sizeof(mh)) != 0) return (uint64_t)-14;
                 if (mh.msg_iovlen > IOV_MAX_LOCAL) return (uint64_t)-22; // EINVAL
 
                 if (!fd_is_usock(fd_table, (uint64_t)fd)) {
-                    bool nl = fd_table[fd]->node.first_cluster == NETLINK_FD;
+                    bool nl = fd_file(fd_table, (uint64_t)fd)->node.first_cluster == NETLINK_FD;
                     bool trunc = false;
                     int64_t n;
                     if (nl) {   /* one datagram into the first buffer, the flags honoured */
                         struct { uint8_t *base; uint64_t len; } v0 = { NULL, 0 };
                         if (mh.msg_iovlen && copy_from_user(&v0, (const void *)mh.msg_iov, sizeof(v0)) != 0) return (uint64_t)-14;
-                        n = netlink_read_user(fd_table[fd], fd_oflags[fd], v0.base, v0.len, (int)a3, &trunc);
+                        n = netlink_read_user(fd_file(fd_table, (uint64_t)fd), fd_oflags[fd], v0.base, v0.len, (int)a3, &trunc);
                     } else
                         n = (int64_t)syscall_dispatcher(19, a1, mh.msg_iov, mh.msg_iovlen, 0, 0, regs);
                     if (n >= 0) {
@@ -7975,36 +8052,36 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (vfs_lstat(path, &bst)) return (uint64_t)-98;   /* -EADDRINUSE */
                     /* the file first: the socket is known by its inode */
                     if (!vfs_mksock(path)) return (uint64_t)-2;           /* no such directory */
-                    r = usock_bind((int)fd_table[a1]->current_cluster, name, nlen);
+                    r = usock_bind((int)fd_file(fd_table, a1)->current_cluster, name, nlen);
                     if (r != 0) vfs_delete(path);
                     return (uint64_t)r;
                 }
-                return (uint64_t)usock_bind((int)fd_table[a1]->current_cluster, name, nlen);
+                return (uint64_t)usock_bind((int)fd_file(fd_table, a1)->current_cluster, name, nlen);
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && fd_table[a1]->node.first_cluster == SOCK_FD_TCP &&
-                fd_table[a1]->current_cluster == TCP_FD_NOT_CONNECTED && a2) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP &&
+                fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED && a2) {
                 /* a TCP socket bound to a local address: a loopback listener
                    to be (see tcp_make_local()) */
                 struct linux_sockaddr_in addr;
                 if (copy_from_user(&addr, (const void *)a2, sizeof(addr)) != 0) return (uint64_t)-14;
                 if (addr.sin_family != 2) return (uint64_t)-97;            /* -EAFNOSUPPORT */
                 if (!inet_is_local(addr.sin_addr)) return (uint64_t)-99;   /* -EADDRNOTAVAIL */
-                return (uint64_t)tcp_make_local(fd_table[a1], ntohs(addr.sin_port));
+                return (uint64_t)tcp_make_local(fd_file(fd_table, a1), ntohs(addr.sin_port));
             }
             return 0; // other sockets: pretend success (unchanged)
 
         case 50: // SYS_listen
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && fd_table[a1]->node.first_cluster == SOCK_FD_TCP &&
-                fd_table[a1]->current_cluster == TCP_FD_NOT_CONNECTED) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP &&
+                fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) {
                 /* never bound: an ephemeral port, as Linux autobinds */
-                int64_t r = tcp_make_local(fd_table[a1], 0);
+                int64_t r = tcp_make_local(fd_file(fd_table, a1), 0);
                 if (r < 0) return (uint64_t)r;
             }
-            if (fd_is_usock(fd_table, a1)) return (uint64_t)usock_listen((int)fd_table[a1]->current_cluster, (int)a2);
+            if (fd_is_usock(fd_table, a1)) return (uint64_t)usock_listen((int)fd_file(fd_table, a1)->current_cluster, (int)a2);
             return 0;
 
         case 48: // SYS_shutdown
-            if (fd_is_usock(fd_table, a1)) return (uint64_t)usock_shutdown((int)fd_table[a1]->current_cluster, (int)a2);
+            if (fd_is_usock(fd_table, a1)) return (uint64_t)usock_shutdown((int)fd_file(fd_table, a1)->current_cluster, (int)a2);
             return 0;
 
         case 54: // SYS_setsockopt
@@ -8012,13 +8089,13 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             if (fd_is_usock(fd_table, a1) && (int)a2 == SOL_SOCKET_LVL && (int)a3 == 16) {
                 int on = 0;
                 if (!a4 || a5 < sizeof(int) || copy_from_user(&on, (const void *)a4, sizeof(int)) != 0) return (uint64_t)-14;
-                return (uint64_t)usock_set_passcred((int)fd_table[a1]->current_cluster, on != 0);
+                return (uint64_t)usock_set_passcred((int)fd_file(fd_table, a1)->current_cluster, on != 0);
             }
             return 0; // accepted and ignored (buffer sizes, ...)
 
         case 55: // SYS_getsockopt(fd, level, optname, optval, optlen*)
             if (fd_is_usock(fd_table, a1) && (int)a2 == SOL_SOCKET_LVL) {
-                int s = (int)fd_table[a1]->current_cluster;
+                int s = (int)fd_file(fd_table, a1)->current_cluster;
                 uint8_t val[16];
                 uint32_t vlen = sizeof(int);
                 int iv = 0;
@@ -8060,12 +8137,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 return 0;
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] &&
-                (fd_table[a1]->node.first_cluster == SOCK_FD_UDP ||
-                 fd_table[a1]->node.first_cluster == SOCK_FD_TCP)) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) &&
+                (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP ||
+                 fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP)) {
                 /* IPv4 sockets: what they are (Python's ssl checks SO_TYPE);
                    other options read as 0. It used to write nothing. */
-                bool tcp = fd_table[a1]->node.first_cluster == SOCK_FD_TCP;
+                bool tcp = fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP;
                 int iv = 0;
                 if ((int)a2 == SOL_SOCKET_LVL) {
                     switch ((int)a3) {
@@ -8089,7 +8166,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 51: // SYS_getsockname
         case 52: // SYS_getpeername
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] && fd_table[a1]->node.first_cluster == NETLINK_FD) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == NETLINK_FD) {
                 uint8_t sa[12] = { 16, 0 };
                 uint32_t pidv = num == 51 ? (uint32_t)pid_to_ns(proc->pid, proc) : 0;
                 memcpy(sa + 4, &pidv, 4);
@@ -8101,19 +8178,19 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
             if (fd_is_usock(fd_table, a1)) {
                 char name[108]; uint32_t nlen = 0;
-                int64_t r = usock_getname((int)fd_table[a1]->current_cluster, num == 52, name, &nlen);
+                int64_t r = usock_getname((int)fd_file(fd_table, a1)->current_cluster, num == 52, name, &nlen);
                 if (r < 0) return (uint64_t)r;
                 return (uint64_t)sun_to_user(a2, a3, name, nlen);
             }
-            if (a1 < MAX_OPEN_FILES && fd_table[a1] &&
-                (fd_table[a1]->node.first_cluster == SOCK_FD_UDP ||
-                 fd_table[a1]->node.first_cluster == SOCK_FD_TCP)) {
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) &&
+                (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP ||
+                 fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP)) {
                 /* IPv4 names. glibc's getaddrinfo() connect()s a UDP
                    socket to each answer and asks getsockname() for the
                    source address to sort them -- it asserts the family
                    (the old "return 0, write nothing" killed WebKit's
                    network process on the first HTTPS name lookup). */
-                VfsFile *f = fd_table[a1];
+                VfsFile *f = fd_file(fd_table, a1);
                 uint32_t ip = 0;
                 uint16_t port = 0;
                 if (f->node.first_cluster == SOCK_FD_UDP) {
@@ -8150,7 +8227,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     copy_to_user((void *)a3, &full, sizeof(full)) != 0) return (uint64_t)-14;
                 return 0;
             }
-            if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;  /* -EBADF */
+            if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;  /* -EBADF */
             return (uint64_t)-88;                                            /* -ENOTSOCK */
 
         case 43:  // SYS_accept(fd, addr, addrlen*)
@@ -8158,7 +8235,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 if (fd_is_usock(fd_table, a1)) {
                     uint32_t aflags = (num == 288) ? (uint32_t)a4 : 0;
-                    int64_t s = usock_accept((int)fd_table[a1]->current_cluster,
+                    int64_t s = usock_accept((int)fd_file(fd_table, a1)->current_cluster,
                                              (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
                     if (s < 0) return (uint64_t)s;
                     int64_t nfd = install_usock(fd_table, fd_flags, fd_oflags, (int)s, aflags);
@@ -8573,9 +8650,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (!vfs_may_access(path, 1)) return (uint64_t)-13;
                     ino = cst.first_cluster;
                 } else {
-                    if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                    if (!fd_table[a1]->node.is_dir) return (uint64_t)-20;
-                    ino = fd_table[a1]->node.first_cluster;
+                    if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                    if (!fd_file(fd_table, a1)->node.is_dir) return (uint64_t)-20;
+                    ino = fd_file(fd_table, a1)->node.first_cluster;
                 }
                 if (!vfs_dir_path(ino, path, sizeof(path))) return (uint64_t)-2;
                 uint64_t len = 0;
@@ -8700,7 +8777,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (pe < 0) return (uint64_t)pe;
                     VfsStat fst;
                     if (!vfs_stat(path, &fst)) return (uint64_t)-2;
-                } else if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) {
+                } else if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) {
                     return (uint64_t)-9;
                 }
                 struct {
@@ -8746,8 +8823,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 if (num == 280 && !up) {
                     /* futimens(fd, times): the file open on dirfd */
-                    if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                    VfsFile *f = fd_table[a1];
+                    if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                    VfsFile *f = fd_file(fd_table, a1);
                     if (f->node.first_cluster >= 0xFFFFFF00u) return 0;   /* devices, pipes: nothing to keep */
                     return (uint64_t)(int64_t)vfs_futimes(f, at, mt);
                 }
@@ -8763,8 +8840,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 260: // SYS_fchownat(dirfd, path, uid, gid, flags)
             {
                 if (num == 93) {
-                    if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                    return (uint64_t)(int64_t)vfs_fchown(fd_table[a1], (uint32_t)a2, (uint32_t)a3);
+                    if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                    return (uint64_t)(int64_t)vfs_fchown(fd_file(fd_table, a1), (uint32_t)a2, (uint32_t)a3);
                 }
                 char path[MAX_PATH];
                 int dirfd = num == 260 ? (int)a1 : AT_FDCWD_;
@@ -8774,8 +8851,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     char first = 0;
                     if (up && copy_from_user(&first, (const void *)up, 1) != 0) return (uint64_t)-14;
                     if (!first) {
-                        if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                        return (uint64_t)(int64_t)vfs_fchown(fd_table[a1], nu, ng);
+                        if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                        return (uint64_t)(int64_t)vfs_fchown(fd_file(fd_table, a1), nu, ng);
                     }
                 }
                 int64_t pe = user_path_at(dirfd, up, path);
@@ -8797,8 +8874,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 73: // SYS_flock(fd, LOCK_SH 1 | LOCK_EX 2 | LOCK_NB 4 | LOCK_UN 8)
             {
-                if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                VfsFile *f = fd_table[a1];
+                if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                VfsFile *f = fd_file(fd_table, a1);
                 uint32_t ino = f->node.first_cluster;
                 if (ino >= 0xFFFFFF00u) return 0;              /* not a file on disk */
                 if (a2 & 8) { flock_drop(f); return 0; }
@@ -8860,8 +8937,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 254: // SYS_inotify_add_watch(fd, path, mask)
             {
-                if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-                if (fd_table[a1]->node.first_cluster != INOTIFY_FD) return (uint64_t)-22;
+                if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+                if (fd_file(fd_table, a1)->node.first_cluster != INOTIFY_FD) return (uint64_t)-22;
                 uint32_t mask = (uint32_t)a3;
                 if (!(mask & 0xfff)) return (uint64_t)-22;
                 char path_kbuf[MAX_PATH];
@@ -8873,14 +8950,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (!vfs_may_access(path_kbuf, 4 /* R_OK */)) return (uint64_t)-13;
                 if ((mask & 0x01000000 /* IN_ONLYDIR */) && !st.is_dir) return (uint64_t)-20;
                 if (st.first_cluster >= 0xFFFFFF00u || !st.first_cluster) return (uint64_t)-22;   /* /proc & co.: nothing to watch */
-                return (uint64_t)(int64_t)inotify_add((int)fd_table[a1]->current_cluster, st.first_cluster,
+                return (uint64_t)(int64_t)inotify_add((int)fd_file(fd_table, a1)->current_cluster, st.first_cluster,
                                                       mask & ~(0x01000000u | 0x02000000u));
             }
 
         case 255: // SYS_inotify_rm_watch(fd, wd)
-            if (a1 >= MAX_OPEN_FILES || !fd_table[a1]) return (uint64_t)-9;
-            if (fd_table[a1]->node.first_cluster != INOTIFY_FD) return (uint64_t)-22;
-            return (uint64_t)(int64_t)inotify_rm((int)fd_table[a1]->current_cluster, (int32_t)a2);
+            if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
+            if (fd_file(fd_table, a1)->node.first_cluster != INOTIFY_FD) return (uint64_t)-22;
+            return (uint64_t)(int64_t)inotify_rm((int)fd_file(fd_table, a1)->current_cluster, (int32_t)a2);
 
         case 326: // SYS_copy_file_range(in, off_in*, out, off_out*, len, flags)
         case 40:  // SYS_sendfile(out, in, off*, count)

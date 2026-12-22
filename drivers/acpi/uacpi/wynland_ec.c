@@ -226,8 +226,11 @@ static uacpi_status on_notify(uacpi_handle ctx, uacpi_namespace_node *node, uacp
 /* The power button: the system turns off, as `poweroff` does it (what a
    live stick keeps is saved first: apps/power). Before uACPI the firmware
    did it itself; with ACPI on (SCI_EN) the button is the system's, and a
-   press that only went to the log left the machine half there. Once:
-   more presses while it goes down do nothing. */
+   press that only went to the log left the machine half there. A second
+   press while it goes down does nothing (the stick may still be saving),
+   the third, 5 s or more after the first, turns it off by force: what
+   `poweroff` waits for may be stuck. (The kernel stuck so that not even
+   this thread runs: kernel/stallwatch.c, button_watch_tick().) */
 extern void *process_spawn(const char *path, const char **argv, unsigned int uid);
 static uacpi_handle g_button_item;
 static volatile int g_powering_off;
@@ -246,6 +249,12 @@ static uacpi_interrupt_ret on_power_button(uacpi_handle ctx)
 {
     (void)ctx;
     say("ACPI: power button\n");
+    extern void emergency_off(const char *why);
+    static u64k first;
+    static int n;
+    u64k now = sched_clock_ns();
+    if (!g_powering_off) { first = now; n = 0; }
+    if (++n >= 3 && now - first > 5000000000ull) emergency_off("the power button, the third press: poweroff does not finish");
     if (g_button_item && !__atomic_exchange_n(&g_powering_off, 1, __ATOMIC_ACQ_REL))
         uacpi_kernel_schedule_work(UACPI_WORK_NOTIFICATION, g_button_item, power_button_work, 0);
     return UACPI_INTERRUPT_HANDLED;

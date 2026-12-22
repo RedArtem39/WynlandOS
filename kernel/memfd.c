@@ -26,6 +26,7 @@
 #include <wynland/sched.h>
 #include <wynland/process.h>
 #include <wynland/spinlock.h>
+#include <wynland/usercopy.h>
 #include <wynland/unix_socket.h>
 
 extern uint64_t timer_get_ms(void);
@@ -243,8 +244,9 @@ int64_t memfd_pread(int idx, uint64_t off, void *buf, uint64_t len) {
         uint64_t take = PAGE_SIZE - in;
         if (take > len - done) take = len - done;
         uint64_t ph = m->pages[pos / PAGE_SIZE];
-        if (ph) memcpy((uint8_t *)buf + done, (uint8_t *)P2V(ph) + in, (size_t)take);
-        else memset((uint8_t *)buf + done, 0, (size_t)take);     /* not touched yet: zeros */
+        static const uint8_t zeros[PAGE_SIZE];                   /* not touched yet: zeros */
+        if (copy_out_any((uint8_t *)buf + done, ph ? (uint8_t *)P2V(ph) + in : zeros, take) != 0)
+            return done ? (int64_t)done : -14;                   /* -EFAULT */
         done += take;
     }
     return (int64_t)done;
@@ -267,7 +269,8 @@ int64_t memfd_pwrite(int idx, uint64_t off, const void *buf, uint64_t len) {
         if (take > len - done) take = len - done;
         uint64_t ph = memfd_page_get(idx, pos / PAGE_SIZE);
         if (!ph) return done ? (int64_t)done : -ENOSPC;   /* no RAM for the page (Linux shmem: ENOSPC) */
-        memcpy((uint8_t *)P2V(ph) + in, (const uint8_t *)buf + done, (size_t)take);
+        if (copy_in_any((uint8_t *)P2V(ph) + in, (const uint8_t *)buf + done, take) != 0)
+            return done ? (int64_t)done : -14;             /* -EFAULT */
         done += take;
     }
     return (int64_t)done;

@@ -10,6 +10,7 @@
 #include <wynland/swap.h>
 #include <wynland/kmutex.h>
 #include <wynland/sched.h>
+#include <wynland/lockdep.h>
 #include <wynland/unix_socket.h>
 #include <wynland/kfile.h>
 
@@ -666,7 +667,39 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
    (the loop); held, nothing here sleeps any more. */
 extern KMutex g_fs_mutex;
 
+static bool fault_in(Process *proc, uint64_t addr, uint32_t access);
+
+bool vma_fault_fast(Process *proc, uint64_t addr, uint32_t access, uint64_t err)
+{
+    if (!proc->pml4) return false;
+    uint64_t page = addr & ~(uint64_t)(PAGE_SIZE - 1);
+    if (err & 1) {                                       /* there: a write to a page shared by fork()? */
+        if (!(err & 2) || !(vmm_get_page_flags(proc->pml4, page) & PAGE_COW)) return false;
+        return vmm_resolve_cow_page(proc->pml4, page);
+    }
+    VMA *v = vma_find(proc, addr);
+    if (!v || (v->flags & (VMA_GUARD | VMA_MEMFD)) || (v->prot & access) != access) return false;
+    uint64_t raw = vmm_get_pte_raw(proc->pml4, page);
+    if (raw & PAGE_PRESENT) return true;                 /* another of its threads was first */
+    if (pte_swapped(raw) || !(v->flags & VMA_LAZY) || ((v->flags & VMA_FILE) && v->file)) return false;
+    void *frame = pmm_alloc_page();                      /* (making room when RAM is out: the full way) */
+    if (!frame) return false;
+    memset(P2V((uint64_t)(uintptr_t)frame), 0, PAGE_SIZE);
+    vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
+    return true;
+}
+
 bool vma_fault_in(Process *proc, uint64_t addr, uint32_t access)
+{
+    if (!proc) return false;
+    KMutex *mm = proc->mm;
+    kmutex_lock(mm);
+    bool ok = fault_in(proc, addr, access);
+    kmutex_unlock(mm);
+    return ok;
+}
+
+static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
 {
     if (!proc || !proc->pml4) return false;
     { Thread *ct = sched_current(); if (ct) ct->fault_sigbus = false; }

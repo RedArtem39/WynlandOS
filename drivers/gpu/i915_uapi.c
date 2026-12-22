@@ -389,7 +389,11 @@ int i915_mmap_lookup(uint32_t slot, uint64_t offset, uint64_t len, uint64_t *phy
     int r = -EINVAL;
     Client *c = client(slot);
     Bo *bo = c ? bo_of(c, (uint32_t)(offset >> 32)) : NULL;
-    if (bo && !(offset & 0xFFFFFFFFull) && len <= bo->size) { *phys = bo->phys; r = 0; }
+    if (bo && !(offset & 0xFFFFFFFFull) && len <= bo->size) {
+        *phys = bo->phys;
+        for (uint64_t i = 0; i < len; i += PAGE_SIZE) pmm_page_incref((void *)(uintptr_t)(*phys + i));
+        r = 0;
+    }
     kmutex_unlock(&g_mtx);
     return r;
 }
@@ -1548,7 +1552,11 @@ int i915_prime_mmap(uint32_t idx, uint64_t offset, uint64_t len, uint64_t *phys)
     kmutex_lock(&g_mtx);
     if (b && b <= MAX_BOS && g_bos[b - 1].used) {
         Bo *bo = &g_bos[b - 1];
-        if (!(offset & 4095) && offset <= bo->size && len <= bo->size - offset) { *phys = bo->phys + offset; r = 0; }
+        if (!(offset & 4095) && offset <= bo->size && len <= bo->size - offset) {
+            *phys = bo->phys + offset;
+            for (uint64_t i = 0; i < len; i += PAGE_SIZE) pmm_page_incref((void *)(uintptr_t)(*phys + i));
+            r = 0;
+        }
     }
     kmutex_unlock(&g_mtx);
     return r;

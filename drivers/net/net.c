@@ -52,7 +52,6 @@ static uint16_t dns_query_port;
 
 static uint16_t ip_id_counter;
 
-static uint8_t  tx_buf[NET_PKT_BUF];
 
 static uint32_t dhcp_offered_ip;
 static uint32_t dhcp_server_id;
@@ -129,15 +128,18 @@ static void net_calibrate_tsc(void)
     if (dm >= 20 && dt / dm >= 100000) net_tsc_per_ms = dt / dm;
 }
 
+/* Deadlines are in ns of the kernel's clock, not in this core's TSC: the
+   cores' may differ (196 ms on a laptop), and a wait may end on another. */
+extern uint64_t sched_clock_ns(void);
 uint64_t net_deadline_ms(uint32_t ms)
 {
     if (!net_tsc_per_ms) net_calibrate_tsc();
-    return net_rdtsc() + net_tsc_per_ms * ms;
+    return sched_clock_ns() + (uint64_t)ms * 1000000ULL;
 }
 
 bool net_past(uint64_t deadline)
 {
-    return (int64_t)(net_rdtsc() - deadline) >= 0;
+    return (int64_t)(sched_clock_ns() - deadline) >= 0;
 }
 
 /* The NIC: virtio-net (a VM), else a USB one (a phone's tethering,
@@ -148,6 +150,12 @@ extern bool usb_net_send(const void *data, uint32_t len);
 extern int  usb_net_receive(void *buf, uint32_t max);
 extern void usb_net_get_mac(uint8_t *mac);
 
+/* ... or an RTL8125B with a cable in it (drivers/net/rge.c) */
+extern bool rge_net_ready(void);
+extern bool rge_net_send(const void *data, uint32_t len);
+extern int  rge_net_receive(void *buf, uint32_t max);
+extern void rge_net_get_mac(uint8_t *mac);
+
 /* ... or the Wi-Fi card (drivers/net/iwx.c): once it has the keys of an access point */
 extern bool iwx_net_ready(void);
 extern bool iwx_net_send(const void *data, uint32_t len);
@@ -157,6 +165,7 @@ extern void iwx_net_get_mac(uint8_t *mac);
 static bool nic_send(const void *data, uint32_t len)
 {
     if (g_virtio_nic) return virtio_net_send(data, len);
+    if (rge_net_ready()) return rge_net_send(data, len);
     if (usb_net_ready()) return usb_net_send(data, len);
     return iwx_net_send(data, len);
 }
@@ -164,14 +173,16 @@ static bool nic_send(const void *data, uint32_t len)
 static int nic_receive(void *buf, uint32_t max)
 {
     if (g_virtio_nic) return virtio_net_receive(buf, max);
+    if (rge_net_ready()) return rge_net_receive(buf, max);
     if (usb_net_ready()) return usb_net_receive(buf, max);
     return iwx_net_receive(buf, max);
 }
 
-/* a NIC is there; a USB or Wi-Fi one's address becomes ours */
+/* a NIC is there; a cable's, USB or Wi-Fi one's address becomes ours */
 bool net_nic_present(void)
 {
     if (g_virtio_nic) return true;
+    if (rge_net_ready()) { rge_net_get_mac(our_mac); return true; }
     if (usb_net_ready()) { usb_net_get_mac(our_mac); return true; }
     if (iwx_net_ready()) { iwx_net_get_mac(our_mac); return true; }
     return false;
@@ -181,6 +192,7 @@ bool net_nic_present(void)
 int net_nic_kind(void)
 {
     if (g_virtio_nic) return 1;
+    if (rge_net_ready()) return 4;
     if (usb_net_ready()) return 2;
     if (iwx_net_ready()) return 3;
     return 0;
@@ -242,12 +254,18 @@ void net_poll(void)
        thread running with interrupts on, an IRQ could land inside this
        loop and run it again over the same buffer. A second caller skips. */
     if (__sync_lock_test_and_set(&in_poll, 1)) return;
-    for (;;) {
+    /* half a millisecond of it at most, and the rest on the next tick: a
+       fast download kept the timer interrupt in here for 30 ms and more */
+    uint64_t end = sched_clock_ns() + 500000;
+    bool any = false;
+    while (!net_past(end)) {
         received = nic_receive(rx_buf, sizeof(rx_buf));
         if (received <= 0)
             break;
+        any = true;
         net_process_packet(rx_buf, (uint32_t)received);
     }
+    if (any) tcp_poll_done();
     __sync_lock_release(&in_poll);
 }
 
@@ -486,7 +504,7 @@ static void handle_icmp(const uint8_t *data, uint32_t len,
         ip_r->ver_ihl      = 0x45;
         ip_r->tos           = 0;
         ip_r->total_length  = htons((uint16_t)total_ip_len);
-        ip_r->id            = htons(ip_id_counter++);
+        ip_r->id            = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
         ip_r->flags_frag    = 0;
         ip_r->ttl           = 64;
         ip_r->protocol      = IP_PROTO_ICMP;
@@ -557,10 +575,13 @@ static bool net_send_raw_eth(const uint8_t *dst_mac, const uint8_t *src_mac,
                              uint16_t type, const void *payload,
                              uint32_t payload_len)
 {
+    /* on the stack: one shared buffer had the timer's net_poll() build an
+       ACK over a frame another core (or this one, interrupted) was sending */
+    uint8_t tx_buf[NET_PKT_BUF];
     EthHeader *eth;
     uint32_t frame_len = ETH_HLEN + payload_len;
 
-    if (frame_len > sizeof(tx_buf))
+    if (payload_len > NET_PKT_BUF || frame_len > sizeof(tx_buf))
         return false;
 
     eth = (EthHeader *)tx_buf;
@@ -595,7 +616,7 @@ bool net_send_ipv4(uint32_t dst_ip, uint8_t protocol,
     ip_hdr->ver_ihl      = 0x45;
     ip_hdr->tos           = 0;
     ip_hdr->total_length  = htons((uint16_t)total_len);
-    ip_hdr->id            = htons(ip_id_counter++);
+    ip_hdr->id            = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
     ip_hdr->flags_frag    = 0;
     ip_hdr->ttl           = 64;
     ip_hdr->protocol      = protocol;
@@ -861,7 +882,7 @@ bool net_dhcp_request(void)
     ip->ver_ihl     = 0x45;
     ip->tos          = 0;
     ip->total_length = htons((uint16_t)ip_total);
-    ip->id           = htons(ip_id_counter++);
+    ip->id           = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
     ip->flags_frag   = 0;
     ip->ttl          = 64;
     ip->protocol     = IP_PROTO_UDP;
@@ -951,7 +972,7 @@ bool net_dhcp_request(void)
     ip->ver_ihl     = 0x45;
     ip->tos          = 0;
     ip->total_length = htons((uint16_t)ip_total);
-    ip->id           = htons(ip_id_counter++);
+    ip->id           = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
     ip->flags_frag   = 0;
     ip->ttl          = 64;
     ip->protocol     = IP_PROTO_UDP;
@@ -1011,7 +1032,7 @@ int net_ping(uint32_t dst_ip)
         net_wait_tick();
         net_poll();
         if (ping_reply_received)  /* round trip in ms */
-            return (int)((net_deadline_ms(0) - ping_start) / (net_tsc_per_ms ? net_tsc_per_ms : 1));
+            return (int)((net_deadline_ms(0) - ping_start) / 1000000);
     }
 
     return -1;

@@ -158,6 +158,9 @@ isr_common_stub:
     swapgs
     mov rbx, [gs:CPU_FX_USER]
     FPU_SAVE rbx
+    ; a page fault: the C handler takes the big lock if it needs it
+    cmp qword [rsp + 120], 14
+    je .exception_handler_nosave
     call bkl_lock
 .exception_handler_nosave:
 
@@ -216,10 +219,64 @@ isr%1:
     jmp isr_common_stub
 %endmacro
 
-; Generate all 32 exception handlers
+; The NMI: may come anywhere -- between a syscall's first instruction and
+; its swapgs (the user's stack and GS), in the middle of an SSE copy. So a
+; stack of its own (the TSS's IST1, kernel/gdt.c), the FPU registers saved
+; whatever was interrupted, no GS and no kernel lock.
+extern nmi_handler
+global isr2
+isr2:
+    push qword 0
+    push qword 2
+    cld
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsp
+    sub rsp, 1024                ; FPU_AREA_MAX
+    and rsp, -64
+    lea rdi, [rsp + 512]         ; XSAVE's header: zero but for what it writes
+    xor eax, eax
+    mov ecx, 8
+    rep stosq
+    FPU_SAVE rsp
+    mov rdi, rbx
+    call nmi_handler
+    FPU_RESTORE rsp
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+; Generate the other exception handlers
 ISR_NOERRCODE 0
 ISR_NOERRCODE 1
-ISR_NOERRCODE 2
 ISR_NOERRCODE 3
 ISR_NOERRCODE 4
 ISR_NOERRCODE 5

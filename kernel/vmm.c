@@ -79,7 +79,9 @@ static void tlb_remote(PageTable *pml4, uint64_t virt)
     uint64_t i4 = PML4_INDEX(virt);
     bool shared = pml4 == g_kernel_pml4 ||
                   (g_kernel_pml4 && pml4->entries[i4] == g_kernel_pml4->entries[i4]);
-    if (!g_tlb_batch) {
+    /* (a batch is the big lock holder's: a fault resolved outside that lock
+       -- kernel/idt.c -- flushes at once, never into it) */
+    if (!g_tlb_batch || g_bkl_owner != (int32_t)this_cpu()->id) {
         tlb_shootdown(shared ? NULL : pml4);
         return;
     }
@@ -100,7 +102,7 @@ void vmm_tlb_batch_end(void)
 
 void vmm_free_page_after_flush(void *frame)
 {
-    if (!g_tlb_batch || g_cpu_count <= 1) { pmm_free_page(frame); return; }
+    if (!g_tlb_batch || g_cpu_count <= 1 || g_bkl_owner != (int32_t)this_cpu()->id) { pmm_free_page(frame); return; }
     if (g_tlb_defer_n == TLB_DEFER_MAX) tlb_batch_flush();
     g_tlb_defer[g_tlb_defer_n++] = frame;
 }

@@ -49,6 +49,12 @@ int copy_from_user(void *kdst, const void *usrc, uint64_t len);
    is copied in that case). */
 int copy_to_user(void *udst, const void *ksrc, uint64_t len);
 
+/* For code called with a kernel buffer or a (checked) user one, told apart
+   by the address: a user one through the faulting copy, so that a page
+   unmapped since the check is -EFAULT and not a kernel crash. */
+int copy_out_any(void *dst, const void *ksrc, uint64_t len);
+int copy_in_any(void *kdst, const void *src, uint64_t len);
+
 /* Convenience wrapper: is [addr, addr+len) fully valid for the CURRENT
    process to read? (vmm_get_current_pml4() + UACCESS_READ.) */
 bool user_check_read(uint64_t addr, uint64_t len);

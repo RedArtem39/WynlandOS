@@ -53,6 +53,7 @@ static int       g_ntables;
 static uint32_t  g_copied;
 static bool      g_ready;
 
+static uint16_t g_pm1a_evt;          /* PM1a event block: the status register */
 static uint16_t  g_pm1a_port, g_pm1b_port;
 static uint8_t   g_pm1_len = 2;
 static AcpiReg   g_pm1a_reg, g_pm1b_reg;
@@ -582,6 +583,7 @@ bool acpi_init(uint64_t rsdp_phys)
         return true;
     }
 
+    g_pm1a_evt = (uint16_t)rd32(f + 56);
     g_pm1a_port = (uint16_t)rd32(f + 64);
     g_pm1b_port = (uint16_t)(len >= 72 ? rd32(f + 68) : 0);
     g_pm1_len = (len >= 90 && f[89]) ? f[89] : 2;
@@ -706,6 +708,17 @@ const void *acpi_find_table(const char *sig)
 uint32_t acpi_table_count(void)
 {
     return (uint32_t)g_ntables;
+}
+
+/* The power button pressed and nobody has cleared it (PM1 status, bit 8):
+   the ACPI thread does within 20 ms. Only in ACPI mode (SCI_EN) -- in the
+   other the firmware answers the button itself. Ports alone, no locks: the
+   clock's interrupt asks (kernel/stallwatch.c). */
+bool acpi_button_latched(void)
+{
+    if (!g_ready || !g_pm1a_evt || !g_pm1a_port || (g_fadt_flags & (1u << 20))) return false;
+    if (g_pm1a_reg.valid && g_pm1a_reg.space != 1) return false;
+    return (inw(g_pm1a_port) & 1u) && (inw(g_pm1a_evt) & (1u << 8));
 }
 
 static bool acpi_enable_sci(void)

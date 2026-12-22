@@ -53,7 +53,7 @@ extern void uint_to_hex(uint64_t v, char *buf);
 extern uint64_t timer_get_ms(void);
 extern void *memset(void *d, int c, size_t n);
 extern void *memcpy(void *d, const void *s, size_t n);
-extern void sticklog_panic_flush(void);
+extern void sticklog_flush_now(void);
 
 /* ---- registers (if_iwxreg.h) ---------------------------------------- */
 #define CSR_HW_IF_CONFIG_REG        0x000
@@ -224,7 +224,7 @@ static void sayx(const char *s)
 static void step(const char *s)
 {
     sayx(s);
-    sticklog_panic_flush();
+    sticklog_flush_now();
 }
 
 /* ---- access ---------------------------------------------------------- */
@@ -877,7 +877,7 @@ static void service(void)
         g_fw_error = true;
         dump_table("LMAC error table at ", g_lmac_err);
         dump_table("UMAC error table at ", g_umac_err);
-        sticklog_panic_flush();
+        sticklog_flush_now();
     }
     if (r1 & INT_RF_KILL) say("RF-kill switch changed, GP_CNTRL ", rd(CSR_GP_CNTRL));
 }
@@ -933,7 +933,7 @@ static bool send_cmd(const char *what, uint32_t id, const void *data, uint32_t l
     if (!g_cmd_done) {
         sayx(g_fw_error ? "command failed (firmware error):" : "NO REPLY to the command:");
         sayx(what);
-        sticklog_panic_flush();
+        sticklog_flush_now();
         return false;
     }
     if (g_resp_flags & CMD_FAILED_MSK) { sayx("the firmware REFUSED the command:"); sayx(what); return false; }
@@ -1047,7 +1047,7 @@ static bool radio_up(void)
         service();
         sched_sleep_ms(1);
     }
-    if (!g_init_complete) { sayx("NO INIT_COMPLETE from the firmware"); sticklog_panic_flush(); return false; }
+    if (!g_init_complete) { sayx("NO INIT_COMPLETE from the firmware"); sticklog_flush_now(); return false; }
     step("init complete");
     if (!read_nvm()) return false;
 
@@ -1200,7 +1200,7 @@ static void list_networks(void)
         q = put_s(q, n->ssid[0] ? n->ssid : "(hidden)");
         put_line(b, q);
     }
-    sticklog_panic_flush();
+    sticklog_flush_now();
 }
 
 /* ======================================================================
@@ -2230,7 +2230,7 @@ static bool card_boot(void)
         say("  GP_CNTRL ", rd(CSR_GP_CNTRL));
         say("  RESET ", rd(CSR_RESET));
         say("  HW_IF_CONFIG ", rd(CSR_HW_IF_CONFIG_REG));
-        sticklog_panic_flush();
+        sticklog_flush_now();
     }
     return false;
 }

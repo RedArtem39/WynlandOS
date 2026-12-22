@@ -440,6 +440,11 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
         return false;
     }
 
+    /* a setuid/setgid program: its owner, from the file opened here -- not
+       asked of the path again later, which may name another file by then
+       (a symlink to ary swapped for one's own program, and it was root) */
+    const uint32_t f_mode = f->node.mode, f_uid = f->node.uid, f_gid = f->node.gid;
+
     /* 3. Check for PT_INTERP (dynamic linker) and find PT_PHDR */
     char interp_path[256];
     bool has_interp = false;
@@ -639,6 +644,24 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     /* Align stack pointer to 16 bytes */
     uint64_t sp = (path_addr) & ~15ULL;
 
+    /* The ids it runs with, before the auxv that tells the program of them.
+       AT_SECURE: more rights than its caller (real ids unlike the effective
+       ones) -- the dynamic loader then takes no LD_PRELOAD, LD_LIBRARY_PATH
+       & co. from that caller. It was always 0, and the ids too: anyone's
+       library ran as root inside ary, before any password. */
+    uint32_t au_uid = 0, au_euid = 0, au_gid = 0, au_egid = 0;
+    bool secure = false;
+    if (proc) {
+        if (proc->exec_setid) {
+            if (f_mode & 04000) proc->uid = proc->suid = f_uid;
+            if (f_mode & 02000) proc->gid = proc->sgid = f_gid;
+        }
+        secure = proc->uid != proc->ruid || proc->gid != proc->rgid;
+        proc->nondumpable = secure;
+        au_uid = uid_to_ns(proc, proc->ruid); au_euid = uid_to_ns(proc, proc->uid);
+        au_gid = gid_to_ns(proc, proc->rgid); au_egid = gid_to_ns(proc, proc->gid);
+    }
+
     /* Now build the auxv array */
     Elf64_Auxv auxv[16];
     int ac = 0;
@@ -649,11 +672,11 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     auxv[ac++] = (Elf64_Auxv){AT_BASE, has_interp ? interpreter_base : 0};
     auxv[ac++] = (Elf64_Auxv){AT_FLAGS, 0};
     auxv[ac++] = (Elf64_Auxv){AT_ENTRY, hdr.e_entry + load_offset};
-    auxv[ac++] = (Elf64_Auxv){AT_UID, 0};
-    auxv[ac++] = (Elf64_Auxv){AT_EUID, 0};
-    auxv[ac++] = (Elf64_Auxv){AT_GID, 0};
-    auxv[ac++] = (Elf64_Auxv){AT_EGID, 0};
-    auxv[ac++] = (Elf64_Auxv){AT_SECURE, 0};
+    auxv[ac++] = (Elf64_Auxv){AT_UID, au_uid};
+    auxv[ac++] = (Elf64_Auxv){AT_EUID, au_euid};
+    auxv[ac++] = (Elf64_Auxv){AT_GID, au_gid};
+    auxv[ac++] = (Elf64_Auxv){AT_EGID, au_egid};
+    auxv[ac++] = (Elf64_Auxv){AT_SECURE, secure ? 1 : 0};
     auxv[ac++] = (Elf64_Auxv){AT_RANDOM, random_addr};
     {
         /* the vDSO (kernel/vdso.c): glibc tells the time without the kernel */

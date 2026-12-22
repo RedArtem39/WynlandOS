@@ -13,6 +13,7 @@
 #include <wynland/vmm.h>
 #include <wynland/pmm.h>
 #include <wynland/sched.h>
+#include <wynland/lockdep.h>
 #include <wynland/process.h>
 #include <wynland/vma.h>
 #include <wynland/smp.h>
@@ -26,14 +27,16 @@ extern int uaccess_copy(void *dst, const void *src, uint64_t len);   /* kernel/u
    The PAGE_USER check below rejects anything else not the process's. */
 #define USER_ADDR_LIMIT 0x0000800000000000ULL
 
-/* A syscall outside the big kernel lock (kernel/syscall.c) may not walk
-   the page tables (another core may be changing them): its copies go
-   straight at the user address, and a fault the handler cannot resolve
-   is -EFAULT (kernel/uaccess.asm). The kernel half is never reachable:
-   the range is checked first, and the user's pages are all PAGE_USER. */
-static inline bool outside_bkl(void)
+/* A copy may fault, and the fault take the process's memory and sleep:
+   said for every copy, not only for the few that do fault */
+static inline int ucopy(void *dst, const void *src, uint64_t len)
 {
-    return g_bkl_owner != (int32_t)this_cpu()->id;
+    if (__builtin_expect(g_lockdep, 0)) {
+        lockdep_sleep(NULL);
+        lockdep_enter("memory");
+        lockdep_leave("memory");
+    }
+    return uaccess_copy(dst, src, len);
 }
 
 static inline bool user_span_ok(uint64_t addr, uint64_t len)
@@ -86,69 +89,68 @@ bool user_prepare_write(uint64_t addr, uint64_t len)
 
     uint64_t start_page = addr & ~(PAGE_SIZE - 1);
     uint64_t end_page = (addr + len - 1) & ~(PAGE_SIZE - 1);
-    for (uint64_t page = start_page; ; page += PAGE_SIZE) {
-        if (!vmm_resolve_cow_page(pml4, page)) return false;
+    KMutex *mm = sched_current()->proc->mm;
+    bool ok = true;
+    kmutex_lock(mm);
+    for (uint64_t page = start_page; ok; page += PAGE_SIZE) {
+        ok = vmm_resolve_cow_page(pml4, page);
         if (page == end_page) break;
     }
-    return true;
+    kmutex_unlock(mm);
+    return ok;
 }
 
+/* Every copy goes through uaccess_copy() (kernel/uaccess.asm): a fault on
+   it is resolved by the fault handler (demand paging, copy on write) or
+   becomes -EFAULT. A check of the page tables first and a plain memcpy
+   after is not enough even in the big lock: the check may bring in a file
+   page, sleep on the filesystem's mutex and give the lock back -- another
+   thread of the process then unmaps what was checked, and the memcpy was
+   a kernel crash. */
 int copy_from_user(void *kdst, const void *usrc, uint64_t len)
 {
-    if (outside_bkl()) {
-        if (!user_span_ok((uint64_t)(uintptr_t)usrc, len)) return -14;
-        return len ? uaccess_copy(kdst, usrc, len) : 0;
-    }
-    PageTable *pml4 = vmm_get_current_pml4();
-    if (!user_range_valid(pml4, (uint64_t)(uintptr_t)usrc, len, UACCESS_READ)) {
-        return -14; /* -EFAULT */
-    }
-    if (len > 0) memcpy(kdst, usrc, len);
-    return 0;
+    if (!user_span_ok((uint64_t)(uintptr_t)usrc, len)) return -14;
+    return len ? ucopy(kdst, usrc, len) : 0;
 }
 
 int copy_to_user(void *udst, const void *ksrc, uint64_t len)
 {
-    /* user_prepare_write() validates the range AND resolves every COW page
-       in it -- a syscall runs at CPL0 with the user's own CR3 still
-       loaded, so a raw write to a still-shared COW frame would either
-       silently corrupt the sibling process (if CR0.WP is clear) or take a
-       kernel-mode #PF that the page-fault handler's ring-3-only COW fast
-       path (kernel/idt.c) does NOT resolve. */
-    if (outside_bkl()) {   /* kernel-mode write faults resolve COW now (CR0.WP) */
-        if (!user_span_ok((uint64_t)(uintptr_t)udst, len)) return -14;
-        return len ? uaccess_copy(udst, ksrc, len) : 0;
-    }
-    if (!user_prepare_write((uint64_t)(uintptr_t)udst, len)) {
-        return -14; /* -EFAULT */
-    }
-    if (len > 0) memcpy(udst, ksrc, len);
+    /* a write into a page still COW-shared after fork() gets its private
+       copy in the fault handler (CR0.WP: kernel writes fault too) */
+    if (!user_span_ok((uint64_t)(uintptr_t)udst, len)) return -14;
+    return len ? ucopy(udst, ksrc, len) : 0;
+}
+
+int copy_out_any(void *dst, const void *ksrc, uint64_t len)
+{
+    if ((uint64_t)(uintptr_t)dst < USER_ADDR_LIMIT) return copy_to_user(dst, ksrc, len);
+    if (len) memcpy(dst, ksrc, len);
+    return 0;
+}
+
+int copy_in_any(void *kdst, const void *src, uint64_t len)
+{
+    if ((uint64_t)(uintptr_t)src < USER_ADDR_LIMIT) return copy_from_user(kdst, src, len);
+    if (len) memcpy(kdst, src, len);
     return 0;
 }
 
 int64_t strncpy_from_user(char *dst, const void *usrc, uint64_t maxlen)
 {
     if (maxlen == 0) return -22; /* -EINVAL */
-
-    PageTable *pml4 = vmm_get_current_pml4();
-    const char *src = (const char *)usrc;
-    uint64_t i = 0;
-    uint64_t last_page = ~0ULL;
-
+    /* a page's piece at a time, through the faulting copy: a byte past
+       the string's end in the same page is readable whenever the string is */
+    uint64_t src = (uint64_t)(uintptr_t)usrc, i = 0;
     while (i < maxlen - 1) {
-        uint64_t addr = (uint64_t)(uintptr_t)(src + i);
-        uint64_t page = addr & ~(PAGE_SIZE - 1);
-        if (page != last_page) {
-            if (!user_range_valid(pml4, page, PAGE_SIZE, UACCESS_READ)) {
-                dst[i] = '\0';
-                return -14; /* -EFAULT */
-            }
-            last_page = page;
+        uint64_t n = PAGE_SIZE - ((src + i) & (PAGE_SIZE - 1));
+        if (n > maxlen - 1 - i) n = maxlen - 1 - i;
+        if (!user_span_ok(src + i, n) || ucopy(dst + i, (const void *)(uintptr_t)(src + i), n) != 0) {
+            dst[i] = '\0';
+            return -14; /* -EFAULT */
         }
-        char c = src[i];
-        dst[i] = c;
-        if (c == '\0') return (int64_t)i;
-        i++;
+        for (uint64_t k = 0; k < n; k++)
+            if (dst[i + k] == '\0') return (int64_t)(i + k);
+        i += n;
     }
     dst[maxlen - 1] = '\0';
     return -36; /* -ENAMETOOLONG */

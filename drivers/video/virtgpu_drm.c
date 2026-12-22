@@ -942,6 +942,11 @@ void drm_prime_put(uint32_t idx)
     bo_put(bo);   /* (only marks it: destroyed by pending_gc(), under the mutex) */
 }
 
+/* a buffer's frames for mmap(), a reference taken on each (the caller's to
+   give the mapping, or back): under the driver's mutex, so a close of the
+   buffer meanwhile does not free them. Not with the process's memory held --
+   the order is GPU, then memory, then filesystem (the ioctls touch user
+   memory with the mutex held). drm_mmap_lookup(), i915's two: the same. */
 int drm_prime_mmap_lookup(uint32_t idx, uint64_t offset, uint64_t len, uint64_t *phys)
 {
     if (idx & I915_CLIENT_BIT) return i915_prime_mmap(idx, offset, len, phys);
@@ -953,6 +958,7 @@ int drm_prime_mmap_lookup(uint32_t idx, uint64_t offset, uint64_t len, uint64_t 
            mapping physical memory below the BO */
         if (!(offset & (PAGE_SZ - 1)) && offset <= bo->size && len <= bo->size - offset) {
             *phys = bo->phys + offset;
+            for (uint64_t i = 0; i < len; i += PAGE_SZ) pmm_page_incref((void *)(uintptr_t)(*phys + i));
             r = 0;
         }
     }
@@ -2050,6 +2056,7 @@ static int drm_mmap_lookup_locked(uint32_t slot, uint64_t offset, uint64_t len, 
     DrmBo *bo = bo_lookup(slot, handle);
     if (!bo || (offset & 0xFFFFFFFFull) != 0 || len > bo->size) return -EINVAL;
     *phys = bo->phys;
+    for (uint64_t i = 0; i < len; i += PAGE_SZ) pmm_page_incref((void *)(uintptr_t)(*phys + i));
     return 0;
 }
 

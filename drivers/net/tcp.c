@@ -15,6 +15,8 @@
 #include <wynland/types.h>
 #include <wynland/heap.h>
 #include <wynland/spinlock.h>
+#include <wynland/usercopy.h>
+#include <wynland/signal.h>
 
 extern uint64_t timer_get_ticks(void);
 
@@ -61,7 +63,7 @@ static Spinlock g_tcp_lock = SPINLOCK_INIT("tcp");
    lies inside it) */
 static uint32_t rx_window(const TcpConnection *c)
 {
-    return TCP_RX_BUF_SIZE - c->rx_len;
+    return c->rx_size - c->rx_len;
 }
 
 /* ...as the 16-bit field says it: scaled when both sides agreed (never in
@@ -76,8 +78,8 @@ static uint16_t rx_window_field(const TcpConnection *c, bool syn)
 /* bytes into / out of the ring at `off` past its first unread byte */
 static void ring_put(TcpConnection *c, uint32_t off, const uint8_t *p, uint32_t n)
 {
-    uint32_t pos = (c->rx_head + off) % TCP_RX_BUF_SIZE;
-    uint32_t first = TCP_RX_BUF_SIZE - pos < n ? TCP_RX_BUF_SIZE - pos : n;
+    uint32_t pos = (c->rx_head + off) % c->rx_size;
+    uint32_t first = c->rx_size - pos < n ? c->rx_size - pos : n;
     memcpy(c->rx_buf + pos, p, first);
     if (n > first) memcpy(c->rx_buf, p + first, n - first);
 }
@@ -97,7 +99,7 @@ static uint32_t ring_read(TcpConnection *c, uint8_t *dst, uint32_t max)
         c->data_available = c->rx_len > 0;
         spin_unlock_irqrestore(&g_tcp_lock, fl);
         if (!n) break;
-        memcpy(dst + total, bounce, n);
+        if (copy_out_any(dst + total, bounce, n) != 0) break;   /* (the page went away: what was taken is lost) */
         total += n;
     }
     return total;
@@ -106,12 +108,37 @@ static uint32_t ring_read(TcpConnection *c, uint8_t *dst, uint32_t max)
 static uint32_t ring_take(TcpConnection *c, uint8_t *buf, uint32_t max)
 {
     uint32_t n = c->rx_len < max ? c->rx_len : max;
-    uint32_t first = TCP_RX_BUF_SIZE - c->rx_head < n ? TCP_RX_BUF_SIZE - c->rx_head : n;
+    uint32_t first = c->rx_size - c->rx_head < n ? c->rx_size - c->rx_head : n;
     memcpy(buf, c->rx_buf + c->rx_head, first);
     if (n > first) memcpy(buf + first, c->rx_buf, n - first);
-    c->rx_head = (c->rx_head + n) % TCP_RX_BUF_SIZE;
+    c->rx_head = (c->rx_head + n) % c->rx_size;
     c->rx_len -= n;
     return n;
+}
+
+/* The reader took n more bytes: a download that goes on gets a ring, and
+   so a window, twice as large each time it took two of it. (Only when the
+   peer understands a window past 64 KB.) */
+static void ring_grow(TcpConnection *c, uint32_t n)
+{
+    uint32_t size = c->rx_size;
+    c->rx_since += n;
+    if (!c->wscale_ok || size >= TCP_RX_BUF_MAX || c->rx_since < 2 * size) return;
+    c->rx_since = 0;
+    uint8_t *fresh = (uint8_t *)kmalloc(2 * size), *old = fresh;
+    if (!fresh) return;
+    uint64_t fl = spin_lock_irqsave(&g_tcp_lock);
+    if (c->rx_size == size) {                  /* (not grown by another reader meanwhile) */
+        /* all of it, from the first unread byte: what came past a gap too */
+        memcpy(fresh, c->rx_buf + c->rx_head, size - c->rx_head);
+        memcpy(fresh + size - c->rx_head, c->rx_buf, c->rx_head);
+        old = c->rx_buf;
+        c->rx_buf = fresh;
+        c->rx_size = 2 * size;
+        c->rx_head = 0;
+    }
+    spin_unlock_irqrestore(&g_tcp_lock, fl);
+    kfree(old);
 }
 
 /* A random free local port. The old counter was predictable and, being
@@ -273,8 +300,9 @@ static uint32_t tcp_build_segment(TcpConnection *conn, uint8_t flags,
         opt[ol++] = 1; opt[ol++] = 1; opt[ol++] = 4; opt[ol++] = 2;
     } else if (conn->sack_ok && conn->ooo_n && (flags & TCP_FLAG_ACK)) {
         /* what we hold past the gap: the peer resends only what is missing */
-        opt[ol++] = 1; opt[ol++] = 1; opt[ol++] = 5; opt[ol++] = (uint8_t)(2 + 8 * conn->ooo_n);
-        for (uint32_t k = 0; k < conn->ooo_n; k++) {
+        uint32_t blocks = conn->ooo_n < 4 ? conn->ooo_n : 4;       /* (as many as fit) */
+        opt[ol++] = 1; opt[ol++] = 1; opt[ol++] = 5; opt[ol++] = (uint8_t)(2 + 8 * blocks);
+        for (uint32_t k = 0; k < blocks; k++) {
             uint32_t s = htonl(conn->ooo_s[k]), e = htonl(conn->ooo_e[k]);
             memcpy(opt + ol, &s, 4); memcpy(opt + ol + 4, &e, 4);
             ol += 8;
@@ -293,6 +321,7 @@ static uint32_t tcp_build_segment(TcpConnection *conn, uint8_t flags,
     tcp->data_offset = (uint8_t)(((sizeof(TcpHeader) + ol) / 4) << 4);
     tcp->flags      = flags;
     tcp->window     = htons(rx_window_field(conn, syn));
+    if (flags & TCP_FLAG_ACK) conn->ack_due = 0;
     conn->adv_wnd   = rx_window(conn);
     conn->wnd_small = rx_window(conn) < TCP_MSS;
     tcp->checksum   = 0;
@@ -353,8 +382,10 @@ TcpConnection *tcp_connect(uint32_t remote_ip, uint16_t remote_port)
     /* Initialise the connection (TCB) -- its ring kept from the slot's
        last use (allocated once) */
     uint8_t *ring = conn->rx_buf;
+    uint32_t ring_size = ring ? conn->rx_size : TCP_RX_BUF_SIZE;
     memset(conn, 0, sizeof(TcpConnection));
     conn->rx_buf = ring ? ring : (uint8_t *)kmalloc(TCP_RX_BUF_SIZE);
+    conn->rx_size = ring_size;
     if (!conn->rx_buf) {
         serial_write_string("[TCP] No memory for a receive buffer\n");
         return NULL;
@@ -533,7 +564,7 @@ int tcp_send(TcpConnection *conn, const void *data, uint32_t len)
 static void tcp_window_update(TcpConnection *conn)
 {
     uint32_t w = rx_window(conn);
-    if (conn->wnd_small ? w >= 2 * TCP_MSS : w >= conn->adv_wnd + TCP_RX_BUF_SIZE / 4)
+    if (conn->wnd_small ? w >= 2 * TCP_MSS : w >= conn->adv_wnd + conn->rx_size / 4)
         tcp_send_segment(conn, TCP_FLAG_ACK, NULL, 0);
 }
 
@@ -548,6 +579,7 @@ int tcp_recv(TcpConnection *conn, void *buf, uint32_t max_len)
     /* If data already buffered, return it immediately */
     if (conn->rx_len > 0) {
         copy_len = ring_read(conn, (uint8_t *)buf, max_len);
+        ring_grow(conn, copy_len);
         tcp_window_update(conn);
         return (int)copy_len;
     }
@@ -579,12 +611,13 @@ int tcp_recv(TcpConnection *conn, void *buf, uint32_t max_len)
 
         if (conn->data_available && conn->rx_len > 0)
             break;
-        if (sched_dying()) return -1;
+        if (sched_dying() || signal_actionable(sched_current())) return -4;   /* -EINTR */
 
         waitqueue_wait(&conn->rx_wq, timer_get_ticks() + TCP_WAIT_RETRY_TICKS);
     }
 
     copy_len = ring_read(conn, (uint8_t *)buf, max_len);
+    ring_grow(conn, copy_len);
     tcp_window_update(conn);
     return (int)copy_len;
 }
@@ -741,6 +774,16 @@ TcpConnection *tcp_get_connection(int idx)
     if (!connections[idx].in_use)
         return NULL;
     return &connections[idx];
+}
+
+/* net_poll(), after a batch: what it took is acknowledged now */
+void tcp_poll_done(void)
+{
+    for (uint32_t i = 0; i < TCP_MAX_CONNECTIONS; i++) {
+        TcpConnection *c = &connections[i];
+        if (c->in_use && c->ack_due && c->state == TCP_STATE_ESTABLISHED) tcp_send_segment(c, TCP_FLAG_ACK, NULL, 0);
+        c->ack_due = 0;
+    }
 }
 
 /* A new cumulative ACK: inside (snd_una, snd_nxt] only. */
@@ -1013,7 +1056,15 @@ static void tcp_handle_packet_locked(uint32_t src_ip, uint32_t dst_ip,
                 serial_write_string("[TCP] FIN received (ESTABLISHED)\n");
                 conn->state = TCP_STATE_CLOSE_WAIT;
             }
-            if (need_ack) tcp_send_segment_locked(conn, TCP_FLAG_ACK, NULL, 0);
+            /* Plain data in order: one ACK for a batch of segments -- every
+               8th, and at the end of what this poll found (tcp_poll_done),
+               within a millisecond. One for each was as many packets sent
+               as received. Anything else (a gap: the peer counts repeated
+               ACKs; a FIN; a full ring) is answered at once. */
+            if (need_ack && payload_len && conn->rcv_nxt == seq + payload_len && !conn->ooo_n &&
+                !conn->fin_received && rx_window(conn) >= 2 * TCP_MSS && conn->ack_due < 7)
+                conn->ack_due++;
+            else if (need_ack) tcp_send_segment_locked(conn, TCP_FLAG_ACK, NULL, 0);
         }
         break;
 

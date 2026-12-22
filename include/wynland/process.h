@@ -16,6 +16,7 @@
 #include <wynland/vmm.h>
 #include <wynland/vfs.h>
 #include <wynland/vma.h>
+#include <wynland/kmutex.h>
 
 /* Linux's default soft limit: a desktop shell (Wayland, dmabufs, threads'
    eventfds) with Qt Multimedia (sound streams, their memfds) passes 128 */
@@ -55,6 +56,16 @@ typedef struct Process {
                           convention). Never updated afterward (this OS has
                           no reparent-to-init-on-parent-exit behavior). */
     PageTable *pml4;
+    /* The address space's lock -- its VMAs and page tables -- held by
+       whatever changes them: mmap() and the like, fork, exec, teardown,
+       every page fault. The anonymous and copy-on-write faults hold it
+       ALONE, without the big kernel lock (kernel/idt.c). A vfork child has
+       its parent's, as it has its page tables, until it execs or exits.
+       Order (kernel/lockdep.c watches it): the GPU drivers' mutexes, this,
+       the filesystem's. Never slept with for long: not across a vfork
+       parent's wait, nor a file's read() into user memory. */
+    KMutex    *mm;
+    KMutex     mm_own;
     VfsFile   *fd_table[MAX_OPEN_FILES];
     uint32_t   fd_flags[MAX_OPEN_FILES];   /* Per-fd flags (FD_CLOEXEC etc.) */
     uint32_t   fd_oflags[MAX_OPEN_FILES];  /* Per-fd open status flags */
@@ -152,6 +163,7 @@ typedef struct Process {
     uint32_t   netns;                /* 0: the host's network; else isolated (no IP) */
     struct MntNs  *mntns;            /* its mounts (NULL: the initial namespace's) */
     bool       nondumpable;          /* prctl(PR_SET_DUMPABLE, 0) */
+    bool       exec_setid;           /* execve(), for elf_load(): the file's setuid/setgid bits count */
     int        pdeathsig;            /* prctl(PR_SET_PDEATHSIG): kept, not sent */
     char       cmdline[256];         /* argv as /proc/self/cmdline has it ('\0' after each), cut at 256 */
     uint16_t   cmdline_len;

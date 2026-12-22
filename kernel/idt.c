@@ -142,6 +142,7 @@ void idt_init(BootInfo *boot_info)
     idt_set_gate(0,  (uint64_t)isr0,  0x08, 0x8E);
     idt_set_gate(1,  (uint64_t)isr1,  0x08, 0x8E);
     idt_set_gate(2,  (uint64_t)isr2,  0x08, 0x8E);
+    idt[2].ist = 1;                    /* its own stack (kernel/entry.asm) */
     /* int3 and into from user code (DPL 3, as Linux): a breakpoint is
        SIGTRAP -- with DPL 0 it was a #GP, so every CHECK() of Chromium
        (int3; ud2) and a debugger's breakpoint looked like a crash */
@@ -240,16 +241,36 @@ static void exception_handler_main(InterruptRegisters *regs);
 void exception_handler(InterruptRegisters *regs)
 {
     bool took = false;
-    if (regs->int_no == 2) {                          /* NMI: the stall watchdog's (kernel/stallwatch.c) */
-        extern void stall_nmi(InterruptRegisters *r);
-        stall_nmi(regs);
-        return;
-    }
     extern char uaccess_nofault_insn[], uaccess_nofault_fixup[], uaccess_cmpxchg_insn[];
     if (regs->int_no == 14 && (regs->cs & 3) != 3 &&
         (regs->rip == (uint64_t)(uintptr_t)uaccess_nofault_insn || regs->rip == (uint64_t)(uintptr_t)uaccess_cmpxchg_insn)) {
         regs->rip = (uint64_t)(uintptr_t)uaccess_nofault_fixup;   /* no resolving at all */
         return;
+    }
+    /* A fault on a user address, from user code or from a copy outside the
+       big lock: a fresh anonymous page or a copy on write is resolved under
+       the address space's own lock, without the big one (the entry stub
+       leaves that to here). Anything else goes the full way, under it. */
+    if (regs->int_no == 14 && ((regs->cs & 3) == 3 || g_bkl_owner != (int32_t)this_cpu()->id)) {
+        uint64_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        Thread *t = sched_current();
+        if (cr2 < 0x0000800000000000ULL && t && t->proc && t != this_cpu()->idle) {
+            uint32_t access = (regs->err_code & 0x10) ? VMA_PROT_EXEC : (regs->err_code & 0x2) ? VMA_PROT_WRITE : VMA_PROT_READ;
+            uint64_t t0 = __builtin_ia32_rdtsc();
+            KMutex *mm = t->proc->mm;
+            kmutex_lock(mm);
+            bool done = vma_fault_fast(t->proc, cr2, access, regs->err_code);
+            kmutex_unlock(mm);
+            if (done) {
+                t->proc->st_faults++;
+                t->proc->st_fault_tsc += __builtin_ia32_rdtsc() - t0;
+                return;
+            }
+        }
+        if ((regs->cs & 3) == 3) bkl_lock();
+        /* (a sleep on either lock let other faults on this core change it) */
+        __asm__ volatile("mov %0, %%cr2" :: "r"(cr2) : "memory");
     }
     if (regs->int_no == 14 && (regs->cs & 3) != 3) {
         uint64_t cr2;
@@ -258,6 +279,7 @@ void exception_handler(InterruptRegisters *regs)
         if (cr2 < 0x0000800000000000ULL && c->current && c->current != c->idle &&
             g_bkl_owner != (int32_t)c->id) {
             bkl_lock();
+            __asm__ volatile("mov %0, %%cr2" :: "r"(cr2) : "memory");
             took = true;
         }
     }
@@ -324,9 +346,11 @@ static void exception_handler_main(InterruptRegisters *regs)
             /* vmm_resolve_cow_page() only returns false on OOM duplicating
                a still-shared page; fall through to the fatal path below
                rather than spin re-faulting forever in that case. */
-            if (vmm_resolve_cow_page(pml4, cr2)) {
-                return;
-            }
+            KMutex *mm = sched_current() && sched_current()->proc ? sched_current()->proc->mm : NULL;
+            if (mm) kmutex_lock(mm);
+            bool ok = vmm_resolve_cow_page(pml4, cr2);
+            if (mm) kmutex_unlock(mm);
+            if (ok) return;
         }
     }
 

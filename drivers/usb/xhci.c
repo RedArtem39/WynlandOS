@@ -139,9 +139,25 @@ static inline uint16_t le16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
-static uint64_t usb_tsc(void)
+/* The kernel's clock, not the bare TSC: a wait that gives the core away
+   (usb_relax) may go on on another, and the cores' TSCs need not agree. On
+   a laptop three of them ran 196 ms ahead of the boot core: a thread that
+   moved to it in the middle of a write saw time go back, the unsigned
+   difference came out huge, and a transfer still under way was "timed
+   out" -- the stick never took a command after that, and whoever waited
+   for it with the big lock held stopped the machine. Signed, too: the
+   correction is good to a fraction of a microsecond, not to nothing. */
+uint64_t usb_tsc(void)
 {
-    return __builtin_ia32_rdtsc();
+    extern uint64_t sched_clock_ns(void);
+    return sched_clock_ns() * 5;
+}
+
+uint64_t g_usb_cap;    /* no wait longer than this (the last log of a stuck machine: kernel/sticklog.c); 0: as asked */
+bool usb_past(uint64_t start, uint64_t limit)
+{
+    if (g_usb_cap && limit > g_usb_cap) limit = g_usb_cap;
+    return (int64_t)(usb_tsc() - start) > (int64_t)limit;
 }
 
 static void usb_spin(void)
@@ -175,7 +191,7 @@ static void usb_delay_ms(uint32_t ms)
     extern uint64_t sched_clock_ns(void);
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     uint64_t limit = (uint64_t)ms * 5000000ULL;
-    while (usb_tsc() - start < limit) {
+    while (!usb_past(start, limit)) {
         usb_spin();
         if (ms > 1) usb_relax(&relaxed);
     }
@@ -343,7 +359,7 @@ static uint32_t usb_cmd_raw(UsbHc *hc, uint32_t control, uint64_t ptr, uint32_t 
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     while (!hc->cmd_done) {
         usb_drain();
-        if (usb_tsc() - start > 10000000000ULL)
+        if (usb_past(start, 10000000000ULL))
             return 0xFFFFFFFFu;
         usb_spin();
         usb_relax(&relaxed);
@@ -381,6 +397,10 @@ static void usb_recover_ep(UsbDev *d, uint8_t ep_id, UsbRing *ring, bool halted)
     usb_log_hex(halted ? "endpoint halted, reset: ep=" : "endpoint timed out, stopped: ep=", ep_id);
 }
 
+/* an endpoint started afresh, whatever it was at (a storage device's reset
+   recovery) */
+void usb_restart_ep(UsbDev *d, uint8_t ep_id, UsbRing *ring) { usb_recover_ep(d, ep_id, ring, false); }
+
 bool usb_control(UsbDev *d, uint8_t rt, uint8_t req, uint16_t val, uint16_t idx,
                  void *buf, uint16_t len, bool in)
 {
@@ -412,7 +432,7 @@ bool usb_control(UsbDev *d, uint8_t rt, uint8_t req, uint16_t val, uint16_t idx,
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     while (!g_ctl_done) {
         usb_drain();
-        if (usb_tsc() - start > 10000000000ULL) return false;
+        if (usb_past(start, 10000000000ULL)) return false;
         usb_spin();
         usb_relax(&relaxed);
     }
@@ -546,7 +566,7 @@ bool usb_bulk_xfer(UsbDev *d, uint8_t ep_id, UsbRing *ring, uint64_t phys,
     uint64_t limit = (uint64_t)timeout_ms * 5000000ULL;
     while (!g_bulk_done) {
         usb_drain();
-        if (usb_tsc() - start > limit) {
+        if (usb_past(start, limit)) {
             usb_recover_ep(d, ep_id, ring, false);
             return false;
         }
@@ -1350,7 +1370,7 @@ static bool hc_wait(UsbHc *hc, uint32_t reg, uint32_t mask, uint32_t want, uint6
 {
     uint64_t start = usb_tsc();
     while ((R32(hc->op + reg) & mask) != want) {
-        if (usb_tsc() - start > cycles) return false;
+        if (usb_past(start, cycles)) return false;
         usb_spin();
     }
     return true;

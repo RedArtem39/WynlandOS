@@ -35,6 +35,8 @@ Process *process_create(PageTable *pml4) {
     memset(p, 0, sizeof(Process));
     p->pid = g_next_pid++;
     p->pml4 = pml4;
+    kmutex_init(&p->mm_own, "memory");
+    p->mm = &p->mm_own;
     {
         extern uint64_t timer_get_ms(void);
         p->start_ms = timer_get_ms();
@@ -253,7 +255,9 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
        *caller's* userspace memory would fault exactly like the path
        argument already did before Phase 1's SYS_spawn fix (see that
        writeup). SYS_spawn's argv handling below mirrors that same fix. */
+    kmutex_lock(p->mm);                      /* (swap looks at every process) */
     bool ok = elf_load(path, &entry_point, &stack_top, new_pml4, argv, envp, p);
+    kmutex_unlock(p->mm);
 
     self->proc = caller_proc;
     vmm_load_cr3(caller_proc->pml4);

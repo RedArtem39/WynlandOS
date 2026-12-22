@@ -257,7 +257,10 @@ uint32_t swap_reclaim(uint32_t want)
             Process *p = process_list_head();
             while (p && j < idx) { p = p->next; j++; }
             if (!p || p->pid == 0 || !p->pml4 || p->exited || p->vfork_shared) continue;
-            freed += reclaim_process(p, want - freed);
+            KMutex *mm = p->mm;
+            if (!kmutex_trylock(mm)) continue;    /* its memory is being changed: the next one (no waiting: the filesystem's mutex is held) */
+            if (p->pml4 && !p->exited) freed += reclaim_process(p, want - freed);
+            kmutex_unlock(mm);
         }
         s_turn++;
     }

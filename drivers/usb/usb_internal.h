@@ -149,5 +149,10 @@ bool usb_net_event(UsbDev *d, uint8_t ep, uint32_t code, uint32_t resid);
 void usb_net_gone(UsbDev *d);
 
 /* ---- usb_storage.c ------------------------------------------------ */
+/* the time for a wait's limit, 5,000,000 a millisecond; past: whether the
+   limit is over (drivers/usb/xhci.c) */
+uint64_t usb_tsc(void);
+bool usb_past(uint64_t start, uint64_t limit);
+void usb_restart_ep(UsbDev *d, uint8_t ep_id, UsbRing *ring);
 bool usb_storage_setup(UsbDev *d, uint8_t ep_in, uint8_t ep_out,
                        uint16_t maxp_in, uint16_t maxp_out);

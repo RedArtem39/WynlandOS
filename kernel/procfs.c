@@ -210,7 +210,10 @@ bool procfs_file(Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t
     if (mem) {
         bool had = g_bkl_owner == (int32_t)this_cpu()->id;
         if (!had) bkl_lock();
+        KMutex *mm = p->mm;
+        kmutex_lock(mm);
         if (!p->exited && p->pml4) { rss = vmm_count_user_pages(p->pml4); vsz = vsize_of(p); }
+        kmutex_unlock(mm);
         if (!had) bkl_drop();
     }
     int nice = 0;   /* (per thread here; main_thread may be gone already) */

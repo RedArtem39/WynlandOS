@@ -133,17 +133,19 @@ static void nvme_log_err(const char *what, uint32_t code)
     serial_write_string("\r\n");
 }
 
-#define NVME_WAIT_CYCLES    5000000000ULL   /* ~2 s */
-#define NVME_CMD_CYCLES     30000000000ULL  /* ~10 s */
+/* by the kernel's clock: the cores' TSCs may differ (drivers/usb/xhci.c usb_tsc) */
+extern uint64_t sched_clock_ns(void);
+#define NVME_WAIT_NS        2000000000LL
+#define NVME_CMD_NS         10000000000LL
 
 static bool nvme_wait_csts(uint32_t mask, uint32_t want)
 {
-    uint64_t start = __builtin_ia32_rdtsc();
+    uint64_t start = sched_clock_ns();
     for (;;) {
         uint32_t csts = g_regs->csts;
         if ((csts & mask) == want) return true;
         if (csts & NVME_CSTS_CFS) return false;
-        if (__builtin_ia32_rdtsc() - start > NVME_WAIT_CYCLES) return false;
+        if ((int64_t)(sched_clock_ns() - start) > NVME_WAIT_NS) return false;
         __asm__ volatile("pause");
     }
 }
@@ -153,7 +155,7 @@ static bool nvme_wait_csts(uint32_t mask, uint32_t want)
 static uint32_t nvme_poll(NvmeCqe *cq, uint16_t qsize, uint16_t qid,
                           uint16_t *head, uint8_t *phase, uint32_t *result)
 {
-    uint64_t start = __builtin_ia32_rdtsc();
+    uint64_t start = sched_clock_ns();
     for (;;) {
         volatile NvmeCqe *e = &cq[*head];
         uint16_t st = e->status;
@@ -166,7 +168,7 @@ static uint32_t nvme_poll(NvmeCqe *cq, uint16_t qsize, uint16_t qid,
             nvme_doorbell(qid, true, *head);
             return code;
         }
-        if (__builtin_ia32_rdtsc() - start > NVME_CMD_CYCLES)
+        if ((int64_t)(sched_clock_ns() - start) > NVME_CMD_NS)
             return 0xFFFFFFFFu;
         __asm__ volatile("pause");
     }

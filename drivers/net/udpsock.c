@@ -101,7 +101,8 @@ int udp_socket_recvfrom(int idx, void *buf, uint32_t max_len,
        kernel/irq.c), so this only needs to wait for udp_socket_deliver()
        to wake it -- no more busy-spinning net_poll() itself. */
     while (s->rx_count == 0) {
-        if (sched_dying()) return -1;
+        { extern bool signal_actionable(Thread *t);
+          if (sched_dying() || signal_actionable(sched_current())) return -4; }   /* -EINTR */
         waitqueue_wait(&s->rx_wq, timer_get_ticks() + UDP_WAIT_RETRY_TICKS);
     }
 

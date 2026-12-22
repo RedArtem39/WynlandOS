@@ -54,9 +54,8 @@ static void put_be32(uint8_t *p, uint32_t v)
 
 static void st_delay_ms(uint32_t ms)
 {
-    uint64_t start = __builtin_ia32_rdtsc();
-    uint64_t limit = (uint64_t)ms * 5000000ULL;
-    while (__builtin_ia32_rdtsc() - start < limit)
+    uint64_t start = usb_tsc();
+    while (!usb_past(start, (uint64_t)ms * 5000000ULL))
         __asm__ volatile("pause");
 }
 
@@ -108,6 +107,16 @@ static bool bot_command(UsbDev *d, const uint8_t *cb, uint8_t cblen,
     for (int i = 0; i < ST_TRIES; i++) {
         if (bot_once(d, cb, cblen, data_phys, data_len, in, residue))
             return true;
+        /* Reset recovery (Bulk-Only Transport 5.3.4): a command cut short
+           leaves the device waiting for its data or holding its status, and
+           it takes the next command for them -- after one timeout every
+           command failed for good. Its state machine reset, then both
+           endpoints. */
+        extern uint64_t g_usb_cap;
+        if (g_usb_cap) return false;               /* (turning off: no time for it) */
+        usb_control(d, 0x21, 0xFF, 0, 0, NULL, 0, false);
+        usb_restart_ep(d, d->st_in, &d->st_ring_in);
+        usb_restart_ep(d, d->st_out, &d->st_ring_out);
         st_delay_ms(50);
     }
     return false;
@@ -151,11 +160,15 @@ uint32_t usb_storage_sector_size(void)
     return g_sector_size;
 }
 
+/* everything else stopped for good (kernel/stallwatch.c): whoever had it
+   will not give it back */
+void usb_storage_break_lock(void) { g_busy = false; }
+
 static bool storage_lock(uint32_t timeout_ms)
 {
     extern void usb_relax(uint64_t *last_ns);
     extern uint64_t sched_clock_ns(void);
-    uint64_t start = __builtin_ia32_rdtsc(), relaxed = sched_clock_ns();
+    uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     uint64_t limit = (uint64_t)timeout_ms * 5000000ULL;
     for (;;) {
         uint64_t fl;
@@ -167,7 +180,7 @@ static bool storage_lock(uint32_t timeout_ms)
         }
         if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
         usb_drain();
-        if (__builtin_ia32_rdtsc() - start > limit) return false;
+        if (usb_past(start, limit)) return false;
         __asm__ volatile("pause");
         usb_relax(&relaxed);   /* its holder may be giving the big lock away (usb_bulk_xfer) */
     }

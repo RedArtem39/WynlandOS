@@ -188,16 +188,10 @@ static struct UCred current_cred(void) {
    (SA_RESTART restarts it after the handler). Only SIGKILL ended them:
    timeout's SIGTERM left a process asleep in recvmsg() for good. */
 static bool usock_interrupted(void) {
-    Thread *t = sched_current();
-    if (!t) return false;
-    /* only a signal that will do something (a handler, or kill): an
-       ignored one -- SIGCHLD by default, a SIG_IGN'd SIGPIPE -- is queued
-       too, and ending a recv() with EINTR for it broke Wayland clients
-       (the login screen took no keys) */
-    uint64_t pending = t->sig_pending & (~t->sig_mask | (1ULL << 9));
-    for (int sig = 1; pending && sig < 65; sig++)
-        if ((pending & (1ULL << sig)) && signal_wants_wake(t, sig)) return true;
-    return false;
+    /* only a signal that will do something (a handler, or kill): ending a
+       recv() with EINTR for an ignored one broke Wayland clients (the
+       login screen took no keys) */
+    return signal_actionable(sched_current());
 }
 
 static USock *slot(int idx) {

@@ -377,9 +377,12 @@ static void boot_network(void *arg)
             netlog_start(cfg);
         }
         /* up: a USB NIC may go away (unplugged); then wait for the next */
-        while (net_nic_present()) sched_sleep_ms(500);
+        /* (or another takes over: a cable put in while on Wi-Fi) */
+        extern int net_nic_kind(void);
+        int kind = net_nic_kind();
+        while (net_nic_present() && net_nic_kind() == kind) sched_sleep_ms(500);
         net_link_down();
-        boot_mark("network down: the USB device is gone");
+        boot_mark("network down: the card, or its link, is gone");
         waiting_said = false;
     }
 }
@@ -676,16 +679,27 @@ static volatile uint32_t g_console_locked;
 static volatile int32_t  g_console_owner = -1;
 static bool g_console_lock_ready;
 
+/* the other cores stopped for good (kernel/stallwatch.c): one may have had it */
+void console_break_lock(void)
+{
+    g_console_owner = -1;
+    g_ser_draining = 0;
+    __atomic_store_n(&g_console_locked, 0, __ATOMIC_RELEASE);
+}
+
 static bool console_lock(uint64_t *flags)
 {
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(*flags) :: "memory");
     if (!g_console_lock_ready) return false;
     int32_t me = (int32_t)this_cpu()->id;
     if (g_console_owner == me) return false;          /* nested: already ours */
+    extern void spin_dead_check(uint64_t since, const char *what);
+    uint64_t t0 = __builtin_ia32_rdtsc();
     while (__atomic_exchange_n(&g_console_locked, 1, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&g_console_locked, __ATOMIC_RELAXED)) {
             __builtin_ia32_pause();
             smp_tlb_poll();
+            spin_dead_check(t0, "the console's lock");
         }
     }
     g_console_owner = me;
@@ -1186,6 +1200,8 @@ void kernel_main(BootInfo *boot_info_loader)
             i915_start(cfg);
             extern void iwx_start(const char *cfg);
             iwx_start(cfg);                  /* Intel Wi-Fi (drivers/net/iwx.c); boot.cfg wifi=0: off */
+            extern void rge_start(const char *cfg);
+            rge_start(cfg);                  /* Realtek RTL8125B Ethernet (drivers/net/rge.c); rge=0: off */
             extern void uacpi_start(const char *cfg);
             uacpi_start(cfg);                /* the AML interpreter (drivers/acpi/uacpi); uacpi=0: off */
         }
@@ -1231,6 +1247,14 @@ void kernel_main(BootInfo *boot_info_loader)
         char cfg[512] = {0};
         VfsFile *cf = vfs_open("/etc/wynland/boot.cfg");
         if (cf) { vfs_read(cf, cfg, sizeof(cfg) - 1); vfs_close(cf); }
+        /* boot.cfg "lockdep=1", and the autotests: the locks' order is watched */
+        if (str_contains(cfg, "lockdep=1") || str_contains(cfg, "autotest=1")) {
+            extern void lockdep_start(void);
+            lockdep_start();
+        }
+        if (str_contains(cfg, "stucktest=1")) { extern void stuck_selftest(void); stuck_selftest(); }
+        if (str_contains(cfg, "stucktest=3")) { extern void stuck_selftest_spin(void); stuck_selftest_spin(); }
+        if (str_contains(cfg, "stucktest=2")) { extern void stuck_selftest_forever(void); stuck_selftest_forever(); }
         for (int i = 0; cfg[i]; i++) {
             if ((i == 0 || cfg[i - 1] == '\n') && str_starts_with(cfg + i, "dumpevery=")) {
                 uint64_t n = 0;

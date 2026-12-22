@@ -329,7 +329,7 @@ bool seccomp_filter_syscall(uint64_t nr, const uint64_t a[6], uint64_t ip, uint6
         t->sys_trap_ip = ip;
         t->sig_mask &= ~(1ULL << 31);
         if (p->sig_acts[31].handler == 1) p->sig_acts[31].handler = 0;   /* ignored: back to fatal */
-        t->sig_pending |= 1ULL << 31;
+        __atomic_or_fetch(&t->sig_pending, 1ULL << 31, __ATOMIC_SEQ_CST);
         *ret = nr;
         return true;
     }
@@ -1487,8 +1487,7 @@ static void send_sig(Process *q, int sig) {
     int guard = 0;
     do {
         if (t->proc == q && t->state != THREAD_STATE_TERMINATED) {
-            t->sig_pending |= 1ULL << sig;
-            if (signal_wants_wake(t, sig)) sched_unblock(t, -4 /* EINTR */);
+            signal_raise_thread(t->id, 0, sig);
         }
         t = t->next;
     } while (t != start && ++guard < 100000);

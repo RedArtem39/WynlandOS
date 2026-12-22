@@ -314,9 +314,11 @@ static void kill_check(InterruptRegisters *regs)
     Thread *t = sched_current();
     if (t && t->proc && t->proc->pid != 0 &&
         (t->proc->exited || (t->sig_pending & (1ULL << 9)))) {
-        extern void process_mark_exited(struct Process *p, int wait_status);
+        extern void signal_kill_process(struct Process *p, int sig);
         extern void thread_exit(void);
-        process_mark_exited(t->proc, 9); /* no-op if already dead */
+        /* the other threads too: one asleep on a futex never woke, and the
+           process was never taken down */
+        if (!t->proc->exited) signal_kill_process(t->proc, 9);
         thread_exit();                    /* never returns */
     }
 }
@@ -327,6 +329,7 @@ static void tick_account(InterruptRegisters *regs)
     extern void cpupower_tick(void);   /* (kernel/cpupower.c: a new speed request, on this core) */
     cpupower_tick();
     Thread *at = sched_current();
+    { extern void tick_seen(void); tick_seen(); }
     /* the core's own: idle (its idle thread in hlt), in user code, in the
        kernel -- top, the shell's gauges, /proc/stat */
     Cpu *cpu = this_cpu();
@@ -378,6 +381,8 @@ static void lapic_irq(InterruptRegisters *regs)
     /* an AP's 1 kHz tick: preemption */
     tick_account(regs);
     if (this_cpu()->id == 1) { extern void stall_watch_tick(void); stall_watch_tick(); }
+    if (this_cpu()->id <= 2) { extern void bkl_watch_tick(void); bkl_watch_tick(); }
+    { extern void button_watch_tick(void); button_watch_tick(); }
     int took = bkl_irq_enter();
     if (took >= 0) kill_check(regs);
     if (may_preempt(took, regs)) sched_preempt_tick();
@@ -416,6 +421,8 @@ void irq_handler(InterruptRegisters *regs)
         extern bool g_clock_lapic;
         if (g_clock_lapic) lapic_eoi();
         else outb(PIC1_COMMAND, PIC_EOI);
+
+        { extern void button_watch_tick(void); button_watch_tick(); }
 
         int took = bkl_irq_enter();
         if (took < 0) {

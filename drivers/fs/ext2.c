@@ -2183,7 +2183,7 @@ VfsFile *vfs_open(const char *path) {
 
 static VfsFile *alloc_device_file(const char *name, uint32_t size,
                                   bool readonly, uint32_t sentinel, uint32_t flags) {
-    VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile));
+    VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile)); if (file) memset(file, 0, sizeof(VfsFile));
     if (!file) return NULL;
     str_copy(file->node.name, name);
     file->node.size = size;
@@ -2230,6 +2230,29 @@ void fb0_hold(int delta)
     g_quiet_console = n > 0;
 }
 
+/* The GPU's nodes: outside the filesystem's mutex -- nothing of the disk's,
+   and opening one takes the driver's mutex, which closed a circle (GPU -> a
+   fault -> filesystem -> GPU). NULL: another path. */
+static VfsFile *open_drm(const char *path, uint32_t flags) {
+    if (vfs_display_device_denied(path)) return NULL;
+    /* DRM nodes (drivers/video/virtgpu_drm.c): ioctl/mmap-only devices */
+    if (str_compare(path, "/dev/dri/renderD128") == 0) {
+        VfsFile *f = alloc_device_file("renderD128", 0, false, DRM_DEV_RENDER, flags);
+        /* the Intel GPU's when it is up (drivers/gpu/i915_uapi.c), else virtio-gpu's */
+        extern bool i915_ready(void);
+        extern uint32_t i915_open_client(void);
+        if (f) f->current_cluster = i915_ready() ? i915_open_client() : drm_open_client();
+        return f;
+    }
+    if (str_compare(path, "/dev/dri/card0") == 0) {
+        VfsFile *f = alloc_device_file("card0", 0, false, DRM_DEV_CARD, flags);
+        extern uint32_t drm_open_card(void);
+        if (f) f->current_cluster = drm_open_card();
+        return f;
+    }
+    return NULL;
+}
+
 static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
     FS_GUARD();
     if (vfs_display_device_denied(path)) return NULL;
@@ -2260,21 +2283,6 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
         uint64_t bytes = usb_storage_sectors() * usb_storage_sector_size();
         if (bytes > 0xFFFFFFFFULL) bytes = 0xFFFFFFFFULL;
         return alloc_device_file("usb0", (uint32_t)bytes, false, DEV_USB0, flags);
-    }
-    /* DRM nodes (drivers/video/virtgpu_drm.c): ioctl/mmap-only devices */
-    if (str_compare(path, "/dev/dri/renderD128") == 0) {
-        VfsFile *f = alloc_device_file("renderD128", 0, false, DRM_DEV_RENDER, flags);
-        /* the Intel GPU's when it is up (drivers/gpu/i915_uapi.c), else virtio-gpu's */
-        extern bool i915_ready(void);
-        extern uint32_t i915_open_client(void);
-        if (f) f->current_cluster = i915_ready() ? i915_open_client() : drm_open_client();
-        return f;
-    }
-    if (str_compare(path, "/dev/dri/card0") == 0) {
-        VfsFile *f = alloc_device_file("card0", 0, false, DRM_DEV_CARD, flags);
-        extern uint32_t drm_open_card(void);
-        if (f) f->current_cluster = drm_open_card();
-        return f;
     }
     if (str_compare(path, "/dev/tty") == 0) {
         return alloc_device_file("tty", 0, false, DEV_TTY, flags);
@@ -2444,7 +2452,7 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
         return NULL; /* directories can only be opened read-only */
     }
 
-    VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile));
+    VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile)); if (file) memset(file, 0, sizeof(VfsFile));
     if (!file) return NULL;
 
     char dn[MAX_PATH], bn[MAX_FILENAME];
@@ -3604,10 +3612,24 @@ static bool vfs_rename_impl(const char *oldpath, const char *newpath) {
     if (!ext2_read_inode(old_inum, &old_inode)) return false;
     if (!may_write_dir(&old_dir_inode) || !may_write_dir(&new_dir_inode)) return false;
 
+    /* a directory does not go into itself or below: it would hang there
+       cut off from the tree (Linux: EINVAL) */
+    if ((old_inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
+        uint32_t up = new_dir_inum;
+        for (int n = 0; n < 256; n++) {
+            if (up == old_inum) return false;
+            Ext2Inode ui;
+            uint32_t parent;
+            if (!ext2_read_inode(up, &ui) || !ext2_dir_lookup(&ui, "..", &parent, NULL) || parent == up) break;
+            up = parent;
+        }
+    }
+
     /* If destination exists, remove it first (real POSIX rename semantics:
        silently replace). Its inode gets freed by unlink. */
     uint32_t exist_inum; uint8_t exist_type;
     if (ext2_dir_lookup(&new_dir_inode, new_base, &exist_inum, &exist_type)) {
+        if (exist_inum == old_inum) return true;      /* two names of one file: nothing to do (POSIX) */
         ext2_unlink(new_dir_inum, &new_dir_inode, new_base);
         ext2_read_inode(new_dir_inum, &new_dir_inode);
     }
@@ -3921,6 +3943,8 @@ static void in_file(VfsFile *f, uint32_t mask) {
 }
 
 VfsFile *vfs_open_flags(const char *path, uint32_t flags) {
+    if (str_compare(path, "/dev/dri/renderD128") == 0 || str_compare(path, "/dev/dri/card0") == 0)
+        return open_drm(path, flags);
     FS_GUARD();
     VfsFile *f = vfs_open_flags_raw(path, flags);
     if (f && inotify_active() && f->node.first_cluster && f->node.first_cluster < 0xFFFFFF00u) {

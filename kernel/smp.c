@@ -10,6 +10,7 @@
 
 #include <wynland/smp.h>
 #include <wynland/sched.h>
+#include <wynland/lockdep.h>
 #include <wynland/vmm.h>
 #include <wynland/heap.h>
 #include <wynland/pmm.h>
@@ -67,10 +68,14 @@ void smp_set_gs(Cpu *c)
 
 static inline void tlb_poll(Cpu *c)
 {
-    if (c->tlb_flush) {
+    uint32_t asked = __atomic_load_n(&c->tlb_asked, __ATOMIC_ACQUIRE);
+    if (asked != c->tlb_done) {
+        uint64_t fl = irq_save();       /* (the IPI's handler in between would have its newer number overwritten) */
+        asked = __atomic_load_n(&c->tlb_asked, __ATOMIC_ACQUIRE);
         uint64_t cr3;
         __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
-        __atomic_store_n(&c->tlb_flush, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->tlb_done, asked, __ATOMIC_RELEASE);
+        irq_restore(fl);
     }
 }
 
@@ -96,9 +101,25 @@ static uint64_t g_bkl_t0;
 static uint64_t g_hold_cyc[BKL_PROF_KEYS], g_hold_n[BKL_PROF_KEYS], g_hold_max[BKL_PROF_KEYS];
 static volatile uint64_t g_wait_cyc;
 
+/* since when, by the kernel's clock: the TSC is this core's own, another
+   core's may be 200 ms off */
+static volatile uint64_t g_bkl_since;
+static inline uint64_t bkl_clock(void) { extern uint64_t sched_clock_ns(void); return sched_clock_ns(); }
+
+/* how long the lock has been held in one go, ms, and by which core: for
+   the watch over it (kernel/stallwatch.c); 0: free */
+uint64_t bkl_held_ms(int32_t *cpu)
+{
+    int32_t o = g_bkl_owner;
+    uint64_t t0 = g_bkl_since, now = bkl_clock();
+    *cpu = o;
+    return o < 0 || !t0 || now < t0 ? 0 : (now - t0) / 1000000;
+}
+
 static inline void bkl_took(void)
 {
     g_bkl_t0 = __builtin_ia32_rdtsc();
+    g_bkl_since = bkl_clock();
 }
 
 static inline void bkl_account(void)
@@ -171,7 +192,7 @@ static void bkl_sleep_while_held(Cpu *c)
 {
     uint32_t bit = 1u << c->id;
     __atomic_or_fetch(&g_bkl_sleepers, bit, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&g_bkl_owner, __ATOMIC_SEQ_CST) != -1 && !c->tlb_flush)
+    if (__atomic_load_n(&g_bkl_owner, __ATOMIC_SEQ_CST) != -1 && c->tlb_asked == c->tlb_done)
         __asm__ volatile("sti; hlt; cli" ::: "memory");   /* the wake IPI, a TLB IPI or the tick */
     __atomic_and_fetch(&g_bkl_sleepers, ~bit, __ATOMIC_SEQ_CST);
     tlb_poll(c);
@@ -194,6 +215,7 @@ void bkl_lock(void)
     int32_t me = (int32_t)c->id;
     if (c->current && c->current != c->idle) c->current->bkl = true;
     if (g_bkl_owner == me) return;
+    if (__builtin_expect(g_lockdep, 0)) lockdep_sleep(NULL);   /* a spinning wait for whoever wants that spinlock */
     __atomic_add_fetch(&g_bkl_waiters, 1, __ATOMIC_RELAXED);
     uint32_t spins = 0;
     uint64_t w0 = __builtin_ia32_rdtsc();
@@ -349,6 +371,47 @@ void smp_nmi_cpu(uint32_t cpu)
     if (cpu < g_cpu_count) lapic_send_ipi(g_cpus[cpu].apic_id, 0x400);
 }
 
+/* which core this is, by its APIC: for an NMI, which cannot trust GS */
+uint32_t smp_cpu_by_apic(void)
+{
+    uint32_t a = lapic_id();
+    for (uint32_t i = 0; i < g_cpu_count; i++) if (g_cpus[i].apic_id == a) return i;
+    return MAX_CPUS;
+}
+
+/* The hardware watchdog (Linux's NMI watchdog): a performance counter of
+   the core's own cycles raises an NMI every 2^31 of them, interrupts off
+   or not. kernel/stallwatch.c then looks whether the core's 1 kHz tick
+   still comes. Intel's architectural counters only (CPUID 0xA). */
+#define LAPIC_LVT_PERF 0x340
+#define WD_START       0x80000001u     /* (a counter write is sign-extended from 32 bits) */
+bool nmi_watchdog_start(void)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    if (a < 0xA || b != 0x756E6547u) return false;                  /* "Genu"ineIntel */
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xA), "c"(0));
+    if ((a & 0xFF) < 2 || !((a >> 8) & 0xFF) || (b & 1)) return false;
+    wrmsr(0x38F, rdmsr(0x38F) & ~1ULL);
+    wrmsr(0x186, 0);
+    wrmsr(0xC1, WD_START);
+    wrmsr(0x390, 1);                                                /* no old overflow */
+    lapic_write(LAPIC_LVT_PERF, 0x400);                             /* delivered as an NMI */
+    wrmsr(0x186, 0x3C | (3u << 16) | (1u << 20) | (1u << 22));      /* unhalted cycles, user + kernel, INT, on */
+    wrmsr(0x38F, rdmsr(0x38F) | 1);
+    return true;
+}
+/* in the NMI: was it that counter's? (again from the start then) */
+bool nmi_watchdog_hit(void)
+{
+    if (!(rdmsr(0x38E) & 1)) return false;
+    wrmsr(0xC1, WD_START);
+    wrmsr(0x390, 1);
+    lapic_write(LAPIC_LVT_PERF, 0x400);                             /* (the APIC masked it) */
+    return true;
+}
+bool smp_gs_ok(uint32_t cpu) { return rdmsr(MSR_GS_BASE) == (uint64_t)(uintptr_t)&g_cpus[cpu]; }
+
 static void lapic_send_ipi(uint32_t apic_id, uint32_t icr)
 {
     uint64_t f = irq_save();
@@ -471,7 +534,7 @@ void tlb_shootdown(void *pml4)
     if (g_cpu_count <= 1) return;
     Cpu *me = this_cpu();
     uint64_t f = irq_save();
-    uint32_t pending = 0;
+    uint32_t pending = 0, want[MAX_CPUS];
     /* the page table writes before the look at which tables each core has
        loaded: a core that loads them after this (the scheduler switches
        without the kernel lock) reads the new entries */
@@ -480,17 +543,18 @@ void tlb_shootdown(void *pml4)
         Cpu *c = &g_cpus[i];
         if (c == me || !c->online) continue;
         if (pml4 && c->cr3 != V2P(pml4)) continue;
-        c->tlb_flush = 1;
+        want[i] = __atomic_add_fetch(&c->tlb_asked, 1, __ATOMIC_ACQ_REL);
         pending |= 1u << i;
         lapic_send_ipi(c->apic_id, VEC_IPI_TLB);
     }
     uint64_t t0 = __builtin_ia32_rdtsc();
     while (pending) {
         for (uint32_t i = 0; i < g_cpu_count; i++)
-            if ((pending & (1u << i)) && !__atomic_load_n(&g_cpus[i].tlb_flush, __ATOMIC_ACQUIRE))
+            if ((pending & (1u << i)) && (int32_t)(__atomic_load_n(&g_cpus[i].tlb_done, __ATOMIC_ACQUIRE) - want[i]) >= 0)
                 pending &= ~(1u << i);
         if (!pending) break;
         __builtin_ia32_pause();
+        tlb_poll(me);         /* another core may be asking this one: both would wait with interrupts off */
         if (__builtin_ia32_rdtsc() - t0 > 4000000000ULL) {   /* > ~1 s: a core with interrupts off for good */
             serial_write_string("SMP: TLB shootdown: a core does not answer\r\n");
             break;
@@ -731,8 +795,19 @@ void smp_init(BootInfo *bi)
             log_num("SMP: core with APIC id ", apic, " did not start\r\n");
             continue;
         }
+        /* This thread is not tied to the boot core: a core brought up a
+           moment ago may have taken it from the run queue (it waits with
+           interrupts on). Its TSC then is what the pings are timed by, so
+           that core's own offset goes on top -- without it cores 2 and 3
+           came out "+0" against core 1, ran ~198 ms ahead of the boot core
+           and the whole desktop stuttered, in some boots only. Interrupts
+           off: no move in the middle of a ping. */
+        extern int64_t g_tsc_off[];
         uint64_t best = ~0ULL;
         for (int r = 0; r < TS_ROUNDS; r++) {         /* ping it (ap_main answers) */
+            uint64_t fl = irq_save();
+            uint32_t me = this_cpu()->id;
+            if (r == 0 && me) log_num("SMP: the boot thread times the pings on core ", me, "\r\n");
             __atomic_store_n(&g_ts_flag, 0, __ATOMIC_RELEASE);
             uint64_t t0 = __builtin_ia32_rdtsc();
             __atomic_store_n(&g_ts_flag, 1, __ATOMIC_RELEASE);
@@ -741,12 +816,12 @@ void smp_init(BootInfo *bi)
             uint64_t t1 = __builtin_ia32_rdtsc();
             if (__atomic_load_n(&g_ts_flag, __ATOMIC_ACQUIRE) == 2 && t1 - t0 < best) {
                 best = t1 - t0;
-                g_tsc_skew[n] = (int64_t)(g_ts_ap - (t0 + (t1 - t0) / 2));
+                g_tsc_skew[n] = (int64_t)(g_ts_ap - (t0 + (t1 - t0) / 2)) + g_tsc_off[me];
             }
+            irq_restore(fl);
         }
         __atomic_store_n(&g_ts_flag, 0, __ATOMIC_RELEASE);
         if (best != ~0ULL) {
-            extern int64_t g_tsc_off[];
             __atomic_store_n(&g_tsc_off[n], g_tsc_skew[n], __ATOMIC_RELEASE);
         }
         __atomic_store_n(&g_cpu_count, n + 1, __ATOMIC_RELEASE);

@@ -660,11 +660,11 @@ static bool vm_map(GpuVm *vm, uint64_t va, uint64_t phys, uint32_t pages, uint32
    is the step that hung */
 static void step(const char *what)
 {
-    extern void sticklog_panic_flush(void);
+    extern void sticklog_flush_now(void);
     serial_write_string("i915: step: ");
     serial_write_string(what);
     serial_write_string("\r\n");
-    sticklog_panic_flush();
+    sticklog_flush_now();
 }
 
 static void gt_setup(void)

@@ -110,3 +110,45 @@ void sticklog_panic_flush(void)
     g_usb_no_relax = true;   /* no scheduler now: the USB waits just spin */
     sl_flush();
 }
+
+/* a driver's step, on the stick before the next one, which may hang the
+   machine. (They used the panic's one above: it never lets the USB waits
+   give the core away again, so from the first step of i915 or the Wi-Fi
+   card on, every write to the stick held the big lock and a core with
+   interrupts off until it ended -- 30 ms stalls, hundreds in a boot. From
+   a thread that may sleep: the write gives the core away as it waits.) */
+void sticklog_flush_now(void)
+{
+    if (g_sl_area) sl_flush();
+}
+
+/* the same from an interrupt (kernel/stallwatch.c): no scheduler there */
+void sticklog_flush_irq(void)
+{
+    extern Spinlock g_usb_lock;
+    if (!g_sl_area || spin_held(&g_usb_lock)) return;
+    extern bool g_usb_no_relax;
+    extern uint64_t g_usb_cap;
+    g_usb_no_relax = true;
+    g_usb_cap = 500 * 5000000ULL;
+    sl_flush();
+    g_usb_cap = 0;
+    g_usb_no_relax = false;
+}
+
+/* the machine is stuck and about to be turned off, the other cores stopped
+   for good (kernel/stallwatch.c): the log out, over whatever they held */
+void sticklog_last_flush(void)
+{
+    extern Spinlock g_usb_lock;
+    extern bool g_usb_no_relax;
+    extern void usb_storage_break_lock(void);
+    if (!g_sl_area) return;
+    g_usb_no_relax = true;
+    extern uint64_t g_usb_cap;
+    g_usb_cap = 500 * 5000000ULL;      /* a stick that does not answer must not keep the machine on */
+    spin_init(&g_usb_lock, "usb");
+    usb_storage_break_lock();
+    __sync_lock_release(&g_sl_busy);
+    sl_flush();
+}

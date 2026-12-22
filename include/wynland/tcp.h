@@ -38,11 +38,14 @@
 /* A browser keeps dozens of connections open, and an 8 KB window made
    every download crawl: more slots, and a 256 KB ring whose free space is
    the window we advertise (window scaling: past 64 KB, which at a mobile
-   link's 100 ms round trip held one connection to ~0.6 MB/s). */
+   link's 100 ms round trip held one connection to ~0.6 MB/s). The ring
+   doubles as a download goes on, up to 4 MB: a peer sends one window a
+   round trip, and 256 KB at 60 ms was 4 MB/s, whatever the line. */
 #define TCP_MAX_CONNECTIONS    32
-#define TCP_RX_BUF_SIZE        262144
-#define TCP_RCV_WSCALE         3         /* our window in units of 8 bytes (a 256 KB one fits 16 bits) */
-#define TCP_OOO_MAX            4         /* out-of-order ranges kept (and SACKed) */
+#define TCP_RX_BUF_SIZE        262144    /* a connection's ring at first */
+#define TCP_RX_BUF_MAX         (4u << 20)
+#define TCP_RCV_WSCALE         7         /* our window in units of 128 bytes (a 4 MB one fits 16 bits) */
+#define TCP_OOO_MAX            16        /* out-of-order ranges kept (the newest 4 SACKed) */
 #define TCP_WINDOW_SIZE        65535
 #define TCP_MSS                1460  /* Max Segment Size (ETH_MTU - IP_HDR - TCP_HDR) */
 #define TCP_CONNECT_TIMEOUT    5000000   /* Poll iterations for connect */
@@ -104,16 +107,18 @@ typedef struct {
     uint8_t  state;
     bool     in_use;
 
-    /* Receive ring (TCP_RX_BUF_SIZE bytes, allocated once per slot and
-       kept): rx_len bytes in order from rx_head, then -- at their places
+    /* Receive ring (rx_size bytes, its slot's for good, and only grown): rx_len bytes in order from rx_head, then -- at their places
        relative to rcv_nxt -- what came past a gap, its ranges in ooo_* */
     uint8_t *rx_buf;
+    uint32_t rx_size;
+    uint32_t rx_since;       /* bytes the reader took since it last grew */
     uint32_t rx_head;
     uint32_t rx_len;         /* Bytes available, in order */
     uint32_t ooo_s[TCP_OOO_MAX], ooo_e[TCP_OOO_MAX];   /* [start, end) sequence numbers */
     uint8_t  ooo_n;
     bool     fin_pending;    /* the peer's FIN came past a gap: taken at fin_seq */
     uint32_t fin_seq;
+    uint8_t  ack_due;        /* segments taken and not acknowledged yet (tcp_poll_done) */
     uint32_t adv_wnd;        /* the window last advertised (bytes) */
     bool     wnd_small;      /* advertised less than an MSS: tell the peer when it opens */
 
@@ -166,5 +171,8 @@ TcpConnection *tcp_get_connection(int idx);
  * ============================================================ */
 
 /* Dispatch an incoming TCP segment (called from handle_ipv4) */
+/* The batch of packets a poll of the card found is through: the ACKs due */
+void tcp_poll_done(void);
+
 void tcp_handle_packet(uint32_t src_ip, uint32_t dst_ip,
                        const uint8_t *data, uint32_t len);

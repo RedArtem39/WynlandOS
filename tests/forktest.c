@@ -320,6 +320,239 @@ static void *report_tid(void *out)
     return NULL;
 }
 
+/* ---- signals and files with threads (review 2026-12-22) ---------------- */
+static volatile sig_atomic_t g_hits;
+static int g_hpipe[2];
+static void on_hit(int s) { (void)s; g_hits++; }
+static void on_fork(int s) { (void)s; if (fork() == 0) g_hits = 100; }
+static void on_mask(int sig, void (*h)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h;                       /* no SA_RESTART */
+    sigaction(sig, &sa, NULL);
+}
+static void nap_ms(int ms) { struct timespec d = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&d, NULL); }
+/* the child's status, or -1 if it is not gone within ms */
+static int wait_for(pid_t p, int ms) {
+    int st;
+    for (long end = now_ms() + ms; now_ms() < end; nap_ms(10))
+        if (waitpid(p, &st, WNOHANG) == p) return st;
+    kill(p, SIGKILL);
+    waitpid(p, &st, 0);
+    return -1;
+}
+static void *th_mask(void *a) { sigset_t m; pthread_sigmask(SIG_SETMASK, NULL, &m); *(int *)a = sigismember(&m, SIGUSR2); return NULL; }
+static void *th_read(void *a) { char c; (void)!read(*(int *)a, &c, 1); return NULL; }
+static pthread_mutex_t g_never = PTHREAD_MUTEX_INITIALIZER;
+static void *th_lock(void *a) { (void)a; pthread_mutex_lock(&g_never); return NULL; }
+
+static volatile int g_race_stop, g_race_fd = -1;
+static char *volatile g_race_map;
+static void *th_race_read(void *a) {
+    static char b[2][65536];
+    char *mine = b[(long)a];
+    while (!g_race_stop) {
+        int fd = g_race_fd;
+        if (fd < 0) continue;
+        (void)!read(fd, mine, 65536);
+        (void)!pread(fd, mine, 65536, 4096);
+        struct stat st;
+        fstat(fd, &st);
+        char *m = g_race_map;                /* a buffer that comes and goes */
+        if (m) { (void)!pread(fd, m, 32768, 0); (void)!read(fd, m, 32768); }
+    }
+    return NULL;
+}
+static void *th_race_map(void *a) {
+    (void)a;
+    while (!g_race_stop) {
+        char *m = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) continue;
+        g_race_map = m;
+        for (int i = 0; i < 20; i++) sched_yield();
+        g_race_map = NULL;
+        munmap(m, 32768);
+    }
+    return NULL;
+}
+
+static void race_tests(void) {
+    pid_t p;
+    pthread_t th;
+    int st, fds[2];
+    sigset_t m, old;
+
+    /* fork() with a GPU file open: its reference is not taken with the
+       process's memory held (kernel/lockdep.c says so on the log) */
+    int gpu = open("/dev/dri/renderD128", O_RDWR);
+    unsigned long ver[8] = { 0 };            /* DRM_IOCTL_VERSION: user memory touched in the driver */
+    if (gpu >= 0) check(ioctl(gpu, 0xC0406400ul, ver) == 0, "DRM_IOCTL_VERSION");
+    if ((p = fork()) == 0) _exit(gpu >= 0 && fcntl(gpu, F_GETFD) < 0);
+    check(wait_for(p, 3000) == 0, "fork with a GPU file open");
+    if (gpu >= 0) close(gpu);
+
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &m, &old);
+    if ((p = fork()) == 0) { sigset_t c; sigprocmask(SIG_SETMASK, NULL, &c); _exit(sigismember(&c, SIGUSR2) ? 7 : 1); }
+    st = wait_for(p, 3000);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 7, "fork keeps the signal mask");
+    int in = 0;
+    pthread_create(&th, NULL, th_mask, &in);
+    pthread_join(th, NULL);
+    check(in == 1, "a new thread keeps the signal mask");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    if ((p = fork()) == 0) {                 /* a grandchild made inside a handler returns from it */
+        on_mask(SIGUSR1, on_fork);
+        raise(SIGUSR1);
+        if (g_hits >= 100) _exit(9);
+        int s = 0;
+        wait(&s);
+        _exit(WIFEXITED(s) && WEXITSTATUS(s) == 9 ? 7 : 1);
+    }
+    st = wait_for(p, 3000);
+    check(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7, "fork inside a signal handler: the child returns from it");
+
+    if (pipe(fds) == 0) {
+        if ((p = fork()) == 0) {             /* a handled signal ends read() on an empty pipe */
+            on_mask(SIGALRM, on_hit);
+            alarm(1);
+            char c;
+            long n = read(fds[0], &c, 1);
+            _exit(n == -1 && errno == EINTR && g_hits == 1 ? 7 : 1);
+        }
+        st = wait_for(p, 4000);
+        check(st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 7, "a signal interrupts read() on an empty pipe");
+        if ((p = fork()) == 0) { char c; (void)!read(fds[0], &c, 1); _exit(1); }
+        nap_ms(100);
+        kill(p, SIGTERM);
+        st = wait_for(p, 2000);
+        check(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "SIGTERM ends read() on an empty pipe");
+        close(fds[0]); close(fds[1]);
+    }
+
+    signal(SIGCHLD, SIG_DFL);
+    if ((p = fork()) == 0) { nap_ms(100); _exit(0); }
+    long t0 = now_ms();
+    struct timespec d = { 0, 500000000L };
+    int r = nanosleep(&d, NULL);
+    check(r == 0 && now_ms() - t0 >= 490, "an ignored SIGCHLD does not cut nanosleep short");
+    waitpid(p, &st, 0);
+
+    if (pipe(g_hpipe) == 0) {                /* a fatal signal: every thread goes, what they hold too */
+        if ((p = fork()) == 0) {
+            int q[2];
+            close(g_hpipe[0]);
+            (void)!pipe(q);
+            pthread_mutex_lock(&g_never);
+            pthread_create(&th, NULL, th_lock, NULL);
+            pthread_create(&th, NULL, th_read, &q[0]);
+            nap_ms(100);
+            *(volatile int *)8 = 1;
+            _exit(1);
+        }
+        close(g_hpipe[1]);
+        st = wait_for(p, 3000);
+        check(st != -1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, "a crash ends a process with sleeping threads");
+        struct pollfd pf = { g_hpipe[0], POLLIN, 0 };
+        char c;
+        check(poll(&pf, 1, 3000) == 1 && read(g_hpipe[0], &c, 1) == 0, "and its pipe is closed");
+        close(g_hpipe[0]);
+    }
+
+    mkdir("/tmp/ft-d", 0755);
+    mkdir("/tmp/ft-d/in", 0755);
+    check(rename("/tmp/ft-d", "/tmp/ft-d/in/x") != 0 && access("/tmp/ft-d/in", F_OK) == 0, "a directory is not moved into itself");
+    rmdir("/tmp/ft-d/in");
+    rmdir("/tmp/ft-d");
+
+    int fd = open("/tmp/ft-race", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        static char b[65536];
+        for (int i = 0; i < 8; i++) { memset(b, 'a' + i, sizeof b); (void)!write(fd, b, sizeof b); }
+        lseek(fd, 100, SEEK_SET);
+        check(pread(fd, b, 10, 65536 * 3) == 10 && b[0] == 'd' && b[9] == 'd' && lseek(fd, 0, SEEK_CUR) == 100, "pread leaves the position alone");
+        check(pwrite(fd, "xyz", 3, 65536 * 8) == 3 && pread(fd, b, 10, 65536 * 8) == 3 && !memcmp(b, "xyz", 3) &&
+              lseek(fd, 0, SEEK_CUR) == 100 && lseek(fd, 0, SEEK_END) == 65536 * 8 + 3, "pwrite past the end, the position alone");
+        close(fd);
+        /* reads against close() of their fd and munmap() of their buffer: the kernel stays up */
+        pthread_t rt[3];
+        g_race_stop = 0;
+        pthread_create(&rt[0], NULL, th_race_read, (void *)0);
+        pthread_create(&rt[1], NULL, th_race_read, (void *)1);
+        pthread_create(&rt[2], NULL, th_race_map, NULL);
+        long end = now_ms() + 3000;
+        int opens = 0;
+        while (now_ms() < end) {
+            int f = open("/tmp/ft-race", O_RDONLY);
+            if (f < 0) break;
+            g_race_fd = f;
+            for (int i = 0; i < 5; i++) sched_yield();
+            close(f);
+            opens++;
+        }
+        g_race_stop = 1;
+        for (int i = 0; i < 3; i++) pthread_join(rt[i], NULL);
+        fprintf(stderr, "[forktest] close/munmap against reads: %d opens\n", opens);
+        check(opens > 50, "close() and munmap() under running reads");
+        unlink("/tmp/ft-race");
+    }
+}
+
+/* One address space from every side at once: fresh pages touched, maps
+   made and dropped, protections changed, fork's shared pages written by
+   both, vfork + exec. A wrong value read back is a page lost or mixed up. */
+static volatile int g_mm_stop, g_mm_bad;
+static unsigned *g_mm_shared;                /* a slot per thread and page: written before and after forks */
+#define MM_PAGES 64
+static unsigned long g_mm_rounds[8];
+static void *th_mm(void *a) {
+    long me = (long)a;
+    for (unsigned n = 1; !g_mm_stop; n++) {
+        size_t len = 4096 * (1 + n % 40);
+        unsigned *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { g_mm_bad |= 1; break; }
+        for (size_t i = 0; i < len / 4; i += 1024) { if (m[i]) g_mm_bad |= 2; m[i] = n * 7 + (unsigned)i + (unsigned)me; }
+        if (n % 3 == 0) { mprotect(m, len, PROT_READ); if (m[0] != n * 7 + (unsigned)me) g_mm_bad |= 4; mprotect(m, len, PROT_READ | PROT_WRITE); m[0] = n * 7 + (unsigned)me; }
+        for (size_t i = 0; i < len / 4; i += 1024) if (m[i] != n * 7 + (unsigned)i + (unsigned)me) g_mm_bad |= 8;
+        if (n % 5 == 0) { madvise(m, len, MADV_DONTNEED); if (m[0]) g_mm_bad |= 16; }
+        munmap(m, len);
+        for (int pg = 0; pg < MM_PAGES; pg++) {
+            unsigned *s = &g_mm_shared[pg * 1024 + me];
+            if (*s != n - 1) g_mm_bad |= 32;
+            *s = n;
+        }
+        g_mm_rounds[me]++;
+    }
+    return NULL;
+}
+static void mm_tests(void) {
+    pthread_t t[4];
+    g_mm_shared = mmap(NULL, 4096 * MM_PAGES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, th_mm, (void *)i);
+    int forks = 0, execs = 0, badchild = 0, st;
+    for (long end = now_ms() + 4000; now_ms() < end;) {
+        pid_t p = fork();
+        if (p == 0) {                        /* the child's copy stands still while the threads go on */
+            unsigned v[MM_PAGES], bad = 0;
+            for (int i = 0; i < MM_PAGES; i++) v[i] = g_mm_shared[i * 1024 + 1];
+            for (int i = 0; i < MM_PAGES; i++) g_mm_shared[i * 1024 + 900] = 5;
+            for (int i = 0; i < MM_PAGES; i++) if (g_mm_shared[i * 1024 + 1] != v[i] || g_mm_shared[i * 1024 + 900] != 5) bad = 1;
+            _exit((int)bad);
+        }
+        if (p > 0) { if (waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st)) badchild++; forks++; }
+        char *av[] = { "/usr/bin/true", NULL };
+        if (posix_spawn(&p, av[0], NULL, NULL, av, environ) == 0) { if (waitpid(p, &st, 0) != p || st) badchild++; execs++; }
+    }
+    g_mm_stop = 1;
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    fprintf(stderr, "[forktest] mm stress: rounds %lu %lu %lu %lu, %d forks, %d execs, bad %d, children %d\n",
+            g_mm_rounds[0], g_mm_rounds[1], g_mm_rounds[2], g_mm_rounds[3], forks, execs, g_mm_bad, badchild);
+    check(g_mm_bad == 0 && badchild == 0 && forks > 3 && execs > 3, "one address space from every side at once");
+    munmap(g_mm_shared, 4096 * MM_PAGES);
+}
+
 int main(int argc, char **argv)
 {
     /* started again through /proc/self/exe (the check below): say so */
@@ -1468,20 +1701,8 @@ int main(int argc, char **argv)
             check(stat("/etc/hosts", &es) == 0 && es.st_uid == 0 && (es.st_mode & 0777) == 0644, "stat: /etc/hosts root 0644");
             check(stat("/tmp", &es) == 0 && (es.st_mode & 07777) == 01777, "stat: /tmp is 1777");
             check(setuid(0) != 0, "user cannot setuid(0)");
-            check(syscall(409, "definitely-wrong") != 0, "ary elevate rejects a wrong password");
+            check(syscall(409, "definitely-wrong") == -1 && errno == ENOSYS, "the old elevate call is gone");
             check(getuid() != 0, "still a user afterwards");
-        }
-        /* `ary` end to end -- only with BOOT_EXTRA=authtest=1 and QEMU_EXTRA=-snapshot,
-           since it sets a real root password on the disk */
-        char cfg[512] = {0};
-        FILE *cf = fopen("/etc/wynland/boot.cfg", "r");
-        if (cf) { fread(cfg, 1, sizeof(cfg) - 1, cf); fclose(cf); }
-        if (strstr(cfg, "authtest=1") && getuid() != 0) {
-            check(syscall(414) == 0, "ary: no superuser on a fresh disk");
-            check(syscall(409, "x") == -1 && errno == ENOENT, "ary su without a superuser -> ENOENT");
-            check(syscall(413, "evil", 0) != 0 && syscall(414) == 0, "a user cannot set the first root password");
-            check(access("/etc/shadow", R_OK) != 0, "/etc/shadow unreadable for users");
-            check(syscall(409, "evil") != 0 && getuid() != 0, "and so cannot elevate");
         }
         {
             long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -1517,6 +1738,8 @@ int main(int argc, char **argv)
         else
             check(rc == 0 && strncmp(out, "HTTP/", 5) == 0, "curl -sI https://example.com/");
     }
+    race_tests();
+    mm_tests();
     fprintf(stderr, "[forktest] DONE pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

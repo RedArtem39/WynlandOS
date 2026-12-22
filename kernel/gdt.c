@@ -56,6 +56,7 @@ static struct {
 
 static GdtPtr g_gdt_ptr;
 static Tss g_tss[MAX_CPUS];
+static uint8_t g_nmi_stack[MAX_CPUS][16384] __attribute__((aligned(16)));   /* IST1 (kernel/entry.asm isr2) */
 
 uint64_t gdt_original_tss_rsp0 = 0;
 
@@ -88,6 +89,7 @@ void gdt_init(void) {
     for (int c = 0; c < MAX_CPUS; c++) {
         for (size_t i = 0; i < sizeof(Tss); i++) ((char *)&g_tss[c])[i] = 0;
         g_tss[c].io_map_base = sizeof(Tss);
+        g_tss[c].ist1 = (uint64_t)(uintptr_t)g_nmi_stack[c] + sizeof g_nmi_stack[c];
         gdt_set_tss_entry(c, (uint64_t)&g_tss[c], sizeof(Tss) - 1, 0x89, 0x00);
     }
     

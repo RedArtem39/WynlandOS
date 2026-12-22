@@ -78,6 +78,11 @@ typedef struct {
     char     path[256];              /* what it was opened as (readlink /proc/self/fd/N);
                                         "" when unknown or too long */
     VfsPos  *pos;                    /* shared position (regular files), or NULL */
+    /* system calls working on this wrapper now (kernel/syscall.c
+       fd_hold()), under the fd tables' lock. A close() meanwhile only
+       marks it `closed`: the last of them closes it. */
+    uint32_t users;
+    bool     closed;
 } VfsFile;
 
 /* File statistics */

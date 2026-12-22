@@ -76,6 +76,24 @@ bool signal_wants_wake(Thread *t, int sig) {
     return true;
 }
 
+/* Is a signal waiting that will do something -- run a handler, or kill?
+   What ends a blocking call with -EINTR. */
+bool signal_actionable(Thread *t) {
+    if (!t) return false;
+    uint64_t pending = __atomic_load_n(&t->sig_pending, __ATOMIC_RELAXED) & (~t->sig_mask | (1ULL << 9));
+    for (int sig = 1; pending && sig < 65; sig++)
+        if ((pending & (1ULL << sig)) && signal_wants_wake(t, sig)) return true;
+    return false;
+}
+
+/* A signal that would be ignored is not even queued, as on Linux: pending,
+   it cut short sleeps and waits it had nothing to do with (SIGCHLD of
+   another child ended a nanosleep). A blocked one is queued all the same
+   (sigwait, signalfd; the action may change). */
+static bool signal_dropped(Thread *t, int sig) {
+    return t->proc && !(t->sig_mask & (1ULL << sig)) && !signal_wants_wake(t, sig);
+}
+
 /* syscalls SA_RESTART restarts after the handler (Linux restarts these;
    poll/select/epoll/nanosleep/sigsuspend always end with -EINTR) */
 static bool restartable(uint64_t nr) {
@@ -99,9 +117,13 @@ static void restore_suspend_mask(Thread *t) {
     }
 }
 
-/* Kill a whole process with `sig` (its wait status says so): every one
-   of its threads is marked TERMINATED, the current one included if it
-   belongs to it -- the caller schedules away afterwards. */
+/* Kill a whole process with `sig` (its wait status says so). The current
+   thread, if it belongs to it, is marked TERMINATED: the caller schedules
+   away afterwards. The others get SIGKILL and are woken, as by
+   exit_group(): each leaves the kernel its own way, giving back the
+   mutexes and references it holds. Marked TERMINATED in their sleep they
+   never did -- a dead thread kept the filesystem's or the GPU's mutex, and
+   everyone waited for it for ever. */
 void signal_kill_process(Process *p, int sig) {
     if (!p) return;
     process_mark_exited(p, sig & 0x7F);
@@ -111,12 +133,43 @@ void signal_kill_process(Process *p, int sig) {
         int guard = 0;
         do {
             if (it->proc == p && it->state != THREAD_STATE_TERMINATED) {
-                extern void sched_wq_detach(Thread *t);
-                sched_terminate(it);
-                if (it != sched_current()) sched_wq_detach(it);   /* (the current one leaves its own way) */
+                if (it == sched_current()) {
+                    sched_terminate(it);
+                } else {
+                    __atomic_or_fetch(&it->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
+                    sched_unblock(it, -4 /* EINTR */);
+                }
             }
             it = it->next;
-        } while (it != sched_get_thread_list() && ++guard < 4096);
+        } while (it != sched_get_thread_list() && ++guard < 100000);
+    }
+}
+
+static void frames_free(SignalFrame *f) {
+    while (f) { SignalFrame *p = f->prev; kfree(f); f = p; }
+}
+
+/* a dead thread's frames (kernel/sched.c) */
+void signal_thread_free(Thread *t) {
+    frames_free((SignalFrame *)t->sig_frame);
+    t->sig_frame = NULL;
+}
+
+/* fork(), clone(): the child's signal state is the parent's -- the mask;
+   and in a new process (a copy of the memory, a running handler's stack
+   too) the frames that handler returns through */
+void signal_inherit(Thread *child, bool new_process) {
+    Thread *me = sched_current();
+    child->sig_mask = me->sig_mask;
+    if (!new_process) return;
+    SignalFrame **to = (SignalFrame **)&child->sig_frame;
+    for (SignalFrame *f = (SignalFrame *)me->sig_frame; f; f = f->prev) {
+        SignalFrame *c = (SignalFrame *)kmalloc(sizeof(SignalFrame));
+        if (!c) break;
+        memcpy(c, f, sizeof(*c));
+        c->prev = NULL;
+        *to = c;
+        to = &c->prev;
     }
 }
 
@@ -183,8 +236,8 @@ int signal_deliver_check(void *regs_v, uint64_t sysret) {
         if (!pending) { restore_suspend_mask(t); return 0; }
         sig = 1;
         while (sig < 65 && !(pending & (1ULL << sig))) sig++;
-        if (sig >= 65) { t->sig_pending &= ~pending; restore_suspend_mask(t); return 0; }
-        t->sig_pending &= ~(1ULL << sig);
+        if (sig >= 65) { __atomic_and_fetch(&t->sig_pending, ~pending, __ATOMIC_SEQ_CST); restore_suspend_mask(t); return 0; }
+        __atomic_and_fetch(&t->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
         act = &t->proc->sig_acts[sig];
         if (act->handler == 1) continue;                            /* SIG_IGN */
         if (act->handler == 0 && default_ignored(sig)) continue;
@@ -221,8 +274,7 @@ int signal_deliver_check(void *regs_v, uint64_t sysret) {
 
     /* never sysret to a non-user RIP (sigaction checks it too) */
     if (act->handler >= SIG_USER_LIMIT || act->restorer >= SIG_USER_LIMIT) {
-        process_mark_exited(t->proc, 11);
-        sched_terminate(t);
+        signal_kill_process(t->proc, 11);
         sched_schedule();
         while (1) __asm__ volatile("cli; hlt");
     }
@@ -272,7 +324,7 @@ bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2) {
     Regs g = { r->r15, r->r14, r->r13, r->r12, r->r11, r->r10, r->r9, r->r8,
                r->rdx, r->rsi, r->rdi, r->rbx, r->rbp, r->rip, r->rflags, r->rsp };
     FaultCtx fc = { r->rcx, r->rax, r->int_no, r->err_code, r->int_no == 14 ? cr2 : 0, addr, code };
-    deliver_to_handler(t, sig, act, &g, r->rax, &fc);
+    if (!deliver_to_handler(t, sig, act, &g, r->rax, &fc)) return false;   /* no memory for the frame: it dies (the fault would only repeat) */
     r->rip = g.rip; r->rsp = g.rsp; r->rflags = g.rflags;
     r->rdi = g.rdi; r->rsi = g.rsi; r->rdx = g.rdx;
     return true;
@@ -318,6 +370,13 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
     t->sig_restore_mask = false;
     kf->prev = (SignalFrame *)t->sig_frame;
     t->sig_frame = (void *)kf;
+    /* handlers left by a jump (siglongjmp) leave their frames here: past
+       any real nesting the oldest go */
+    {
+        SignalFrame *f = kf;
+        for (int n = 0; f && n < 256; n++) f = f->prev;
+        if (f) { frames_free(f->prev); f->prev = NULL; }
+    }
     /* while it runs: sa_mask, and the signal itself unless SA_NODEFER */
     t->sig_mask |= (act->mask << 1) | ((act->flags & SA_NODEFER_) ? 0 : (1ULL << sig));
     t->sig_mask &= ~SIG_UNBLOCKABLE;
@@ -357,38 +416,33 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
         sp -= 1024; uc = sp;
     }
     sp -= 8; /* handler entry: RSP = 8 mod 16, as after a CALL */
-    if (!user_prepare_write(sp, si ? (si + 128 - sp) : sizeof(uint64_t))) {
-        /* no usable user stack for the handler: like Linux, the process
-           dies of SIGSEGV instead of the kernel faulting on the store */
-        t->sig_frame = kf->prev;
-        kfree(kf);
-        process_mark_exited(t->proc, 11);
-        sched_terminate(t);
-        sched_schedule();
-        while (1) __asm__ volatile("cli; hlt");
-    }
-    *(uint64_t *)(uintptr_t)sp = restorer; /* handler's RET target */
+    /* built in the kernel, copied out whole: written in place after a check
+       of the pages, one unmapped by another thread meanwhile crashed the
+       kernel. U(a): where user address a is in the copy. */
+    uint8_t ub[8 + 1024 + 128] __attribute__((aligned(16)));
+#define U(a) ((void *)(ub + ((a) - sp)))
+    memset(ub, 0, sizeof(ub));
+    *(uint64_t *)U(sp) = restorer; /* handler's RET target */
     kf->uc = uc;
     kf->usp = sp + 8;
-    if (si) {
-        memset((void *)(uintptr_t)uc, 0, (size_t)(si + 128 - uc));
-        int32_t *sif = (int32_t *)(uintptr_t)si;
+    {
+        int32_t *sif = (int32_t *)U(si);
         sif[0] = sig;                                   /* si_signo; si_code 0 = SI_USER */
         if (fc) {
             sif[2] = fc->code;                          /* si_code */
-            *(uint64_t *)(uintptr_t)(si + 16) = fc->addr;   /* si_addr */
+            *(uint64_t *)U(si + 16) = fc->addr;   /* si_addr */
         }
         if (sig == 31 && t->sys_trap) {                 /* SIGSYS from a seccomp filter */
             sif[1] = (int32_t)t->sys_trap_data;         /* si_errno: SECCOMP_RET_DATA */
             sif[2] = 1;                                 /* si_code: SYS_SECCOMP */
-            *(uint64_t *)(uintptr_t)(si + 16) = t->sys_trap_ip;   /* si_call_addr */
+            *(uint64_t *)U(si + 16) = t->sys_trap_ip;   /* si_call_addr */
             sif[6] = t->sys_trap_nr;                    /* si_syscall */
             sif[7] = (int32_t)0xC000003E;               /* si_arch: AUDIT_ARCH_X86_64 */
             t->sys_trap = false;
         }
         /* uc_mcontext.gregs[]: R8..R15, RDI, RSI, RBP, RBX, RDX, RAX,
            RCX, RSP, RIP, EFL (RCX/R11 as sysret leaves them) */
-        uint64_t *g = (uint64_t *)(uintptr_t)uc + 5;
+        uint64_t *g = (uint64_t *)U(uc) + 5;
         g[0] = kf->r8;  g[1] = kf->r9;  g[2] = kf->r10; g[3] = kf->r11;
         g[4] = kf->r12; g[5] = kf->r13; g[6] = kf->r14; g[7] = kf->r15;
         g[8] = kf->rdi; g[9] = kf->rsi; g[10] = kf->rbp; g[11] = kf->rbx;
@@ -400,17 +454,25 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
             g[20] = fc->trapno;                         /* TRAPNO: Wine tells the exceptions apart by it */
             g[22] = fc->cr2;                            /* CR2 */
         }
-        uint64_t *ucq = (uint64_t *)(uintptr_t)uc;
+        uint64_t *ucq = (uint64_t *)U(uc);
         ucq[37] = kf->mask >> 1;                        /* uc_sigmask (offset 296) */
         /* uc_mcontext.fpregs (offset 224): the interrupted code's x87/SSE
            state, FXSAVE's 512 bytes (XSAVE's legacy area is the same),
            inside this ucontext block. It was left NULL: a handler could not
            see or change xmm, MXCSR, the x87 control word -- Wine sets a
            thread's FPU state there (tests/sigret, case B). */
-        memcpy((void *)(uintptr_t)(uc + UC_FPSTATE), kf->fx, 512);
+        memcpy(U(uc + UC_FPSTATE), kf->fx, 512);
         ucq[28] = uc + UC_FPSTATE;
-    } else {
-        t->sys_trap = false;
+    }
+#undef U
+    if (copy_to_user((void *)(uintptr_t)sp, ub, sizeof(ub)) != 0) {
+        /* no usable user stack for the handler: like Linux, the process
+           dies of SIGSEGV */
+        t->sig_frame = kf->prev;
+        kfree(kf);
+        signal_kill_process(t->proc, 11);
+        sched_schedule();
+        while (1) __asm__ volatile("cli; hlt");
     }
 
     regs->rip = handler;
@@ -527,8 +589,7 @@ uint64_t signal_rt_return(void *regs_v) {
     if (!f) {
         /* rt_sigreturn with no frame: the program jumped somewhere hostile.
            Treat like a fatal signal -- terminate rather than corrupt. */
-        process_mark_exited(t->proc, 11 /* as if SIGSEGV */);
-        sched_terminate(t);
+        signal_kill_process(t->proc, 11 /* as if SIGSEGV */);
         serial_write_string("[signal] rt_sigreturn without frame\r\n");
         sched_schedule();
         while (1) __asm__ volatile("cli; hlt");
@@ -548,8 +609,7 @@ uint64_t signal_rt_return(void *regs_v) {
             copy_from_user(&umask, (const void *)(uintptr_t)(f->uc + 296), sizeof(umask)) != 0 ||
             g[16] >= SIG_USER_LIMIT || g[15] >= SIG_USER_LIMIT) {
             kfree(f);
-            process_mark_exited(t->proc, 11);
-            sched_terminate(t);
+            signal_kill_process(t->proc, 11);
             serial_write_string("[signal] rt_sigreturn: bad ucontext\r\n");
             sched_schedule();
             while (1) __asm__ volatile("cli; hlt");
@@ -601,6 +661,7 @@ uint64_t signal_rt_return(void *regs_v) {
 void signal_raise_current(int sig) {
     if (sig <= 0 || sig >= 65) return;
     Thread *t = sched_current();
+    if (signal_dropped(t, sig)) return;
     __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
 }
 
@@ -618,6 +679,7 @@ bool signal_raise_thread(uint64_t tid, uint64_t tgid, int sig) {
             if (tgid != 0 && (!t->proc || t->proc->pid != tgid)) {
                 return false; /* real tgkill(2): ESRCH if tid isn't in thread group tgid */
             }
+            if (signal_dropped(t, sig)) return true;
             /* a full barrier: the caller looks at t->state next, and a
                thread going to sleep outside the big lock looks at
                sig_pending (kernel/sched.c sched_sleep_ms_intr()) */

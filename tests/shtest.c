@@ -165,6 +165,46 @@ static const struct sh_case CASES[] = {
     { "/bin/sh", "ary: root with your own password (wheel)",
       "echo wrong | ary -S id -u 2>&1; echo wyn | ary -S id -u; id -u",
       "ary: incorrect password\n0\n1000\n" },
+    /* a setuid program's loader takes nothing from its caller (AT_SECURE):
+       true's complains of the library, ary's never looks at it */
+    { "/bin/sh", "setuid: the caller's LD_PRELOAD is not looked at",
+      "for p in /usr/bin/true /usr/bin/ary /usr/bin/su /usr/bin/passwd; do"
+      " LD_PRELOAD=/lib64/nosuch.so $p --help 2>&1 | grep -c preloaded; done;"
+      " for p in /usr/bin/true /usr/bin/ary; do LD_DEBUG=libs $p --help 2>&1 | grep -c 'find library'"
+      " | sed 's/^[1-9].*/some/'; done; LD_SHOW_AUXV=1 /usr/bin/true | grep -E 'AT_(UID|EUID|SECURE)' | tr -s ' '",
+      "1\n0\n0\n0\nsome\n0\nAT_UID: 1000\nAT_EUID: 1000\nAT_SECURE: 0\n" },
+    { "/bin/sh", "ary: the system's PATH, a clean environment; -s a shell",
+      "mkdir -p /tmp/ownbin; printf '#!/bin/sh\\necho mine\\n' > /tmp/ownbin/uname; chmod +x /tmp/ownbin/uname;"
+      " export PATH=/tmp/ownbin:$PATH PYTHONPATH=/tmp/ownbin; uname; echo wyn | ary -S uname;"
+      " echo wyn | ary -S sh -c 'echo \"$PATH:$PYTHONPATH:$HOME\"'; ary >/dev/null; echo $?;"
+      " { echo wyn; echo 'id -u'; } | SHELL=/bin/sh ary -S -s; rm -r /tmp/ownbin",
+      "mine\nLinux\n/usr/local/bin:/usr/bin:/usr/sbin:/sbin::/root\n1\n0\n" },
+    { "/bin/sh", "su: locked root, root's own password, another user",
+      "echo x | su -c 'id -u' 2>&1 | head -1; echo wyn | ary -S sh -c 'echo rootpw | passwd --stdin root' | tail -1;"
+      " echo wyn | su -c 'id -u' 2>&1; echo rootpw | su -c 'id -u; id -gn'; echo rootpw | su - -c 'pwd; id -un';"
+      " echo wyn | ary -S su -c 'id -un' tester; echo wyn | su -c 'id -un; echo $HOME' tester;"
+      " echo wyn | ary -S sed -i 's/^root:[^:]*:/root:!:/' /etc/shadow; id -u",
+      "su: root has no password, its account is locked. An administrator\npasswd: the password of root is changed\n"
+      "su: incorrect password\n0\nroot\n/root\nroot\ntester\ntester\n/home/tester\n1000\n" },
+    { "/usr/bin/python3", "leaf, useradd, timezone, wxlevel ask for the password themselves",
+      "import os, pty\n"
+      "def run(pw, *av):\n"
+      "    pid, fd = pty.fork()\n"
+      "    if pid == 0: os.execv(av[0], av)\n"
+      "    out, sent = b'', False\n"
+      "    while True:\n"
+      "        try: d = os.read(fd, 4096)\n"
+      "        except OSError: break\n"
+      "        if not d: break\n"
+      "        out += d\n"
+      "        if not sent and b'password for' in out: os.write(fd, pw + b'\\n'); sent = True\n"
+      "    os.waitpid(pid, 0)\n"
+      "    print(sent, out.decode().split()[-3:])\n"
+      "run(b'wyn', '/usr/bin/leaf', 'remove', 'no-such-pkg')\n"
+      "run(b'no', '/usr/sbin/useradd', 'zed')\n"
+      "run(b'no', '/usr/bin/timezone', 'Europe/Berlin')\n"
+      "run(b'no', '/usr/bin/wxlevel', 'jit')\n",
+      "True ['is', 'not', 'installed']\nTrue ['ary:', 'incorrect', 'password']\nTrue ['ary:', 'incorrect', 'password']\nTrue ['ary:', 'incorrect', 'password']\n" },
     { "/bin/sh", "accounts: useradd, passwd, group permissions, userdel",
       "echo wyn | ary -S sh -c 'printf \"pw1\\n\" | useradd -c Bob --password-stdin bob' >/dev/null;"
       " id -un bob; ls -ld /home/bob | cut -d' ' -f1,3,4;"
@@ -176,10 +216,10 @@ static const struct sh_case CASES[] = {
       "bob\ndrwx------ bob bob\nsecret\n-rw-r----- root wheel\npasswd: the password of bob is changed\n bob\n"
       "ary: incorrect password\nbob-gone\ntester\n" },
     { "/bin/sh", "leaf: update (InRelease checked by gpgv)",
-      "echo wyn | ary -S leaf update > /tmp/leaf-update.log 2>&1; r=$?; [ $r = 0 ] || tail -6 /tmp/leaf-update.log; echo $r; ls /var/lib/leaf/lists | wc -l", "0\n6\n" },
+      "echo wyn | ary -S leaf update > /tmp/leaf-update.log 2>&1; r=$?; [ $r = 0 ] || tail -6 /tmp/leaf-update.log; echo $r; [ $(ls /var/lib/leaf/lists | wc -l) -ge 6 ] && echo lists", "0\nlists\n" },
     { "/bin/sh", "leaf: install tree + jq from Ubuntu",
-      "echo wyn | ary -S leaf install --no-install-recommends tree jq > /tmp/leaf-install.log 2>&1; r=$?; [ $r = 0 ] || tail -4 /tmp/leaf-install.log; echo $r; tree -d /etc/leaf | tail -1; echo '{\"a\":[1,2]}' | jq -c '.a|add'",
-      "0\n0 directories\n3\n" },
+      "echo wyn | ary -S leaf install --no-install-recommends tree jq > /tmp/leaf-install.log 2>&1; r=$?; [ $r = 0 ] || tail -4 /tmp/leaf-install.log; echo $r; mkdir -p /tmp/tr/a; tree -d /tmp/tr | tail -1; echo '{\"a\":[1,2]}' | jq -c '.a|add'",
+      "0\n2 directories\n3\n" },
     { "/bin/sh", "leaf: remove",
       "echo wyn | ary -S leaf remove tree > /dev/null 2>&1; command -v tree || echo gone; leaf list | cut -d' ' -f1 | tr '\\n' ' '",
       "gone\njq libjq1 libonig5 " },

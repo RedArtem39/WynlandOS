@@ -63,6 +63,10 @@ void signal_exec_reset(struct Thread *t, struct Process *p);
 
 /* Would sig run a handler on t or kill it (not blocked, not ignored)? */
 bool signal_wants_wake(struct Thread *t, int sig);
+/* one is waiting that will run a handler or kill: a blocking call ends */
+bool signal_actionable(struct Thread *t);
+void signal_inherit(struct Thread *child, bool new_process);   /* fork(), clone() */
+void signal_thread_free(struct Thread *t);
 
 /* Mark a signal pending on the CALLING thread (raise()/tgkill-on-self). */
 void signal_raise_current(int sig);

@@ -3,6 +3,7 @@
  */
 #include <wynland/spinlock.h>
 #include <wynland/smp.h>
+#include <wynland/lockdep.h>
 
 extern void serial_write_string(const char *str);
 extern void uint_to_str(uint64_t val, char *buf);
@@ -38,6 +39,8 @@ static inline bool try_take(Spinlock *l)
     return !__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE);
 }
 
+extern void spin_dead_check(uint64_t since, const char *what);   /* kernel/stallwatch.c */
+
 static __attribute__((noinline)) void spin_slow(Spinlock *l)
 {
     if (l->cpu == (int32_t)this_cpu()->id) spin_report(l, "taken again by its holder");
@@ -52,12 +55,14 @@ static __attribute__((noinline)) void spin_slow(Spinlock *l)
                 spin_report(l, "spinning for a second on");
                 said = true;
             }
+            spin_dead_check(t0, l->name);
         }
     } while (!try_take(l));
 }
 
 void spin_lock(Spinlock *l)
 {
+    if (__builtin_expect(g_lockdep, 0)) lockdep_take(l->name, true, false, __builtin_return_address(0));
     if (!try_take(l)) spin_slow(l);
     l->cpu = (int32_t)this_cpu()->id;
     l->ip = __builtin_return_address(0);
@@ -66,6 +71,7 @@ void spin_lock(Spinlock *l)
 bool spin_trylock(Spinlock *l)
 {
     if (!try_take(l)) return false;
+    if (__builtin_expect(g_lockdep, 0)) lockdep_take(l->name, true, true, __builtin_return_address(0));
     l->cpu = (int32_t)this_cpu()->id;
     l->ip = __builtin_return_address(0);
     return true;
@@ -74,6 +80,7 @@ bool spin_trylock(Spinlock *l)
 void spin_unlock(Spinlock *l)
 {
     if (l->cpu != (int32_t)this_cpu()->id) spin_report(l, "released by a core that does not hold");
+    if (__builtin_expect(g_lockdep, 0)) lockdep_drop(l->name, true);
     l->cpu = -1;
     __atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
 }
@@ -82,6 +89,7 @@ uint64_t spin_lock_irqsave(Spinlock *l)
 {
     uint64_t f;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    if (__builtin_expect(g_lockdep, 0)) lockdep_take(l->name, true, false, __builtin_return_address(0));
     if (!try_take(l)) spin_slow(l);
     l->cpu = (int32_t)this_cpu()->id;
     l->ip = __builtin_return_address(0);

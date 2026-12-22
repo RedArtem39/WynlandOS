@@ -70,7 +70,7 @@ static uint64_t heap_max_limit = HEAP_START + (HEAP_MAX_PAGES * PAGE_SIZE);
 /* Alignment helper (aligns to 16 bytes) */
 static inline size_t align_up(size_t val)
 {
-    return (val + 15) & ~15U;
+    return (val + 15) & ~(size_t)15;   /* (~15U cut a size past 4 GiB to its low half) */
 }
 
 void heap_init(void)

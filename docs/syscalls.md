@@ -186,12 +186,9 @@ does. Arguments in the same registers as the Linux calls.
 | 406 | `fb_flush` | `(x, y, w, h)` → 0. Pushes a rectangle of `/dev/fb0` to the screen (virtio-gpu needs an explicit flush). |
 | 407 | `shm_create` | `(size)` → fd or −1. An anonymous shared-memory segment; `mmap` the fd with `MAP_SHARED` to share it between processes. |
 | 408 | `spawn_argv` | `(path, argv, envp)` → pid or −1. `spawn` with an argv and an environment (`envp` NULL: the kernel's default). What init and the desktop use instead of `fork`+`exec`. |
-| 409 | `wynland_elevate` | `(password)` → 0, `-ENOENT` (no root password), `-EACCES` (wrong; after a 2 s delay). On success the calling process becomes root in place. The old `ary`; the current one is the setuid `/usr/bin/ary`. |
 | 410 | `pty_create` | `(int fds[2])` → 0. A pseudo-terminal pair: `fds[0]` the master, `fds[1]` the slave. (`/dev/ptmx` is the standard way.) |
 | 411 | `process_alive` | `(pid)` → 1 running, 0 exited or never existed. |
 | 412 | `mouse_events` | `(MouseEvent *buf, max)` → count. Raw mouse events; one reader at a time (`-EBUSY` otherwise). |
-| 413 | `ary_passwd` | `(new, old)` → 0, `-EACCES`, `-EINVAL` (empty), `-EIO`. Sets the kernel's root password (`/etc/wynland/rootpw`, salted hash): root may, others need the current one. |
-| 414 | `ary_status` | `()` → 1 when a root password is set, else 0. |
 | 415 | `spawn_as` | `(path, argv, envp, uid, gid, groups)` → pid, `-EPERM`, −1. `spawn_argv` as another user; root only. `groups` (in `r9`) points to `{ uint32_t n; uint32_t gid[n]; }` with `n` ≤ 32, or is NULL. Used by init for `user=` services and by the login daemon for sessions. |
 | 1000 | (debug) | `()` → 0. Dumps every user thread (state, the syscall it waits in) to the serial log. |
 
