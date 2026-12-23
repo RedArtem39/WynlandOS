@@ -43,7 +43,7 @@ static bool nl_eq(const void *a, const void *b, uint32_t n) {
     return true;
 }
 
-#define NL_SLOTS 32
+#define NL_SLOTS 1024
 #define NL_CAP   65536            /* replies waiting, per socket */
 #define NL_MAXDG 32768            /* one datagram (a dump's batch) */
 
@@ -375,10 +375,10 @@ static int32_t diag_request(const NlHdr *h, const uint8_t *body, uint32_t blen) 
         memcpy(&states, body + 4 + 48 + 4, 4);
     } else return 0;
     if (family != AF_INET_ || protocol != 6) return 0;          /* TCP over IPv4 only; the rest: none */
-    InetSockEnt *e = (InetSockEnt *)kmalloc(sizeof(InetSockEnt) * 160);
+    InetSockEnt *e = (InetSockEnt *)kmalloc(sizeof(InetSockEnt) * 1200);
     if (!e) return -12;
-    int n = tcp_inet_list(e, 64);
-    n += usock_inet_list(e + n, 160 - n);
+    int n = tcp_inet_list(e, 1000);
+    n += usock_inet_list(e + n, 1200 - n);
     for (int k = 0; k < n; k++) {
         if (!(states & (1u << e[k].state))) continue;
         DiagMsg *m = (DiagMsg *)msg_begin(h, h->type, NLM_F_MULTI, sizeof(DiagMsg));

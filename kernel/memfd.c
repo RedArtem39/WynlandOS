@@ -46,8 +46,8 @@ extern uint64_t timer_get_ms(void);
 #define SEAL_WRITE        0x08
 #define SEAL_FUTURE_WRITE 0x10
 
-#define MEMFD_SLOTS     4096
-#define MEMFD_MAX_PAGES (1u << 18)   /* 1 GiB per memfd */
+#define MEMFD_SLOTS     16384
+#define MEMFD_MAX_PAGES (1u << 22)   /* 16 GiB per memfd; no page is taken before its first use */
 
 typedef struct {
     int       refs;
@@ -127,7 +127,6 @@ bool memfd_writable(int idx) {
     return m && !(m->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE));
 }
 
-#define MEMFD_RESERVE (256ull << 20)   /* RAM memfd pages never take */
 static Spinlock g_memfd_lock = SPINLOCK_INIT("memfd");   /* pages[] against a fault on another core */
 
 /* one line to the kernel log: what, how big (MB), whose */
@@ -194,18 +193,20 @@ uint64_t memfd_size(int idx) {
 }
 
 /* the frame of page `page_index`, taken (zeroed) on its first use; 0 past
-   the end, or when there is no RAM to spare (MEMFD_RESERVE stays free) */
+   the end, or when there is no RAM to spare */
 uint64_t memfd_page_get(int idx, uint64_t page_index) {
     MemFd *m = mslot(idx);
     if (!m || page_index >= m->npages) return 0;
     uint64_t ph = m->pages[page_index];
     if (ph) return ph;
-    if (pmm_get_free_memory() < MEMFD_RESERVE) {
-        memfd_say("memfd: no RAM for a page of ", m->size);
-        return 0;
+    void *p = pmm_alloc_user_page();
+    if (!p) {
+        extern bool mem_wait(void);           /* the file cache first, then a wait for the reclaim thread */
+        do p = pmm_alloc_user_page(); while (!p && mem_wait());
+        if (!p) { memfd_say("memfd: no RAM for a page of ", m->size); return 0; }
+        m = mslot(idx);                       /* (it may have slept) */
+        if (!m || page_index >= m->npages) { pmm_free_page(p); return 0; }
     }
-    void *p = pmm_alloc_page();
-    if (!p) return 0;
     memset(P2V((uint64_t)(uintptr_t)p), 0, PAGE_SIZE);
     uint64_t lf = spin_lock_irqsave(&g_memfd_lock);
     if (page_index < m->npages && !m->pages[page_index]) {
@@ -278,7 +279,7 @@ int64_t memfd_pwrite(int idx, uint64_t off, const void *buf, uint64_t len) {
 
 /* ---------------------------------------------------------------- */
 
-#define TIMERFD_SLOTS 1024
+#define TIMERFD_SLOTS 4096
 
 typedef struct {
     int       refs;

@@ -21,7 +21,7 @@
 
 #define PTY_FD_MASTER 0xFFFFFFE6
 #define PTY_FD_SLAVE  0xFFFFFFE5
-#define MAX_PTYS      32
+#define MAX_PTYS      4096
 
 struct Process;
 struct WaitQueue;

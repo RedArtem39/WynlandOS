@@ -1068,6 +1068,23 @@ static int64_t sched_block_until(void *wq, uint64_t wake_deadline, uint64_t wake
        bring a TERMINATED thread back to life. */
     if (sched_dying()) {
         if (drop) spin_unlock(drop);
+        /* a caller that waits in a loop whatever this says (vfork() until
+           its child has the program going, a GPU request's end) goes round
+           at once: the core and the big lock to those it waits for. It
+           held both, and the machine stood still until the watch turned
+           it off. */
+        if (t->state == THREAD_STATE_TERMINATED) bkl_relax();
+        else {
+            sched_yield();
+            /* and its interrupts on for a moment, without the lock: on the
+               boot core the clock stood still, and a sleep's end with it */
+            extern uint64_t sched_clock_ns(void);
+            bool had = bkl_drop();
+            __asm__ volatile("sti");
+            for (uint64_t t0 = sched_clock_ns(); (int64_t)(sched_clock_ns() - t0) < 50000;) __asm__ volatile("pause");
+            __asm__ volatile("cli");
+            bkl_retake(had);
+        }
         if (rflags & 0x200) __asm__ volatile("sti");
         return -4; /* -EINTR */
     }

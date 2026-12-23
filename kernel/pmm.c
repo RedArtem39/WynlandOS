@@ -341,6 +341,17 @@ uint32_t pmm_page_refcount(void *addr)
     return 0;
 }
 
+/* a frame for a program's memory: none of the last 32 MB (a sixteenth of a
+   small machine's RAM), which are the kernel's own -- a page table or a
+   heap block it cannot have stops the machine, a program that waits a
+   moment (kernel/vma.c, mem_wait()) does not */
+void *pmm_alloc_user_page(void)
+{
+    uint64_t keep = total_usable_memory / 16 < (32ull << 20) ? total_usable_memory / 16 : 32ull << 20;
+    if (free_pages * PAGE_SIZE < keep) return NULL;
+    return pmm_alloc_page();
+}
+
 uint64_t pmm_get_total_memory(void)
 {
     return total_usable_memory;

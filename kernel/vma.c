@@ -13,6 +13,8 @@
 #include <wynland/lockdep.h>
 #include <wynland/unix_socket.h>
 #include <wynland/kfile.h>
+extern uint64_t timer_get_ms(void);
+#include <wynland/smp.h>
 
 extern void *memcpy(void *dest, const void *src, size_t n);
 _Static_assert(sizeof(VfsFile) <= sizeof(((VmaFile *)0)->vf), "VmaFile.vf too small for a VfsFile");
@@ -189,8 +191,8 @@ static void pcache_shrink(uint32_t want);
 
 static void *zeroed_frame(void)
 {
-    void *frame = pmm_alloc_page();
-    if (!frame) { pcache_shrink(1024); frame = pmm_alloc_page(); }   /* cached file pages first */
+    void *frame = pmm_alloc_user_page();
+    if (!frame) { pcache_shrink(1024); frame = pmm_alloc_user_page(); }   /* cached file pages first */
     if (!frame) return NULL;
     /* zeroed through the kernel's direct map, before the process can see it */
     uint64_t *z = (uint64_t *)P2V((uint64_t)(uintptr_t)frame);
@@ -346,6 +348,152 @@ static void pcache_put(uint32_t inum, uint32_t index, void *frame)
 
 uint32_t pcache_pages(void) { return g_pcache_pages; }
 
+/* about how many of them no program maps: every 64th bucket looked at, at
+   most once a second */
+uint32_t pcache_unused_pages(void)
+{
+    static uint64_t when;
+    static uint32_t part_all, part_unused;
+    uint64_t now = timer_get_ms();
+    if (!when || now - when > 1000) {
+        static unsigned from;
+        when = now ? now : 1;
+        part_all = part_unused = 0;
+        from = (from + 1) & 63;
+        for (unsigned b = from; b < PCACHE_BUCKETS; b += 64)
+            for (PCEntry *e = g_pcache[b]; e; e = e->next) {
+                part_all++;
+                if (pmm_page_refcount(e->frame) <= 1) part_unused++;
+            }
+    }
+    return part_all ? (uint32_t)((uint64_t)g_pcache_pages * part_unused / part_all) : 0;
+}
+
+/* ---- when RAM runs out -----------------------------------------------------
+   memd_thread() keeps some free: cached file pages nobody maps go first.
+   With nothing left to give, the program that takes the most is ended
+   (Linux's OOM killer; oom_score_adj counts -- Chromium marks its tabs with
+   it), not whoever happens to touch the next page: that was the shell or
+   the compositor as often as not. */
+static uint64_t g_oom_ms;                 /* when the last one was ended */
+static volatile bool g_oom_want;          /* a program waited 3 s for a page: somebody has to go */
+
+static bool ends_with(const char *s, const char *tail)
+{
+    uint32_t n = 0, m = 0;
+    while (s[n]) n++;
+    while (tail[m]) m++;
+    if (m > n) return false;
+    for (uint32_t i = 0; i < m; i++) if (s[n - m + i] != tail[i]) return false;
+    return true;
+}
+
+/* the pages only this process has */
+static uint64_t own_pages(PageTable *pml4)
+{
+    uint64_t n = 0, end = 0x0000800000000000ULL;
+    for (uint64_t a = vmm_next_mapped(pml4, 0, end); a < end; a = vmm_next_mapped(pml4, a + PAGE_SIZE, end)) {
+        uint64_t pte = vmm_get_pte(pml4, a);
+        if (!(pte & PAGE_USER)) continue;
+        if ((pte & PAGE_SHARED_REF) || pmm_page_refcount((void *)(uintptr_t)(pte & PAGE_ADDR_MASK)) <= 1) n++;
+    }
+    return n;
+}
+
+static bool oom_kill(void)
+{
+    Process *best = NULL;
+    int64_t best_score = 0;
+    uint64_t best_pages = 0, total = pmm_get_total_memory() / PAGE_SIZE;
+    for (Process *p = process_list_head(); p; p = p->next) {
+        if (p->pid <= 2 || !p->pml4 || p->exited || p->vfork_shared || p->oom_score_adj <= -1000) continue;
+        if (ends_with(p->exe_path, "/zerp2") || ends_with(p->exe_path, "/wynlogin") || ends_with(p->exe_path, "/init")) continue;
+        /* its memory held by a thread of its own that waits for a page (the
+           hungry one is just the one to look at): it sleeps, nothing changes */
+        bool got = kmutex_trylock(p->mm);
+        Thread *o = got ? NULL : (Thread *)__atomic_load_n(&p->mm->owner, __ATOMIC_ACQUIRE);
+        if (!got && !(o && o->mem_waiting)) continue;
+        uint64_t n = p->pml4 && !p->exited ? own_pages(p->pml4) : 0;
+        if (got) kmutex_unlock(p->mm);
+        int64_t score = (int64_t)(n * 1000 / (total ? total : 1)) + p->oom_score_adj;
+        if (ends_with(p->exe_path, "/quickshell") || ends_with(p->exe_path, "/qs")) score -= 300;   /* the desktop itself */
+        if (n < 2048 || (best && score <= best_score)) continue;     /* under 8 MB: nothing to win */
+        best = p; best_score = score; best_pages = n;
+    }
+    if (!best) return false;
+    char b[24];
+    extern void uint_to_str(uint64_t val, char *buf);
+    serial_write_string("OOM: out of memory, ending ");
+    serial_write_string(best->exe_path);
+    serial_write_string(", pid "); uint_to_str(best->pid, b); serial_write_string(b);
+    serial_write_string(", its own "); uint_to_str(best_pages * PAGE_SIZE >> 20, b); serial_write_string(b);
+    serial_write_string(" MB\r\n");
+    extern void signal_raise_to(Thread *t, int sig);
+    uint64_t f = tasks_lock();
+    if (!best->exited && best->main_thread) signal_raise_to(best->main_thread, 9);
+    tasks_unlock(f);
+    g_oom_ms = timer_get_ms();
+    return true;
+}
+
+static uint64_t mem_low(void)             /* below it the cache shrinks, up to twice it */
+{
+    uint64_t l = pmm_get_total_memory() / 32;
+    return l < (64ull << 20) ? 64ull << 20 : l > (256ull << 20) ? 256ull << 20 : l;
+}
+
+/* a program's page could not be had: room made, or a moment waited for the
+   thread below. False: give up (15 s of it, or the program is being ended).
+   After 3 s that thread is told to end somebody: a few pages coming and
+   going kept it from seeing that nothing was left, and the program died of
+   a SIGSEGV instead. */
+bool mem_wait(void)
+{
+    Thread *t = sched_current();
+    uint64_t now = timer_get_ms();
+    if (!t || sched_dying()) return false;
+    if (!t->mem_wait_ms || now - t->mem_wait_ms > 25000) t->mem_wait_ms = now;
+    if (now - t->mem_wait_ms > 15000) return false;
+    if (now - t->mem_wait_ms > 3000) g_oom_want = true;
+    bkl_lock();
+    uint32_t before = g_pcache_pages;
+    pcache_shrink(1024);
+    if (g_pcache_pages == before) {
+        t->mem_waiting = true;
+        sched_sleep_ms(5);
+        t->mem_waiting = false;
+    }
+    return true;
+}
+
+void memd_thread(void *arg)
+{
+    (void)arg;
+    uint32_t dry = 0;                     /* looks in a row with no memory and nothing to give */
+    for (;;) {
+        uint64_t low = mem_low(), free = pmm_get_free_memory();
+        sched_sleep_ms(free < 2 * low ? 20 : 100);
+        free = pmm_get_free_memory();
+        if (free < low) {
+            while (free < 2 * low) {
+                uint32_t before = g_pcache_pages;
+                pcache_shrink(1024);
+                free = pmm_get_free_memory();
+                if (g_pcache_pages == before) break;
+                sched_yield();
+            }
+        }
+        /* the programs' part is gone (pmm_alloc_user_page()) */
+        uint64_t keep = pmm_get_total_memory() / 16 < (32ull << 20) ? pmm_get_total_memory() / 16 : 32ull << 20;
+        dry = free < keep + (2ull << 20) ? dry + 1 : 0;
+        if ((dry >= (swap_enabled() ? 50u : 5u) || g_oom_want) && timer_get_ms() - g_oom_ms > 1500) {
+            if (free < low) oom_kill();
+            dry = 0;
+            g_oom_want = false;
+        }
+    }
+}
+
 void pcache_drop_inode(uint32_t inum)
 {
     uint64_t rflags;
@@ -458,7 +606,7 @@ static void sh_writeback(ShEntry *e)
     VfsFile w;
     memcpy(&w, e->file->vf, sizeof w);
     if (!(w.flags & VFS_O_WRITE)) return;
-    if (vfs_seek(&w, (int32_t)off, 0) >= 0) vfs_write(&w, P2V((uint64_t)(uintptr_t)e->frame), (uint32_t)n);
+    if (vfs_seek(&w, (int64_t)off, 0) >= 0) vfs_write(&w, P2V((uint64_t)(uintptr_t)e->frame), (uint32_t)n);
 }
 
 /* a shared page into the process: the one frame, created from the file
@@ -476,7 +624,7 @@ static bool fault_in_shared(Process *proc, VMA *v, uint64_t page)
         if (!fresh) return false;
         VfsFile r;                                   /* its own offset */
         memcpy(&r, cf, sizeof r);
-        if (vfs_seek(&r, (int32_t)(v->file_off + in_vma), 0) >= 0) vfs_read(&r, P2V((uint64_t)(uintptr_t)fresh), PAGE_SIZE);
+        if (vfs_seek(&r, (int64_t)(v->file_off + in_vma), 0) >= 0) vfs_read(&r, P2V((uint64_t)(uintptr_t)fresh), PAGE_SIZE);
         ShEntry *e = (ShEntry *)kmalloc(sizeof(ShEntry));
         if (!e) { pmm_free_page(fresh); return false; }
         e->inum = inum;
@@ -619,7 +767,7 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
     int32_t got = 0;
     if (want) {
         VfsFile *f = (VfsFile *)v->file->vf;
-        if (vfs_seek(f, (int32_t)(v->file_off + in_vma), 0) >= 0)
+        if (vfs_seek(f, (int64_t)(v->file_off + in_vma), 0) >= 0)
             got = vfs_read(f, buf, (uint32_t)want);
         if (got < 0) got = 0;
     }
@@ -639,8 +787,8 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
             void *hit = pcache_get(inum, index);   /* read-ahead over a cached page */
             if (hit) { map_cached(proc, v, page + off, hit); continue; }
         }
-        uint8_t *frame = (uint8_t *)pmm_alloc_page();
-        if (!frame && cache_it) { pcache_shrink(256); frame = (uint8_t *)pmm_alloc_page(); }
+        uint8_t *frame = (uint8_t *)pmm_alloc_user_page();
+        if (!frame) { pcache_shrink(256); frame = (uint8_t *)(i ? pmm_alloc_user_page() : pmm_alloc_page()); }
         if (!frame) {
             if (i == 0) return false;     /* out of memory: the access faults for real */
             break;                        /* read-ahead is only a bonus */
@@ -666,6 +814,7 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
    very VMA. So it is taken first, and everything looked up again after
    (the loop); held, nothing here sleeps any more. */
 extern KMutex g_fs_mutex;
+bool mem_wait(void);
 
 static bool fault_in(Process *proc, uint64_t addr, uint32_t access);
 
@@ -682,7 +831,7 @@ bool vma_fault_fast(Process *proc, uint64_t addr, uint32_t access, uint64_t err)
     uint64_t raw = vmm_get_pte_raw(proc->pml4, page);
     if (raw & PAGE_PRESENT) return true;                 /* another of its threads was first */
     if (pte_swapped(raw) || !(v->flags & VMA_LAZY) || ((v->flags & VMA_FILE) && v->file)) return false;
-    void *frame = pmm_alloc_page();                      /* (making room when RAM is out: the full way) */
+    void *frame = pmm_alloc_user_page();                 /* (making room when RAM is out: the full way) */
     if (!frame) return false;
     memset(P2V((uint64_t)(uintptr_t)frame), 0, PAGE_SIZE);
     vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
@@ -708,7 +857,7 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
     int why = 0;   /* a failure's reason, for the log: 1 no VMA, 2 not lazy, 3 access, 4 swap in, 5 file, 6 no memory */
     /* (under memory pressure the pages a reclaim frees can go to another
        core's allocations first: a few rounds) */
-    for (int tries = 0; tries < 32; tries++) {
+    for (int tries = 0; tries < 1000; tries++) {
         VMA *v = vma_find(proc, addr);
         uint64_t raw = vmm_get_pte_raw(proc->pml4, page);
         bool swapped = pte_swapped(raw);
@@ -753,9 +902,15 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
             /* no RAM at all: some goes out to swap (the reclaim thread was
                too slow), then all of it again */
             why = 6;
-            if (!swap_enabled()) break;
-            if (!locked && !kmutex_held(&g_fs_mutex)) { kmutex_lock(&g_fs_mutex); locked = true; }
-            if (!swap_reclaim(256)) break;     /* out of memory: the access faults for real */
+            if (swap_enabled()) {
+                if (!locked && !kmutex_held(&g_fs_mutex)) { kmutex_lock(&g_fs_mutex); locked = true; }
+                if (swap_reclaim(256)) continue;
+            }
+            /* nothing to put out (or the swap is full): a moment for
+               memd_thread() to end the biggest program, the filesystem
+               let go meanwhile */
+            if (locked) { kmutex_unlock(&g_fs_mutex); locked = false; }
+            if (!mem_wait()) break;            /* out of memory: the access faults for real */
             continue;
         }
         vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));

@@ -531,7 +531,7 @@ bool vmm_resolve_cow_page(PageTable *pml4, uint64_t page_addr)
         return true;
     }
 
-    void *new_phys = pmm_alloc_page();
+    void *new_phys = pmm_alloc_user_page();
     if (!new_phys) return false; /* OOM duplicating a still-shared page */
 
     memcpy(P2V((uint64_t)(uintptr_t)new_phys), P2V(phys), PAGE_SIZE);

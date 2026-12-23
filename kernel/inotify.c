@@ -34,8 +34,9 @@ static int memcmp_k(const void *a, const void *b, uint32_t n) {
 static volatile uint32_t g_cookie;
 uint32_t inotify_cookie(void) { return __atomic_add_fetch(&g_cookie, 1, __ATOMIC_RELAXED) ?: 1; }
 
-#define IN_SLOTS    64
-#define IN_WATCHES  1024       /* each instance (a dev server watches every directory of a project) */
+#define IN_SLOTS    1024
+#define IN_WATCHES  256        /* each instance to begin with; the array grows */
+#define IN_WATCHES_MAX 131072  /* (a dev server watches every directory of a project) */
 #define IN_QUEUE    (16 * 1024)
 
 #define IN_Q_OVERFLOW 0x00004000u
@@ -48,7 +49,8 @@ typedef struct { int32_t wd; uint32_t inum; uint32_t mask; } Watch;
 
 typedef struct {
     uint32_t refs;
-    Watch   *w;            /* IN_WATCHES of them; inum 0: free */
+    Watch   *w;            /* `cap` of them; inum 0: free */
+    uint32_t cap;
     int32_t  next_wd;
     uint8_t *q;            /* IN_QUEUE bytes of events */
     uint32_t qlen;
@@ -98,9 +100,9 @@ int inotify_create(void) {
                 kfree(w); kfree(q);
                 return inotify_create();
             }
-            g_in[i].w = w; g_in[i].q = q;
+            g_in[i].w = w; g_in[i].q = q; g_in[i].cap = IN_WATCHES;
         }
-        memset(g_in[i].w, 0, sizeof(Watch) * IN_WATCHES);
+        memset(g_in[i].w, 0, sizeof(Watch) * g_in[i].cap);
         g_in[i].refs = 1;
         g_in[i].next_wd = 1;
         g_in[i].qlen = g_in[i].last = g_in[i].hw = 0;
@@ -192,13 +194,30 @@ int32_t inotify_add(int i, uint32_t inum, uint32_t mask) {
             return wd;
         }
     }
-    for (int k = 0; k < IN_WATCHES; k++) {
+    if (in->hw == in->cap && in->cap < IN_WATCHES_MAX) {
+        bool full = true;
+        for (uint32_t k = 0; full && k < in->hw; k++) if (!in->w[k].inum) full = false;
+        if (full) {                               /* twice the array, made outside the lock */
+            uint32_t cap = in->cap;
+            spin_unlock_irqrestore(&g_in_lock, f);
+            Watch *nw = (Watch *)kmalloc(sizeof(Watch) * cap * 2), *old = NULL;
+            if (!nw) return -12;
+            memset(nw, 0, sizeof(Watch) * cap * 2);
+            f = spin_lock_irqsave(&g_in_lock);
+            if (in->cap == cap) { memcpy(nw, in->w, sizeof(Watch) * cap); old = in->w; in->w = nw; in->cap = cap * 2; }
+            else old = nw;
+            spin_unlock_irqrestore(&g_in_lock, f);
+            kfree(old);
+            return inotify_add(i, inum, mask);
+        }
+    }
+    for (uint32_t k = 0; k < in->cap; k++) {
         if (in->w[k].inum) continue;
         in->w[k].inum = inum;
         in->w[k].mask = mask & ~IN_MASK_ADD;
         in->w[k].wd = in->next_wd++;
         wd = in->w[k].wd;
-        if ((uint32_t)k + 1 > in->hw) in->hw = (uint32_t)k + 1;
+        if (k + 1 > in->hw) in->hw = k + 1;
         __atomic_or_fetch(&g_bloom[(inum >> 6) & 63], 1ull << (inum & 63), __ATOMIC_RELAXED);
         g_in_watches++;
         break;

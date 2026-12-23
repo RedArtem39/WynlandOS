@@ -17,7 +17,7 @@
 #define USOCK_DGRAM      2
 #define USOCK_SEQPACKET  5
 
-#define USOCK_MAX_MSG_FDS 64   /* SCM_RIGHTS fds per message */
+#define USOCK_MAX_MSG_FDS 253   /* SCM_RIGHTS fds per message */
 
 /* poll bits (same values as Linux) */
 #define UPOLLIN   0x0001

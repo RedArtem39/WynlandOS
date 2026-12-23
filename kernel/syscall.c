@@ -196,12 +196,13 @@ static int __attribute__((unused)) str_compare(const char *s1, const char *s2) {
 /* every pipe and eventfd of the system. 256 ran out: eventfds in flight
    (SCM_RIGHTS from a thread ahead of its reader -- Chromium's Mojo, PipeWire)
    each hold an entry until received, and Linux has no such small limit */
-#define MAX_PIPES 4096
+#define MAX_PIPES 16384
 /* argv/envp a program gets: these were 8 and 16, and everything past
    them was dropped without a word */
-#define MAX_SPAWN_ARGV 512   /* clang -cc1 alone passes ~150 */
-#define ARG_STR_MAX    4096   /* one argv/envp string */
-#define PIPE_BUF_SIZE 4096
+#define ARG_STR_MAX    (128 * 1024)   /* one argv/envp string, with its end: as Linux */
+#define ARG_TOTAL_MAX  (2ULL << 20)    /* all of them and their pointers: a quarter of the stack, as Linux */
+#define PIPE_BUF_SIZE 4096     /* a write up to this goes in whole (POSIX PIPE_BUF) */
+#define PIPE_CAP      65536    /* what a pipe holds, as Linux: it was 4 KB, a switch of threads for each */
 /* Bound on how many struct iovec entries SYS_readv/SYS_writev will copy
    into a kernel-side array in one call -- real Linux's own IOV_MAX is
    1024; 64 comfortably covers every real caller here (this OS has no
@@ -209,7 +210,7 @@ static int __attribute__((unused)) str_compare(const char *s1, const char *s2) {
 #define IOV_MAX_LOCAL 64
 
 typedef struct {
-    uint8_t  buffer[PIPE_BUF_SIZE];
+    uint8_t *buffer;    /* PIPE_CAP bytes, behind this struct (eventfd: none) */
     uint32_t head;
     uint32_t tail;
     uint32_t count;
@@ -228,6 +229,7 @@ typedef struct {
        records: GLib's wakeups (one write each, drained once per loop pass)
        filled it, and the writing thread -- WebKit's main thread -- slept
        on itself. */
+    bool     found_full;     /* a write found no room: epoll (edge) reports the next room again */
     bool     is_eventfd;
     bool     ev_semaphore;   /* EFD_SEMAPHORE: read takes 1, not all */
     uint64_t evcount;
@@ -342,8 +344,9 @@ static int64_t pipe_write(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonblo
     if (copy_from_user(bounce, (const void *)ubuf, len) != 0) return -14;
     uint32_t need = size <= PIPE_BUF_SIZE ? size : 1;
     uint64_t f = spin_lock_irqsave(&pipe->lock);
-    while (PIPE_BUF_SIZE - pipe->count < need) {
+    while (PIPE_CAP - pipe->count < need) {
         if (pipe->is_pipe && pipe->readers == 0) { spin_unlock_irqrestore(&pipe->lock, f); return -32; }
+        pipe->found_full = true;
         if (nonblock) { spin_unlock_irqrestore(&pipe->lock, f); return -11; }
         if (sched_dying() || sleep_interrupted()) { spin_unlock_irqrestore(&pipe->lock, f); return -4; }
         waitqueue_wait_locked(&pipe->write_wq, timer_get_ms() + PIPE_WAIT_RETRY_TICKS * 10, &pipe->lock);
@@ -351,11 +354,14 @@ static int64_t pipe_write(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonblo
     }
     if (pipe->is_pipe && pipe->readers == 0) { spin_unlock_irqrestore(&pipe->lock, f); return -32; }
     uint32_t written = 0;
-    while (written < len && pipe->count < PIPE_BUF_SIZE) {
-        pipe->buffer[pipe->tail] = bounce[written];
-        pipe->tail = (pipe->tail + 1) % PIPE_BUF_SIZE;
-        pipe->count++;
-        written++;
+    while (written < len && pipe->count < PIPE_CAP) {
+        uint32_t n = len - written;
+        if (n > PIPE_CAP - pipe->count) n = PIPE_CAP - pipe->count;
+        if (n > PIPE_CAP - pipe->tail) n = PIPE_CAP - pipe->tail;
+        memcpy(pipe->buffer + pipe->tail, bounce + written, n);
+        pipe->tail = (pipe->tail + n) % PIPE_CAP;
+        pipe->count += n;
+        written += n;
     }
     spin_unlock_irqrestore(&pipe->lock, f);
     if (written > 0) {
@@ -381,10 +387,13 @@ static int64_t pipe_read(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonbloc
     }
     uint32_t read_bytes = 0;
     while (read_bytes < size && pipe->count > 0) {
-        bounce[read_bytes] = pipe->buffer[pipe->head];
-        pipe->head = (pipe->head + 1) % PIPE_BUF_SIZE;
-        pipe->count--;
-        read_bytes++;
+        uint32_t n = size - read_bytes;
+        if (n > pipe->count) n = pipe->count;
+        if (n > PIPE_CAP - pipe->head) n = PIPE_CAP - pipe->head;
+        memcpy(bounce + read_bytes, pipe->buffer + pipe->head, n);
+        pipe->head = (pipe->head + n) % PIPE_CAP;
+        pipe->count -= n;
+        read_bytes += n;
     }
     spin_unlock_irqrestore(&pipe->lock, f);
     if (read_bytes > 0) {
@@ -444,7 +453,17 @@ static int64_t kpipe_io(KPipe *kp, uint32_t kind, bool is_write, uint64_t ubuf, 
     }
     if (is_write ? kind != 0xFFFFFFFB : kind != 0xFFFFFFFA) return -9;   /* the wrong end: -EBADF */
     uint32_t n = len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)len;
-    if (!is_write) return n ? pipe_read(kp, ubuf, n, nonblock) : 0;
+    if (!is_write) {
+        if (!n) return 0;
+        int64_t got = pipe_read(kp, ubuf, n, nonblock);
+        /* a longer read: what else is there already, without waiting */
+        while (got > 0 && got % PIPE_BUF_SIZE == 0 && (uint64_t)got < n) {
+            int64_t more = pipe_read(kp, ubuf + (uint64_t)got, n - (uint32_t)got, true);
+            if (more <= 0) break;
+            got += more;
+        }
+        return got;
+    }
     if (n == 0) return 0;
     /* A blocking write writes it all, as Linux's: pipe_write() takes at
        most a buffer's worth, and the rest was returned as a short write --
@@ -458,7 +477,7 @@ static int64_t kpipe_io(KPipe *kp, uint32_t kind, bool is_write, uint64_t ubuf, 
             return done ? (int64_t)done : w;
         }
         done += (uint64_t)w;
-        if (done >= n || nonblock || w == 0) return (int64_t)done;
+        if (done >= n || w == 0) return (int64_t)done;
     }
 }
 
@@ -650,7 +669,8 @@ static void user_unmap_page(PageTable *pml4, uint64_t va)
    NULL dereference stays a fault). Above 2^47 is the canonical hole. */
 #define USER_MAP_MIN     0x0000000000010000ULL
 #define USER_MAP_MAX     0x0000800000000000ULL
-#define USER_MAP_LEN_MAX (64ULL << 30)   /* one mapping, at most */
+#define USER_MAP_LEN_MAX (64ULL << 40)   /* one mapping, at most: programs reserve terabytes (V8, Wine, sanitizers) */
+#define USER_MAP_RW_MAX  (64ULL << 30)   /* writable memory asked for at once, without MAP_NORESERVE */
 
 static bool user_map_range_ok(uint64_t addr, uint64_t len)
 {
@@ -691,24 +711,50 @@ static bool mmap_range_free(Process *p, PageTable *pml4, uint64_t a, uint64_t en
 }
 
 /* mmap() address slots, one PML4-sized region (1 TB here) per kind of
-   mapping; addresses come from a per-process bump pointer. 0 when the
-   slot is exhausted -- the caller fails with -ENOMEM instead of running
-   into the next slot. */
-enum { MMAP_SLOT_FB, MMAP_SLOT_SHM, MMAP_SLOT_ANON, MMAP_SLOT_MEMFD, MMAP_SLOT_DRM, MMAP_SLOT_DMABUF };
-static const uint64_t mmap_slot_base[6] = {
+   mapping and 64 TB for the big anonymous ones; addresses come from a
+   per-process bump pointer. At the slot's end it starts over and takes the
+   ranges that are free again: a program that ran for days used to get
+   -ENOMEM for good. 0: no such range. */
+enum { MMAP_SLOT_FB, MMAP_SLOT_SHM, MMAP_SLOT_ANON, MMAP_SLOT_MEMFD, MMAP_SLOT_DRM, MMAP_SLOT_DMABUF, MMAP_SLOT_BIG };
+static const uint64_t mmap_slot_base[7] = {
     0x610000000000ULL, 0x620000000000ULL, 0x630000000000ULL,
     0x640000000000ULL, 0x650000000000ULL, 0x660000000000ULL,
+    0x100000000000ULL,
 };
 #define MMAP_SLOT_SIZE 0x010000000000ULL
 
 static uint64_t mmap_bump(int slot, uint64_t size)
 {
     Process *p = sched_current()->proc;
-    uint64_t base = mmap_slot_base[slot];
+    if (slot == MMAP_SLOT_ANON && size > (16ULL << 30)) slot = MMAP_SLOT_BIG;
+    const uint64_t base = mmap_slot_base[slot];
+    const uint64_t end = base + (slot == MMAP_SLOT_BIG ? 64 * MMAP_SLOT_SIZE : MMAP_SLOT_SIZE);
     uint64_t cur = p->mmap_next[slot] ? p->mmap_next[slot] : base;
-    if (size > MMAP_SLOT_SIZE || cur - base > MMAP_SLOT_SIZE - size) return 0;
-    p->mmap_next[slot] = cur + size;
-    return cur;
+    if (!size || size > end - base) return 0;
+    /* (the big ones' range takes mmap() hints too: never simply free) */
+    bool look = slot == MMAP_SLOT_BIG || (p->mmap_wrapped >> slot & 1);
+    if (!look && size <= end - cur) {
+        p->mmap_next[slot] = cur + size;
+        return cur;
+    }
+    PageTable *pml4 = vmm_get_current_pml4();
+    for (int round = 0; round < 2; round++) {
+        while (size <= end - cur) {
+            uint64_t past = 0;                     /* the end of what is in the way */
+            for (VMA *v = p->vma_list; v; v = v->next)
+                if (v->start < cur + size && v->end > cur && v->end > past) past = v->end;
+            if (!past) {
+                uint64_t a = vmm_next_mapped(pml4, cur, cur + size);
+                if (a >= cur + size) { p->mmap_next[slot] = cur + size; return cur; }
+                past = a + PAGE_SIZE;
+            }
+            if (past >= end) break;
+            cur = (past + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+        }
+        cur = base;
+        p->mmap_wrapped |= (uint8_t)(1u << slot);
+    }
+    return 0;
 }
 
 /* Per-call tracing of open/openat/mkdir/pipe/eventfd/ioctl on the serial
@@ -820,38 +866,53 @@ uint32_t drm_prime_fd_bo(int fd)
     return p->fd_table[fd]->current_cluster;
 }
 
-/* Copies up to max_entries strings out of a NULL-terminated user array of
-   user string pointers at `uarray` (e.g. argv/envp) into freshly kmalloc'd
-   kernel buffers (each up to MAX_PATH-1 bytes). Every level is validated:
-   the array slot itself (a user pointer to a user pointer) via
-   user_check_read() before it's dereferenced, and the string it points to
-   via strncpy_from_user() -- neither the old execve()/SYS_spawn_argv()
-   loops here validated anything, so a bad argv/envp pointer (or a bad
-   pointer buried inside one) panicked the kernel outright.
-   kptrs[] is left NULL-terminated at the returned count. Stops (without
-   failing) at the first invalid array slot or string, an entry that's
-   NULL, max_entries, or an allocation failure -- same truncate-not-fail
-   style the original loops used for running out of slots. Returns -1
-   only when `uarray` itself was NULL, so callers can keep their existing
-   "NULL means no array / use defaults" convention. */
-static int copy_argv_array_from_user(const char *const *uarray, char **kbufs, const char **kptrs, int max_entries) {
-    if (!uarray) return -1;
-    int count = 0;
-    for (int i = 0; count < max_entries && i < 4096; i++) {
-        if (!user_check_read((uint64_t)(uintptr_t)(uarray + i), sizeof(char *))) break;
-        const char *ustr = uarray[i];
-        if (!ustr) break;
-        char *buf = (char *)kmalloc(ARG_STR_MAX);
-        if (!buf) break;
-        /* a string too long (or unreadable) is left out and the rest still
-           counts -- one long variable used to cut the whole list there */
-        if (strncpy_from_user(buf, ustr, ARG_STR_MAX) < 0) { kfree(buf); continue; }
-        kbufs[count] = buf;
-        kptrs[count] = buf;
-        count++;
+/* A program's argv or envp in the kernel's memory. s is NULL when the caller
+   gave no array; else NULL-terminated, with room for a few more. */
+typedef struct { char **s; int n, cap; } ArgList;
+#define ARGLIST_SPARE 12              /* "#!": 4 levels of 2 more each */
+
+static void arglist_free(ArgList *l) {
+    for (int i = 0; i < l->n; i++) kfree(l->s[i]);
+    if (l->s) kfree(l->s);
+    l->s = NULL;
+    l->n = l->cap = 0;
+}
+
+/* The user's NULL-terminated array of strings. *used counts what argv and
+   envp take together: too much is an error the caller sees (-E2BIG), as on
+   Linux -- what did not fit used to be left out without a word. */
+static int64_t arglist_copy(ArgList *l, uint64_t uarray, uint64_t *used) {
+    memset(l, 0, sizeof *l);
+    if (!uarray) return 0;
+    char *tmp = (char *)kmalloc(ARG_STR_MAX);
+    if (!tmp) return -12;
+    int64_t err = 0;
+    for (;;) {
+        if (l->n + ARGLIST_SPARE >= l->cap) {
+            int ncap = l->cap ? l->cap * 2 : 64;
+            char **ns = (char **)kmalloc((uint64_t)ncap * sizeof(char *));
+            if (!ns) { err = -12; break; }
+            if (l->n) memcpy(ns, l->s, (uint64_t)l->n * sizeof(char *));
+            if (l->s) kfree(l->s);
+            l->s = ns;
+            l->cap = ncap;
+        }
+        l->s[l->n] = NULL;
+        uint64_t u = 0;
+        if (copy_from_user(&u, (const void *)(uarray + (uint64_t)l->n * 8), 8) != 0) { err = -14; break; }
+        if (!u) break;
+        int64_t len = strncpy_from_user(tmp, (const void *)u, ARG_STR_MAX);
+        if (len < 0) { err = len == -36 ? -7 : len; break; }           /* -E2BIG */
+        *used += (uint64_t)len + 1 + 8;
+        if (*used > ARG_TOTAL_MAX) { err = -7; break; }
+        char *b = (char *)kmalloc((uint64_t)len + 1);
+        if (!b) { err = -12; break; }
+        memcpy(b, tmp, (uint64_t)len + 1);
+        l->s[l->n++] = b;
     }
-    kptrs[count] = NULL;
-    return count;
+    kfree(tmp);
+    if (err) arglist_free(l);
+    return err;
 }
 
 /* owner and times of a path's inode */
@@ -1001,7 +1062,7 @@ void clone_child_entry(void *arg) {
 
 /* Bound on how many struct wl_pollfd entries SYS_poll/SYS_ppoll will copy
    into a kernel-side array in one call. */
-#define POLL_MAX_LOCAL 256
+#define POLL_MAX_LOCAL 64           /* more of them: on the heap */
 
 struct wl_pollfd { int fd; short events; short revents; };
 
@@ -1016,7 +1077,7 @@ struct wl_pollfd { int fd; short events; short revents; };
    a few tabs already need hundreds. An instance is allocated on create
    and freed with its last holder. */
 #define MAX_EPOLL_INSTANCES 4096
-#define MAX_EPOLL_WATCHES 256          /* fds in one set */
+#define MAX_EPOLL_WATCHES 16384        /* fds in one set (the array grows) */
 #define MAX_EPOLL_EVENTS 64            /* reported per epoll_wait */
 #define EPOLLONESHOT_ (1u << 30)
 #define EPOLLET_      (1u << 31)
@@ -1033,14 +1094,14 @@ struct epoll_event {
 typedef struct {
     int refs;                       /* the instance is freed at 0 */
     uint32_t idx;                   /* its slot in epoll_instances[] */
-    struct {
+    struct EpollWatch {
         int target_fd;
         VfsFile *target_file;       /* the file it was added for (epoll_forget_fd()) */
         struct epoll_event ev;
         bool armed;                 /* EPOLLONESHOT: false once reported, until MOD */
         bool out_reported;          /* EPOLLET: EPOLLOUT already said, until it drops */
-    } watches[MAX_EPOLL_WATCHES];
-    int num_watches;
+    } *watches;
+    int num_watches, cap_watches;
 } EpollInstance;
 
 static EpollInstance *epoll_instances[MAX_EPOLL_INSTANCES];
@@ -1048,6 +1109,7 @@ static EpollInstance *epoll_instances[MAX_EPOLL_INSTANCES];
 static void epoll_unref(uint32_t i) {
     if (i >= MAX_EPOLL_INSTANCES || !epoll_instances[i]) return;
     if (--epoll_instances[i]->refs > 0) return;
+    if (epoll_instances[i]->watches) kfree(epoll_instances[i]->watches);
     kfree(epoll_instances[i]);
     epoll_instances[i] = NULL;
 }
@@ -1120,9 +1182,18 @@ static int epoll_collect(EpollInstance *inst, VfsFile **fd_table, struct epoll_e
         struct wl_pollfd one = { t, 0, 0 };
         if (want & EPOLLIN) one.events |= 0x0001;
         if (want & EPOLLOUT) one.events |= 0x0004;
+        one.events |= want & 0x2000;                /* EPOLLRDHUP */
         if (do_poll(fd_table, &one, 1, 0) < 0) continue;
         if (!(one.revents & 0x0004)) inst->watches[i].out_reported = false;   /* it dropped: the next rise counts */
-        uint32_t ev = 0;
+        /* (it dropped and rose between two looks: a send() that found no
+           room, and the acknowledgement right after) */
+        if ((want & EPOLLET_) && events && fd_table[t]->node.first_cluster == SOCK_FD_TCP &&
+            tcp_sock_edge((int)fd_table[t]->current_cluster)) inst->watches[i].out_reported = false;
+        if ((want & EPOLLET_) && events && fd_table[t]->node.first_cluster == 0xFFFFFFFB && (one.revents & 0x0004)) {
+            KPipe *kp = fd_table[t]->current_cluster < MAX_PIPES ? g_pipes[fd_table[t]->current_cluster] : NULL;
+            if (kp && __atomic_exchange_n(&kp->found_full, false, __ATOMIC_ACQ_REL)) inst->watches[i].out_reported = false;
+        }
+        uint32_t ev = one.revents & 0x2000;
         if (one.revents & 0x0001) ev |= EPOLLIN;
         if ((one.revents & 0x0004) && !((want & EPOLLET_) && inst->watches[i].out_reported)) ev |= EPOLLOUT;
         if (one.revents & (0x0008 | 0x0020)) ev |= EPOLLERR;
@@ -1192,11 +1263,35 @@ extern uint64_t timer_get_ms(void);
    stack address is never PAGE_USER). Takes fd_table explicitly since it's
    a local in the calling syscall_dispatcher() invocation (per-process,
    see the top of that function), not a global this can reach on its own. */
-/* A recv() on this TCP connection would not block: data buffered, or the
-   peer closed/reset (recv then returns 0/-1 at once). */
-static bool tcp_conn_readable(TcpConnection *conn) {
-    return conn->rx_len > 0 || conn->fin_received || conn->reset_received ||
-           conn->state == TCP_STATE_CLOSED;
+/* send(), write() on a TCP or UDP socket: all of the ways in. MSG_* flags
+   as recv() and send() have them. */
+enum { MSGF_PEEK = 2, MSGF_TRUNC = 0x20, MSGF_DONTWAIT = 0x40, MSGF_NOSIGNAL = 0x4000 };
+static int64_t inet_send(const VfsFile *f, uint32_t oflags, uint64_t buf, uint64_t len, uint32_t flags,
+                         uint32_t ip, uint16_t port) {
+    bool nonblock = (oflags & LINUX_O_NONBLOCK) || (flags & MSGF_DONTWAIT);
+    if (f->node.first_cluster == SOCK_FD_TCP) {
+        if (f->current_cluster == TCP_FD_NOT_CONNECTED) return -32;   /* -EPIPE, as on Linux */
+        int64_t r = tcp_sock_send((int)f->current_cluster, (const void *)buf, len, nonblock);
+        if (r == -32 && !(flags & MSGF_NOSIGNAL)) signal_raise_current(13 /* SIGPIPE */);
+        return r;
+    }
+    if (len > UDP_MAX_PAYLOAD) return -90;                            /* -EMSGSIZE */
+    uint8_t k[UDP_MAX_PAYLOAD];
+    if (len && copy_in_any(k, (const void *)buf, len) != 0) return -14;
+    return udp_socket_sendto((int)f->current_cluster, k, (uint32_t)len, ip, port);
+}
+static int64_t inet_recv(const VfsFile *f, uint32_t oflags, uint64_t buf, uint64_t len, uint32_t flags,
+                         uint32_t *ip, uint16_t *port, uint32_t *full) {
+    bool nonblock = (oflags & LINUX_O_NONBLOCK) || (flags & MSGF_DONTWAIT), peek = (flags & MSGF_PEEK) != 0;
+    if (f->node.first_cluster == SOCK_FD_TCP) {
+        if (f->current_cluster == TCP_FD_NOT_CONNECTED) return -107;  /* -ENOTCONN */
+        return tcp_sock_recv((int)f->current_cluster, (void *)buf, len, nonblock, peek);
+    }
+    return udp_socket_recvfrom((int)f->current_cluster, (void *)buf, len > 65536 ? 65536 : (uint32_t)len,
+                               ip, port, nonblock, peek, full);
+}
+static bool is_inet_fd(const VfsFile *f) {
+    return f && (f->node.first_cluster == SOCK_FD_TCP || f->node.first_cluster == SOCK_FD_UDP);
 }
 
 
@@ -1308,9 +1403,13 @@ static bool proc_info_text(const char *path, PText *t) {
         uint64_t total = pmm_get_total_memory() / 1024, free = pmm_get_free_memory() / 1024;
         pt_kv(t, "MemTotal:       ", total);
         pt_kv(t, "MemFree:        ", free);
-        pt_kv(t, "MemAvailable:   ", free);
+        /* the file cache counts as free: it goes when RAM is wanted (the
+           shell's meter showed up to a quarter of the RAM too much) */
+        extern uint32_t pcache_unused_pages(void);
+        uint64_t cached = (uint64_t)pcache_pages() * 4;
+        pt_kv(t, "MemAvailable:   ", free + (uint64_t)pcache_unused_pages() * 4);
         pt_kv(t, "Buffers:        ", 0);
-        pt_kv(t, "Cached:         ", 0);
+        pt_kv(t, "Cached:         ", cached);
         pt_kv(t, "SwapCached:     ", 0);
         pt_kv(t, "Shmem:          ", 0);
         pt_kv(t, "SReclaimable:   ", 0);
@@ -1953,6 +2052,11 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 if (pw < MAX_PIPES && g_pipes[pw] && g_pipes[pw]->is_pipe && g_pipes[pw]->readers == 0) {
                     if (fds) fds[i].revents |= 0x0008; // POLLERR
                     ready++;
+                } else if (pw < MAX_PIPES && g_pipes[pw] && g_pipes[pw]->is_pipe &&
+                           PIPE_CAP - g_pipes[pw]->count < PIPE_BUF_SIZE) {
+                    /* full: it said "writable", and a program that waits
+                       for room went round at 100 % of a core */
+                    single_wq = &g_pipes[pw]->write_wq;
                 } else if (fds && (fds[i].events & 0x0004)) { // POLLOUT
                     fds[i].revents |= 0x0004;
                     ready++;
@@ -2001,24 +2105,15 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 /* Real readiness: "always readable" made a non-blocking
                    client (curl: poll(socket, eventfd) then read) fall into
                    a blocking recv once the server went quiet -- forever. */
-                TcpConnection *conn = (file->current_cluster == TCP_FD_NOT_CONNECTED) ? NULL
-                                    : tcp_get_connection((int)file->current_cluster);
                 short ev = fds ? fds[i].events : 0;
-                short rev = 0;
-                if (!conn) {
-                    if (file->current_cluster != TCP_FD_NOT_CONNECTED) rev |= 0x0010; /* POLLHUP */
-                    else rev |= ev & 0x0004;                                          /* unconnected: writable (connect) */
-                } else {
-                    if (tcp_conn_readable(conn)) rev |= ev & 0x0001;
-                    if (conn->fin_received || conn->reset_received || conn->state == TCP_STATE_CLOSED) rev |= 0x0010;
-                    if (conn->state == TCP_STATE_ESTABLISHED) rev |= ev & 0x0004;
-                }
+                WaitQueue *wq = NULL;
+                uint32_t is = file->current_cluster == TCP_FD_NOT_CONNECTED ? 0x0004   /* unconnected: writable (connect) */
+                            : tcp_sock_poll((int)file->current_cluster, &wq);
+                short rev = (short)(is & ((uint32_t)(uint16_t)ev | 0x0008 | 0x0010));  /* (ERR and HUP always) */
                 if (rev) {
                     if (fds) fds[i].revents |= rev;
                     ready++;
-                } else if (conn) {
-                    single_wq = &conn->rx_wq;
-                }
+                } else single_wq = wq;
             }
             else if (file->node.first_cluster == INOTIFY_FD) {
                 /* readable with events queued; kernel/inotify.c wakes g_poll_any_wq */
@@ -2135,6 +2230,10 @@ void kfile_get(VfsFile *f) {
     if (gpu_file(fc)) { lockdep_enter("drm"); lockdep_leave("drm"); }
     if (fc < 0xFFFFFF00u && f->pos) f->pos->refs++;
     if (fc == USOCK_FD) usock_ref((int)f->current_cluster);
+    /* (not counted before: a forked child's exit closed its parent's
+       connections, and the next one opened took their place) */
+    else if (fc == SOCK_FD_TCP) { if (f->current_cluster != TCP_FD_NOT_CONNECTED) tcp_ref((int)f->current_cluster); }
+    else if (fc == SOCK_FD_UDP) udp_socket_ref((int)f->current_cluster);
     else if (fc == MEMFD_FD) memfd_ref((int)f->current_cluster);
     else if (fc == TIMERFD_FD) timerfd_ref((int)f->current_cluster);
     else if (fc == EPOLL_FD && f->current_cluster < MAX_EPOLL_INSTANCES && epoll_instances[f->current_cluster])
@@ -2186,24 +2285,27 @@ VfsFile *kfile_dup(const VfsFile *f) {
 /* flock(): advisory whole-file locks as Linux's -- shared or exclusive,
    held by the open file, dropped with it. Every flock used to succeed:
    two PipeWire daemons both "held" pipewire-0.lock. ext2 files only. */
-#define MAX_FLOCKS 256
+#define MAX_FLOCKS 8192
 static struct { uint32_t ino; VfsFile *owner; bool ex; } g_flocks[MAX_FLOCKS];
+static int g_flock_hw;                /* the ones in use are below this index */
 static Spinlock g_flock_lock = SPINLOCK_INIT("flock");
 static void flock_drop(VfsFile *f) {
     uint64_t fl = spin_lock_irqsave(&g_flock_lock);
-    for (int i = 0; i < MAX_FLOCKS; i++) if (g_flocks[i].owner == f) g_flocks[i].owner = NULL;
+    for (int i = 0; i < g_flock_hw; i++) if (g_flocks[i].owner == f) g_flocks[i].owner = NULL;
+    while (g_flock_hw && !g_flocks[g_flock_hw - 1].owner) g_flock_hw--;
     spin_unlock_irqrestore(&g_flock_lock, fl);
 }
 static int flock_try(uint32_t ino, VfsFile *f, bool ex) {
     uint64_t fl = spin_lock_irqsave(&g_flock_lock);
     int mine = -1, freei = -1;
-    for (int i = 0; i < MAX_FLOCKS; i++) {
+    for (int i = 0; i < g_flock_hw; i++) {
         if (!g_flocks[i].owner) { if (freei < 0) freei = i; continue; }
         if (g_flocks[i].ino != ino) continue;
         if (g_flocks[i].owner == f) { mine = i; continue; }
         if (ex || g_flocks[i].ex) { spin_unlock_irqrestore(&g_flock_lock, fl); return -11; }
     }
     if (mine < 0) mine = freei;
+    if (mine < 0 && g_flock_hw < MAX_FLOCKS) mine = g_flock_hw++;
     if (mine < 0) { spin_unlock_irqrestore(&g_flock_lock, fl); return -37; }   /* -ENOLCK */
     g_flocks[mine].ino = ino; g_flocks[mine].owner = f; g_flocks[mine].ex = ex;
     spin_unlock_irqrestore(&g_flock_lock, fl);
@@ -2217,13 +2319,19 @@ static int flock_try(uint32_t ino, VfsFile *f, bool ex) {
    F_GETLK always "unlocked": Quickshell, which tells a live instance by
    its instance.lock, found none, and `quickshell ipc` reached nothing.
    A lock whose process has exited is no longer held. ext2 files only. */
-#define MAX_PLOCKS 256
+#define MAX_PLOCKS 8192
 #define PL_EOF ((int64_t)0x7FFFFFFFFFFFFFFFLL)
 typedef struct { bool used; uint32_t ino; int64_t s, e; int16_t type; uint64_t pid; VfsFile *ofd; } PLock;
 static PLock g_plocks[MAX_PLOCKS];
+static int g_plock_hw;                /* the ones in use are below this index */
 static Spinlock g_plock_lock = SPINLOCK_INIT("plock");
 struct k_flock { int16_t l_type, l_whence; int32_t pad; int64_t l_start, l_len; int32_t l_pid, pad2; };
 
+static int plock_slot(void) {
+    for (int i = 0; i < g_plock_hw; i++) if (!g_plocks[i].used) return i;
+    return g_plock_hw < MAX_PLOCKS ? g_plock_hw++ : -1;
+}
+static void plock_trim(void) { while (g_plock_hw && !g_plocks[g_plock_hw - 1].used) g_plock_hw--; }
 static bool plock_alive(const PLock *l) {
     if (l->ofd) return true;
     Process *p = process_find_by_pid(l->pid);
@@ -2232,11 +2340,12 @@ static bool plock_alive(const PLock *l) {
 static bool plock_mine(const PLock *l, uint64_t pid, VfsFile *ofd) { return ofd ? l->ofd == ofd : (!l->ofd && l->pid == pid); }
 /* the owner's locks over [s, e) go (split where they stick out) */
 static void plock_clear(uint32_t ino, int64_t s, int64_t e, uint64_t pid, VfsFile *ofd) {
-    for (int i = 0; i < MAX_PLOCKS; i++) {
+    for (int i = 0; i < g_plock_hw; i++) {
         PLock *l = &g_plocks[i];
         if (!l->used || l->ino != ino || !plock_mine(l, pid, ofd) || l->e <= s || l->s >= e) continue;
         if (l->s < s && l->e > e) {                    /* it covers the range: two pieces */
-            for (int j = 0; j < MAX_PLOCKS; j++) if (!g_plocks[j].used) { g_plocks[j] = *l; g_plocks[j].s = e; break; }
+            int j = plock_slot();                      /* (there is one: plock_fcntl()) */
+            if (j >= 0) { g_plocks[j] = *l; g_plocks[j].s = e; }
             l->e = s;
         } else if (l->s < s) l->e = s;
         else if (l->e > e) l->s = e;
@@ -2244,7 +2353,7 @@ static void plock_clear(uint32_t ino, int64_t s, int64_t e, uint64_t pid, VfsFil
     }
 }
 static PLock *plock_conflict(uint32_t ino, int64_t s, int64_t e, int16_t type, uint64_t pid, VfsFile *ofd) {
-    for (int i = 0; i < MAX_PLOCKS; i++) {
+    for (int i = 0; i < g_plock_hw; i++) {
         PLock *l = &g_plocks[i];
         if (!l->used || l->ino != ino || plock_mine(l, pid, ofd) || l->e <= s || l->s >= e) continue;
         if (!plock_alive(l)) { l->used = false; continue; }
@@ -2257,10 +2366,11 @@ static void plock_drop_file(VfsFile *f) {
     Thread *t = sched_current();
     uint64_t pid = t && t->proc ? t->proc->pid : 0;
     uint32_t ino = f->node.first_cluster;
-    for (int i = 0; i < MAX_PLOCKS; i++) {
+    for (int i = 0; i < g_plock_hw; i++) {
         PLock *l = &g_plocks[i];
         if (l->used && (l->ofd == f || (!l->ofd && l->ino == ino && l->pid == pid))) l->used = false;
     }
+    plock_trim();
     spin_unlock_irqrestore(&g_plock_lock, fl);
 }
 /* F_GETLK / F_SETLK / F_SETLKW and their OFD forms: 0 or -errno */
@@ -2295,14 +2405,18 @@ static int64_t plock_fcntl(VfsFile *f, int cmd, uint64_t arg) {
             return copy_to_user((void *)arg, &fk, sizeof fk) != 0 ? -14 : 0;
         }
         if (!c) {
-            plock_clear(ino, s, e, pid, owner);
-            int64_t r = 0;
-            if (fk.l_type != 2) {
-                int i = 0;
-                while (i < MAX_PLOCKS && g_plocks[i].used) i++;
-                if (i == MAX_PLOCKS) r = -37;          /* -ENOLCK */
+            /* room for a split and the new one before anything changes: a
+               lock that could not be replaced used to be lost */
+            int64_t r = 0, room = MAX_PLOCKS - g_plock_hw;
+            for (int i = 0; room < 2 && i < g_plock_hw; i++) room += !g_plocks[i].used;
+            if (room < 2) r = -37;                     /* -ENOLCK */
+            else plock_clear(ino, s, e, pid, owner);
+            if (!r && fk.l_type != 2) {
+                int i = plock_slot();
+                if (i < 0) r = -37;
                 else g_plocks[i] = (PLock){ true, ino, s, e, fk.l_type, pid, owner };
             }
+            plock_trim();
             spin_unlock_irqrestore(&g_plock_lock, fl);
             return r;
         }
@@ -2401,13 +2515,10 @@ void kfile_close(VfsFile *f) {
        it kept a freed client), and exec's close-on-exec not at all */
     if (IS_DRM_DEV(fc)) drm_release(f->current_cluster, 0, true);
     if (fc == SOCK_FD_TCP) {
-        if (f->current_cluster != TCP_FD_NOT_CONNECTED) {
-            TcpConnection *conn = tcp_get_connection((int)f->current_cluster);
-            if (conn) tcp_close(conn);
-        }
+        if (f->current_cluster != TCP_FD_NOT_CONNECTED) tcp_unref((int)f->current_cluster);
         kfree(f);
     } else if (fc == SOCK_FD_UDP) {
-        udp_socket_close((int)f->current_cluster);
+        udp_socket_unref((int)f->current_cluster);
         kfree(f);
     } else if (fc == 0xFFFFFFFD) { /* SHM segment */
         int seg_idx = (int)f->current_cluster;
@@ -2564,7 +2675,7 @@ static int64_t kobj_readv(VfsFile *f, uint32_t oflags, const UIoVecW *iov, int i
         for (int i = 0; i < iovcnt; i++) {
             int64_t r = memfd_pread((int)f->current_cluster, f->offset, iov[i].base, iov[i].len);
             if (r < 0) return total ? total : r;
-            f->offset += (uint32_t)r;
+            f->offset += (uint64_t)r;
             total += r;
             if ((uint64_t)r < iov[i].len) break;
         }
@@ -2664,7 +2775,7 @@ static int64_t kobj_writev(VfsFile *f, uint32_t oflags, const UIoVecR *iov, int 
             uint64_t off = (oflags & 02000 /* O_APPEND */) ? memfd_size((int)f->current_cluster) : f->offset;
             int64_t r = memfd_pwrite((int)f->current_cluster, off, iov[i].base, iov[i].len);
             if (r < 0) return total ? total : r;
-            f->offset = (uint32_t)(off + (uint64_t)r);
+            f->offset = off + (uint64_t)r;
             total += r;
         }
         return total;
@@ -2965,17 +3076,17 @@ static int64_t usock_rw(int idx, uint32_t oflags, bool is_write, uint64_t ubuf, 
     return n;
 }
 
-static int64_t usock_sendmsg(int idx, uint32_t oflags, uint64_t umh, int flags) {
+typedef struct { uint64_t base, len; } UKIov;
+
+static int64_t usock_sendmsg_v(int idx, uint32_t oflags, uint64_t umh, int flags, UKIov *kiov, UIoVecR *v, uint64_t vmax) {
     Process *proc = sched_current()->proc;
     struct linux_msghdr mh;
     if (!umh || copy_from_user(&mh, (const void *)umh, sizeof(mh)) != 0) return -14;
-    if (mh.msg_iovlen > IOV_MAX_LOCAL) return -22; // EINVAL
+    if (mh.msg_iovlen > vmax) return -22; // EINVAL
 
-    struct { uint64_t base, len; } kiov[IOV_MAX_LOCAL];
     int iovcnt = (int)mh.msg_iovlen;
     if (iovcnt > 0 && copy_from_user(kiov, (const void *)mh.msg_iov, (uint64_t)iovcnt * sizeof(kiov[0])) != 0)
         return -14;
-    UIoVecR v[IOV_MAX_LOCAL];
     for (int i = 0; i < iovcnt; i++) {
         v[i].base = (const uint8_t *)kiov[i].base;   /* copied by the socket code */
         v[i].len = kiov[i].len;
@@ -3047,18 +3158,31 @@ static int64_t usock_sendmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
     return usock_send(idx, v, iovcnt, fds, nfds, flags, (oflags & LINUX_O_NONBLOCK) != 0,
                       nlen ? name : NULL, nlen);
 }
+static int64_t usock_sendmsg(int idx, uint32_t oflags, uint64_t umh, int flags) {
+    struct linux_msghdr mh;
+    if (!umh || copy_from_user(&mh, (const void *)umh, sizeof(mh)) != 0) return -14;
+    if (mh.msg_iovlen > 1024) return -90;                /* -EMSGSIZE */
+    if (mh.msg_iovlen <= IOV_MAX_LOCAL) {
+        UKIov k[IOV_MAX_LOCAL];
+        UIoVecR v[IOV_MAX_LOCAL];
+        return usock_sendmsg_v(idx, oflags, umh, flags, k, v, IOV_MAX_LOCAL);
+    }
+    UKIov *k = (UKIov *)kmalloc(1024 * (sizeof(UKIov) + sizeof(UIoVecR)));
+    if (!k) return -12;
+    int64_t r = usock_sendmsg_v(idx, oflags, umh, flags, k, (UIoVecR *)(k + 1024), 1024);
+    kfree(k);
+    return r;
+}
 
-static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) {
+static int64_t usock_recvmsg_v(int idx, uint32_t oflags, uint64_t umh, int flags, UKIov *kiov, UIoVecW *v, uint64_t vmax) {
     Process *proc = sched_current()->proc;
     struct linux_msghdr mh;
     if (!umh || copy_from_user(&mh, (const void *)umh, sizeof(mh)) != 0) return -14;
-    if (mh.msg_iovlen > IOV_MAX_LOCAL) return -22; // EINVAL
+    if (mh.msg_iovlen > vmax) return -22; // EINVAL
 
-    struct { uint64_t base, len; } kiov[IOV_MAX_LOCAL];
     int iovcnt = (int)mh.msg_iovlen;
     if (iovcnt > 0 && copy_from_user(kiov, (const void *)mh.msg_iov, (uint64_t)iovcnt * sizeof(kiov[0])) != 0)
         return -14;
-    UIoVecW v[IOV_MAX_LOCAL];
     for (int i = 0; i < iovcnt; i++) {
         v[i].base = (uint8_t *)kiov[i].base;         /* copied by the socket code */
         v[i].len = kiov[i].len;
@@ -3149,6 +3273,21 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
     if (copy_to_user((void *)umh, &mh, sizeof(mh)) != 0) return -14;
     return n;
 }
+static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) {
+    struct linux_msghdr mh;
+    if (!umh || copy_from_user(&mh, (const void *)umh, sizeof(mh)) != 0) return -14;
+    if (mh.msg_iovlen > 1024) return -90;                /* -EMSGSIZE */
+    if (mh.msg_iovlen <= IOV_MAX_LOCAL) {
+        UKIov k[IOV_MAX_LOCAL];
+        UIoVecW v[IOV_MAX_LOCAL];
+        return usock_recvmsg_v(idx, oflags, umh, flags, k, v, IOV_MAX_LOCAL);
+    }
+    UKIov *k = (UKIov *)kmalloc(1024 * (sizeof(UKIov) + sizeof(UIoVecW)));
+    if (!k) return -12;
+    int64_t r = usock_recvmsg_v(idx, oflags, umh, flags, k, (UIoVecW *)(k + 1024), 1024);
+    kfree(k);
+    return r;
+}
 
 /* read()/write() on an ext2 file: through a kernel buffer. The filesystem's
    mutex is held for each piece's disk work, and the disk commands may give
@@ -3166,7 +3305,7 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
     const bool disk = f->node.first_cluster < 0xFFFFFF00u;   /* (else a device's node) */
     if (at != AT_POS) {
         if ((int64_t)at < 0) return -22;                     /* -EINVAL */
-        if (at > 0xFFFFFFFFull) return is_write ? -27 : 0;   /* -EFBIG; past the end */
+        if (at >= VFS_MAX_FILE) return is_write ? -27 : 0;   /* -EFBIG; past the end */
     }
     uint64_t cap = len < FILE_RW_CHUNK ? len : FILE_RW_CHUNK;
     uint8_t *kb = (uint8_t *)kmalloc(cap);
@@ -3181,7 +3320,7 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
         if (is_write && copy_from_user(kb, (const void *)(ubuf + (uint64_t)total), n) != 0) { if (!total) total = -14; break; }
         if (disk) kmutex_lock(&g_fs_mutex);
         if (w == f) pos_load(f);              /* the open file's position (another process may have moved it) */
-        else { *w = *f; w->pos = NULL; w->offset = (uint32_t)(at + (uint64_t)total); }
+        else { *w = *f; w->pos = NULL; w->offset = at + (uint64_t)total; }
         t->fs_unlocked = disk;
         r = is_write ? vfs_write(w, kb, n) : (int)vfs_read(w, kb, n);
         t->fs_unlocked = false;
@@ -3210,6 +3349,41 @@ static uint8_t rw_kind(Process *p, uint64_t fd) {
     if (fc == SOCK_FD_TCP || fc == SOCK_FD_UDP) return 4;
     if (fc < 0xFFFFFF00u) return 2;
     return 5;
+}
+
+/* read() from the console -- stdin not redirected, or /dev/tty without a
+   terminal: a line from the keyboard or the serial port. It waits asleep:
+   it used to spin on sched_yield() with the big lock held, so a program
+   that asked something where nobody could answer (ary's password, from a
+   service) stopped the whole machine. */
+static int64_t console_read(uint64_t ubuf, uint64_t len, bool nonblock, bool echo) {
+    extern bool keyboard_has_scancode(void);
+    extern uint8_t keyboard_pop_scancode(void);
+    extern bool serial_received(void);
+    extern char serial_read_char(void);
+    extern const char scancode_to_ascii_lower[59];
+    uint64_t n = 0;
+    while (n < len) {
+        char ch = 0;
+        if (keyboard_has_scancode()) {
+            uint8_t sc = keyboard_pop_scancode();
+            if (sc < 59) ch = scancode_to_ascii_lower[sc];
+        } else if (serial_received()) {
+            ch = serial_read_char();
+        } else {
+            if (nonblock) return n ? (int64_t)n : -11;   /* -EAGAIN */
+            if (sched_dying() || sleep_interrupted()) return n ? (int64_t)n : -LNX_EINTR;
+            sched_sleep_ms_intr(10);
+            continue;
+        }
+        if (!ch) continue;
+        if (ch == '\r') ch = '\n';
+        if (copy_to_user((void *)(ubuf + n), &ch, 1) != 0) return n ? (int64_t)n : -14;
+        n++;
+        if (echo && g_boot_info) console_print_char(g_boot_info, ch, 0x00FFFFFF, term_bg_color);
+        if (ch == '\n') break;
+    }
+    return (int64_t)n;
 }
 
 /* write() to the console -- stdout/stderr not redirected, or /dev/tty --
@@ -3392,9 +3566,11 @@ static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, ui
    nothing of its: the clocks, sleeping, yielding. Their user memory goes
    through copies that do not look at page tables (kernel/usercopy.c); a
    helper that needs the lock after all takes it (and the thread keeps it
-   until it leaves the kernel). A process under seccomp always takes it
-   (the filter may kill it), and so does the first syscall of all (the
-   strace setting is read from a file). */
+   until it leaves the kernel). A process under seccomp the same: its
+   filters run without the lock, a filter's kill or trap takes it (every
+   futex and message of Chromium's twenty processes went through the one
+   lock). The first syscall of all takes it (the strace setting is read
+   from a file). */
 static bool g_lockfree[512];
 
 static void lockfree_init(void)
@@ -3424,11 +3600,9 @@ void syscall_lock(uint64_t num)
 {
     Thread *t = sched_current();
     t->prof_sub = 0;
-    if (num < 512 && g_lockfree[num] && g_strace_state && !t->in_syscall &&
-        t->proc && !t->proc->seccomp_mode)
+    if (num < 512 && g_lockfree[num] && g_strace_state && !t->in_syscall && t->proc)
         return;
     bkl_lock();
-    if (num < 512 && g_lockfree[num] && t->proc && t->proc->seccomp_mode) t->prof_sub = 6;   /* profile: a sandboxed one */
     if (!g_strace_state) lockfree_init();   /* once, in the lock (before strace_config()) */
 }
 
@@ -3661,45 +3835,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 return (uint64_t)drm_read(fd_file(fd_table, a1)->current_cluster, a2, a3,
                                           (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
             }
-            if (a1 == 0 && std_console(proc, 0)) { // stdin
-                if (a3 == 0 || !a2) return 0;
-                char *cbuf = (char *)a2;
-                uint64_t read_bytes = 0;
-                while (read_bytes < a3) {
-                    extern bool keyboard_has_scancode(void);
-                    extern uint8_t keyboard_pop_scancode(void);
-                    extern bool serial_received(void);
-                    extern char serial_read_char(void);
-                    
-                    if (keyboard_has_scancode()) {
-                        uint8_t sc = keyboard_pop_scancode();
-                        if (!(sc & 0x80)) { // Key press
-                            extern const char scancode_to_ascii_lower[59];
-                            if (sc < 59) {
-                                char ch = scancode_to_ascii_lower[sc];
-                                if (ch != 0) {
-                                    cbuf[read_bytes++] = ch;
-                                    if (g_boot_info) {
-                                        console_print_char(g_boot_info, ch, 0x00FFFFFF, term_bg_color);
-                                    }
-                                    if (ch == '\n' || ch == '\r') break;
-                                }
-                            }
-                        }
-                    } else if (serial_received()) {
-                        char ch = serial_read_char();
-                        if (ch == '\r') ch = '\n';
-                        cbuf[read_bytes++] = ch;
-                        if (g_boot_info) {
-                            console_print_char(g_boot_info, ch, 0x00FFFFFF, term_bg_color);
-                        }
-                        if (ch == '\n') break;
-                    } else {
-                        sched_yield();
-                    }
-                }
-                return read_bytes;
-            }
+            if ((a1 == 0 && std_console(proc, 0)) ||
+                (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == DEV_TTY))
+                return (uint64_t)console_read(a2, a3, (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0, a1 == 0);
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-1;
             }
@@ -3724,23 +3862,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 return (uint64_t)-1;
             }
-            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP) {
-                if (fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
-                TcpConnection *conn = tcp_get_connection((int)fd_file(fd_table, a1)->current_cluster);
-                if (!conn) return (uint64_t)-104; // ECONNRESET
-                if ((fd_oflags[a1] & LINUX_O_NONBLOCK) && !tcp_conn_readable(conn))
-                    return (uint64_t)-11; /* -EAGAIN: it used to block regardless */
-                int n = tcp_recv(conn, (void *)a2, (uint32_t)a3);
-                if (n < 0) return (uint64_t)(int64_t)n;
-                return (uint64_t)n;
-            }
-            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP) {
-                if ((fd_oflags[a1] & LINUX_O_NONBLOCK) && !udp_socket_readable((int)fd_file(fd_table, a1)->current_cluster))
-                    return (uint64_t)-11; /* -EAGAIN */
-                int n = udp_socket_recvfrom((int)fd_file(fd_table, a1)->current_cluster, (void *)a2, (uint32_t)a3, NULL, NULL);
-                if (n < 0) return (uint64_t)(int64_t)n;
-                return (uint64_t)n;
-            }
+            if (is_inet_fd(fd_file(fd_table, a1)))
+                return (uint64_t)inet_recv(fd_file(fd_table, a1), fd_oflags[a1], a2, a3, 0, NULL, NULL, NULL);
             if (fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER || fd_file(fd_table, a1)->node.first_cluster == PTY_FD_SLAVE) {
                 return (uint64_t)pty_read((int)fd_file(fd_table, a1)->current_cluster,
                                           fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER,
@@ -3813,19 +3936,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 return (uint64_t)-1;
             }
-            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP) {
-                if (fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107; // ENOTCONN
-                TcpConnection *conn = tcp_get_connection((int)fd_file(fd_table, a1)->current_cluster);
-                if (!conn) return (uint64_t)-104; // ECONNRESET
-                int n = tcp_send(conn, (const void *)a2, (uint32_t)a3);
-                if (n < 0) return (uint64_t)-1;
-                return (uint64_t)n;
-            }
-            if (fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP) {
-                int n = udp_socket_sendto((int)fd_file(fd_table, a1)->current_cluster, (const void *)a2, (uint32_t)a3, 0, 0);
-                if (n < 0) return (uint64_t)-1;
-                return (uint64_t)n;
-            }
+            if (is_inet_fd(fd_file(fd_table, a1)))
+                return (uint64_t)inet_send(fd_file(fd_table, a1), fd_oflags[a1], a2, a3, 0, 0, 0);
             if (fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER || fd_file(fd_table, a1)->node.first_cluster == PTY_FD_SLAVE) {
                 return (uint64_t)pty_write((int)fd_file(fd_table, a1)->current_cluster,
                                            fd_file(fd_table, a1)->node.first_cluster == PTY_FD_MASTER,
@@ -3837,6 +3949,23 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 20: // SYS_writev (Linux standard)
             {
+                /* up to Linux's 1024 entries: sixty-four at a time */
+                if ((int)a3 > IOV_MAX_LOCAL && (int)a3 <= 1024) {
+                    uint64_t total = 0;
+                    for (int at = 0; at < (int)a3; at += IOV_MAX_LOCAL) {
+                        int n = (int)a3 - at < IOV_MAX_LOCAL ? (int)a3 - at : IOV_MAX_LOCAL;
+                        struct { uint64_t base, len; } part[IOV_MAX_LOCAL];
+                        uint64_t want = 0;
+                        if (copy_from_user(part, (const void *)(a2 + (uint64_t)at * 16), (uint64_t)n * 16) != 0)
+                            return total ? total : (uint64_t)-14;
+                        for (int i = 0; i < n; i++) want += part[i].len;
+                        int64_t r = (int64_t)syscall_dispatcher(20, a1, a2 + (uint64_t)at * 16, (uint64_t)n, 0, 0, regs);
+                        if (r < 0) return total ? total : (uint64_t)r;
+                        total += (uint64_t)r;
+                        if ((uint64_t)r < want) break;
+                    }
+                    return total;
+                }
                 struct iovec { void *iov_base; size_t iov_len; };
                 int iovcnt = (int)a3;
                 if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) return (uint64_t)-22; /* -EINVAL */
@@ -4084,8 +4213,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                              : (a3 == 2) ? (int64_t)memfd_size((int)fd_file(fd_table, a1)->current_cluster) : -1;
                 if (base < 0) return (uint64_t)-22; /* -EINVAL (SEEK_DATA/HOLE unsupported) */
                 int64_t pos = base + (int64_t)a2;
-                if (pos < 0 || pos > 0xFFFFFFFFLL) return (uint64_t)-22;
-                fd_file(fd_table, a1)->offset = (uint32_t)pos;
+                if (pos < 0) return (uint64_t)-22;
+                fd_file(fd_table, a1)->offset = (uint64_t)pos;
                 return (uint64_t)pos;
             }
             {
@@ -4104,8 +4233,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             pos = size; break;
                     default: return (uint64_t)-22;                  /* -EINVAL */
                 }
-                if (pos < 0 || pos > 0xFFFFFFFFLL) return (uint64_t)-22;
-                f->offset = (uint32_t)pos;
+                if (pos < 0 || pos > (int64_t)VFS_MAX_FILE) return (uint64_t)-22;
+                f->offset = (uint64_t)pos;
                 pos_store(f);
                 return (uint64_t)pos;
             }
@@ -4120,7 +4249,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 int fd = (int)a5;
                 uint64_t offset = regs->r9;
 
-                if (len > USER_MAP_LEN_MAX) return (uint64_t)-12; /* -ENOMEM */
+                if (len > USER_MAP_LEN_MAX || (len > USER_MAP_RW_MAX && (prot & 0x2) && !(flags & 0x4000)))
+                    return (uint64_t)-12; /* -ENOMEM */
                 uint64_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
                 uint64_t size_aligned = pages * PAGE_SIZE;
 
@@ -4332,8 +4462,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         virt_addr = mmap_bump(MMAP_SLOT_MEMFD, size_aligned);
                         if (!virt_addr) { vma_file_discard(mfile); return (uint64_t)-12; }
                     } else {
-                        for (uint64_t off = 0; off < size_aligned; off += PAGE_SIZE)
-                            user_unmap_page(pml4, virt_addr + off);
+                        user_unmap_range(pml4, virt_addr, virt_addr + size_aligned);
                         vma_unmap_range(mproc, virt_addr, virt_addr + size_aligned);
                     }
                     (void)mi; (void)pages;
@@ -4361,8 +4490,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         virt_addr = mmap_bump(MMAP_SLOT_MEMFD, size_aligned);
                         if (!virt_addr) return (uint64_t)-12;
                     } else {
-                        for (uint64_t off = 0; off < size_aligned; off += PAGE_SIZE)
-                            user_unmap_page(pml4, virt_addr + off);
+                        user_unmap_range(pml4, virt_addr, virt_addr + size_aligned);
                         vma_unmap_range(mproc, virt_addr, virt_addr + size_aligned);
                     }
                     uint64_t pflags = PAGE_USER | PAGE_SHARED_MAP | PAGE_SHARED_REF;
@@ -4407,9 +4535,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        frame they used to point at). */
                     Process *mmap_proc = sched_current()->proc;
                     PageTable *cur_pml4 = vmm_get_current_pml4();
-                    for (uint64_t off = 0; off < size_aligned; off += PAGE_SIZE) {
-                        user_unmap_page(cur_pml4, virt_addr + off); /* see munmap */
-                    }
+                    user_unmap_range(cur_pml4, virt_addr, virt_addr + size_aligned);
                     vma_unmap_range(mmap_proc, virt_addr, virt_addr + size_aligned);
                 }
 
@@ -4537,10 +4663,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 // Allocate a pipe structure
-                KPipe *p = (KPipe *)kmalloc(sizeof(KPipe));
+                KPipe *p = (KPipe *)kmalloc(sizeof(KPipe) + PIPE_CAP);
                 if (!p) return (uint64_t)-12; /* -ENOMEM */
                 memset(p, 0, sizeof(KPipe));
                 p->is_pipe = true;
+                p->buffer = (uint8_t *)(p + 1);
                 p->readers = 1;
                 p->writers = 1;
 
@@ -4806,7 +4933,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 PageTable *pml4 = vmm_get_current_pml4();
                 vmm_tlb_batch_begin();   /* other cores running this process: one flush */
-                for (uint64_t a = addr; a < end; a += PAGE_SIZE) {
+                /* the empty parts skipped whole: Chromium and wine protect
+                   gigabytes they only reserved, 4 KB at a time */
+                for (uint64_t a = vmm_next_mapped(pml4, addr, end); a < end;
+                     a = vmm_next_mapped(pml4, a + PAGE_SIZE, end)) {
                     uint64_t old_flags = vmm_get_page_flags(pml4, a);
                     if (!(old_flags & PAGE_PRESENT)) continue; /* shouldn't happen under the eager-allocation model, but don't fault the kernel over it */
 
@@ -5222,6 +5352,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 child->brk_start = parent->brk_start;
                 child->brk_current = parent->brk_current;
                 memcpy(child->mmap_next, parent->mmap_next, sizeof(child->mmap_next));
+                child->mmap_wrapped = parent->mmap_wrapped;
 
                 /* The VMA list is process-local bookkeeping, not part of the
                    page tables vmm_cow_clone_user_pages() just shared -- copy
@@ -5313,21 +5444,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* Phase 18: real argv/envp support. a2=argv, a3=envp, both
                    optional (NULL preserves the old hardcoded defaults,
                    matching elf_load()'s own NULL-means-default convention).
-                   copy_argv_array_from_user() validates every level -- the
-                   array of user pointers, and each string it points to --
-                   before elf_load() touches any of it. */
-                #define MAX_SPAWN_ENVP 128
-                char *argv_bufs_e[MAX_SPAWN_ARGV] = {0};
-                const char *kargv_e[MAX_SPAWN_ARGV + 1];
-                int argc_e = copy_argv_array_from_user((const char *const *)a2, argv_bufs_e, kargv_e, MAX_SPAWN_ARGV);
-                bool have_argv_e = (argc_e >= 0);
-                if (!have_argv_e) { argc_e = 0; kargv_e[0] = NULL; }
-
-                char *envp_bufs_e[MAX_SPAWN_ENVP] = {0};
-                const char *kenvp_e[MAX_SPAWN_ENVP + 1];
-                int envc_e = copy_argv_array_from_user((const char *const *)a3, envp_bufs_e, kenvp_e, MAX_SPAWN_ENVP);
-                bool have_envp_e = (envc_e >= 0);
-                if (!have_envp_e) { envc_e = 0; kenvp_e[0] = NULL; }
+                   arglist_copy() copies it all in before elf_load() touches
+                   any of it. */
+                ArgList av, ev;
+                {
+                    uint64_t used = 0;
+                    int64_t ae = arglist_copy(&av, a2, &used);
+                    if (ae < 0) return (uint64_t)ae;
+                    ae = arglist_copy(&ev, a3, &used);
+                    if (ae < 0) { arglist_free(&av); return (uint64_t)ae; }
+                }
 
                 /* execve() replaces the address space in place -- the old
                    image's VMAs (segments, stack, any mmap'd regions) no
@@ -5349,15 +5475,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    interpreter [arg] script args... (up to 4 levels, as Linux) */
                 for (int level = 0;; level++) {
                     VfsFile *probe = vfs_open(kernel_path);
-                    unsigned char ident[128];
+                    unsigned char ident[256];
                     int got = probe ? vfs_read(probe, ident, sizeof(ident) - 1) : -1;
                     if (probe) vfs_close(probe);
                     int64_t err = 0;
                     if (got < 0) err = -2;                                            /* -ENOENT */
                     else if (got >= 20 && ident[0] == 0x7F && ident[1] == 'E' && ident[2] == 'L' && ident[3] == 'F') {
                         if (ident[4] != 2 /* ELFCLASS64 */ || ident[18] != 62 /* EM_X86_64 */) err = -8;
-                    } else if (got >= 3 && ident[0] == '#' && ident[1] == '!' && level < 4 &&
-                               (!have_argv_e || argc_e + 2 < MAX_SPAWN_ARGV)) {
+                    } else if (got >= 3 && ident[0] == '#' && ident[1] == '!' && level < 4) {
                         /* interpreter and its one optional argument */
                         ident[got] = 0;
                         int i = 2, b0, b1, a0 = -1, a1e = -1;
@@ -5380,7 +5505,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             uint64_t pl = 0;
                             while (kernel_path[pl]) pl++;
                             char *spath = kmalloc(pl + 1);
-                            if (!interp || (a0 >= 0 && !iarg) || !spath) {
+                            if (!av.s) {              /* (no argv given) */
+                                av.s = (char **)kmalloc(64 * sizeof(char *));
+                                if (av.s) { av.s[0] = NULL; av.cap = 64; }
+                            }
+                            if (!interp || (a0 >= 0 && !iarg) || !spath || !av.s) {
                                 if (interp) kfree(interp);
                                 if (iarg) kfree(iarg);
                                 if (spath) kfree(spath);
@@ -5390,26 +5519,23 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                                 if (iarg) { memcpy(iarg, ident + a0, (uint64_t)(a1e - a0)); iarg[a1e - a0] = 0; }
                                 memcpy(spath, kernel_path, pl + 1);
                                 int extra = iarg ? 2 : 1;
-                                int oldc = have_argv_e ? argc_e : 0;
                                 /* argv[0] goes (replaced by interp); the rest shifts */
-                                if (oldc > 0) kfree(argv_bufs_e[0]);
-                                int rest = oldc > 0 ? oldc - 1 : 0;
-                                for (int k = rest; k >= 1; k--) argv_bufs_e[k + extra] = argv_bufs_e[k];
-                                argv_bufs_e[0] = interp;
-                                if (iarg) argv_bufs_e[1] = iarg;
-                                argv_bufs_e[extra] = spath;
-                                argc_e = extra + 1 + rest;
-                                for (int k = 0; k < argc_e; k++) kargv_e[k] = argv_bufs_e[k];
-                                kargv_e[argc_e] = NULL;
-                                have_argv_e = true;
+                                if (av.n > 0) kfree(av.s[0]);
+                                int rest = av.n > 0 ? av.n - 1 : 0;
+                                for (int k = rest; k >= 1; k--) av.s[k + extra] = av.s[k];
+                                av.s[0] = interp;
+                                if (iarg) av.s[1] = iarg;
+                                av.s[extra] = spath;
+                                av.n = extra + 1 + rest;
+                                av.s[av.n] = NULL;
                                 str_copy(kernel_path, interp);
                                 continue;
                             }
                         }
                     } else err = -8;                                                  /* -ENOEXEC */
                     if (err) {
-                        for (int k = 0; k < argc_e; k++) kfree(argv_bufs_e[k]);
-                        for (int k = 0; k < envc_e; k++) kfree(envp_bufs_e[k]);
+                        arglist_free(&av);
+                        arglist_free(&ev);
                         return (uint64_t)err;
                     }
                     break;
@@ -5439,6 +5565,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     }
                 }
                 exec_proc->brk_current = exec_proc->brk_start;
+                exec_proc->mmap_wrapped = 0;
                 memset(exec_proc->mmap_next, 0, sizeof(exec_proc->mmap_next));   /* new address space */
 
                 /* Point of no return: drop the WHOLE old user address space
@@ -5452,8 +5579,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     PageTable *own = vmm_new_process_pml4();
                     if (!own) {
                         kmutex_unlock(own_mm);
-                        for (int k = 0; k < argc_e; k++) kfree(argv_bufs_e[k]);
-                        for (int k = 0; k < envc_e; k++) kfree(envp_bufs_e[k]);
+                        arglist_free(&av);
+                        arglist_free(&ev);
                         return (uint64_t)-12; /* -ENOMEM, parent's memory untouched */
                     }
                     exec_proc->mm = own_mm;
@@ -5482,11 +5609,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    would be root too. */
                 exec_proc->exec_setid = !sandbox_exec_ignores_setid(exec_proc) && exec_proc->thread_count <= 1;
                 bool execve_ok = elf_load(kernel_path, &entry_point, &stack_top, pml4,
-                                          have_argv_e ? kargv_e : NULL, have_envp_e ? kenvp_e : NULL, exec_proc);
+                                          (const char **)av.s, (const char **)ev.s, exec_proc);
                 kmutex_unlock(own_mm);
                 exec_proc->exec_setid = false;
-                for (int k = 0; k < argc_e; k++) kfree(argv_bufs_e[k]);
-                for (int k = 0; k < envc_e; k++) kfree(envp_bufs_e[k]);
+                arglist_free(&av);
+                arglist_free(&ev);
                 if (!execve_ok) {
                     /* The old image is gone: nothing to return to. */
                     serial_write_string("SYS_execve: elf_load failed after teardown, exiting\r\n");
@@ -5751,18 +5878,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     return (uint64_t)-14; /* -EFAULT */
                 }
 
-                char *argv_bufs[MAX_SPAWN_ARGV] = {0};
-                const char *kargv[MAX_SPAWN_ARGV + 1];
-                int argc = copy_argv_array_from_user((const char *const *)a2, argv_bufs, kargv, MAX_SPAWN_ARGV);
-                if (argc < 0) { argc = 0; kargv[0] = NULL; }
+                ArgList av, ev;
+                uint64_t used = 0;
+                int64_t ae = arglist_copy(&av, a2, &used);
+                if (ae < 0) { kfree(path_buf); return (uint64_t)ae; }
 
                 /* a3: the environment (NULL: the kernel's default one).
                    415 (SYS_spawn_as) adds a4/a5: the uid and gid of the new
                    process -- root only. What init (services) and the login
                    daemon (sessions) use. 408's callers pass garbage there. */
-                char *envp_bufs[128] = {0};
-                const char *kenvp[129];
-                int envc = a3 ? copy_argv_array_from_user((const char *const *)a3, envp_bufs, kenvp, 128) : -1;
+                ae = arglist_copy(&ev, a3, &used);
+                if (ae < 0) { arglist_free(&av); kfree(path_buf); return (uint64_t)ae; }
                 uint32_t nuid = PROC_UID_INHERIT, ngid = PROC_UID_INHERIT;
                 if (num == 415) {
                     nuid = (uint32_t)a4;
@@ -5775,21 +5901,21 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (copy_from_user(sgroups, (const void *)regs->r9, 4) != 0 || sgroups[0] > 32 ||
                         (sgroups[0] && copy_from_user(sgroups + 1, (const void *)(regs->r9 + 4), sgroups[0] * 4) != 0)) {
                         kfree(path_buf);
-                        for (int k = 0; k < argc; k++) kfree(argv_bufs[k]);
-                        for (int k = 0; k < envc; k++) kfree(envp_bufs[k]);
+                        arglist_free(&av);
+                        arglist_free(&ev);
                         return (uint64_t)-14;
                     }
                 }
-                Process *child = process_spawn_env(path_buf, argc > 0 ? kargv : NULL,
-                                                   envc >= 0 ? kenvp : NULL, nuid, ngid);
+                Process *child = process_spawn_env(path_buf, av.n > 0 ? (const char **)av.s : NULL,
+                                                   (const char **)ev.s, nuid, ngid);
                 if (child && num == 415) {   /* set before it first runs: syscalls run with interrupts off */
                     child->ngroups = sgroups[0];
                     memcpy(child->groups, sgroups + 1, sgroups[0] * 4);
                 }
 
                 kfree(path_buf);
-                for (int k = 0; k < argc; k++) kfree(argv_bufs[k]);
-                for (int k = 0; k < envc; k++) kfree(envp_bufs[k]);
+                arglist_free(&av);
+                arglist_free(&ev);
 
                 if (!child) return (uint64_t)-1;
                 return child->pid;
@@ -6073,6 +6199,13 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     int v = (int)n;
                     return copy_to_user(argp, &v, 4) ? (uint64_t)-14 : 0;
                 }
+                if ((request == 0x541B || request == 0x5411) && fd >= 0 && fd < MAX_OPEN_FILES && is_inet_fd(fd_file(fd_table, (uint64_t)fd))) {
+                    VfsFile *sf = fd_file(fd_table, (uint64_t)fd);
+                    int n = request == 0x5411 || sf->current_cluster == TCP_FD_NOT_CONNECTED ? 0
+                          : sf->node.first_cluster == SOCK_FD_TCP ? (int)tcp_sock_avail((int)sf->current_cluster)
+                          : (int)udp_socket_avail((int)sf->current_cluster);
+                    return copy_to_user(argp, &n, 4) ? (uint64_t)-14 : 0;
+                }
                 /* FIONREAD on inotify: the bytes of events waiting (Qt's
                    QFileSystemWatcher asks first, and reads nothing at 0) */
                 if (request == 0x541B && fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
@@ -6091,6 +6224,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DRM_SYNC_FD) {
                     extern int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp);
                     return (uint64_t)i915_syncfile_ioctl(fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
+                }
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
+                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DRM_PRIME_FD && ((request >> 8) & 0xFF) == 'b') {
+                    extern int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp);
+                    return (uint64_t)i915_dmabuf_ioctl(fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
                 }
                 /* /dev/dsp: OSS ioctls to the HD Audio driver */
                 if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
@@ -6221,6 +6359,23 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 19: // SYS_readv (Linux standard) — scatter read
             {
+                /* up to Linux's 1024 entries: sixty-four at a time */
+                if ((int)a3 > IOV_MAX_LOCAL && (int)a3 <= 1024) {
+                    uint64_t total = 0;
+                    for (int at = 0; at < (int)a3; at += IOV_MAX_LOCAL) {
+                        int n = (int)a3 - at < IOV_MAX_LOCAL ? (int)a3 - at : IOV_MAX_LOCAL;
+                        struct { uint64_t base, len; } part[IOV_MAX_LOCAL];
+                        uint64_t want = 0;
+                        if (copy_from_user(part, (const void *)(a2 + (uint64_t)at * 16), (uint64_t)n * 16) != 0)
+                            return total ? total : (uint64_t)-14;
+                        for (int i = 0; i < n; i++) want += part[i].len;
+                        int64_t r = (int64_t)syscall_dispatcher(19, a1, a2 + (uint64_t)at * 16, (uint64_t)n, 0, 0, regs);
+                        if (r < 0) return total ? total : (uint64_t)r;
+                        total += (uint64_t)r;
+                        if ((uint64_t)r < want) break;
+                    }
+                    return total;
+                }
                 struct iovec { void *iov_base; size_t iov_len; };
                 int iovcnt = (int)a3;
                 if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) return (uint64_t)-22; /* -EINVAL */
@@ -6292,6 +6447,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
 
                 switch (cmd) {
+                    case 1031: /* F_SETPIPE_SZ: one size here, the usual one */
+                    case 1032: /* F_GETPIPE_SZ */
+                        if (!fd_table[fd] || (fd_table[fd]->node.first_cluster != 0xFFFFFFFA &&
+                                              fd_table[fd]->node.first_cluster != 0xFFFFFFFB)) return (uint64_t)-9;
+                        return PIPE_CAP;
                     case 1033: /* F_ADD_SEALS */
                     case 1034: /* F_GET_SEALS */
                         if (fd >= MAX_OPEN_FILES || !fd_table[fd] || fd_table[fd]->node.first_cluster != MEMFD_FD)
@@ -6504,8 +6664,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 }
                 int64_t r = do_wait(wp, (options & 1) /* WNOHANG */, true, &c);
                 if (r > 0) {
-                    if (a2) *(int *)(uintptr_t)a2 = c->wait_status;
-                    if (a4) memset((void *)(uintptr_t)a4, 0, 144); /* no resource accounting */
+                    /* (it slept: another thread may have unmapped them) */
+                    static const uint8_t none[144];               /* no resource accounting */
+                    if (a2 && copy_to_user((void *)(uintptr_t)a2, &c->wait_status, sizeof(int))) return (uint64_t)-14;
+                    if (a4 && copy_to_user((void *)(uintptr_t)a4, none, sizeof none)) return (uint64_t)-14;
                     r = (int64_t)pid_to_ns((uint64_t)r, proc);
                 }
                 return (uint64_t)r;
@@ -6534,7 +6696,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     Process *dummy = NULL;
                     int64_t any = do_wait(pid, true, false, &dummy);
                     if (any < 0) return (uint64_t)any;
-                    if (a3) memset((void *)(uintptr_t)a3, 0, 128);
+                    static const uint8_t zero[128];
+                    if (a3 && copy_to_user((void *)(uintptr_t)a3, zero, sizeof zero)) return (uint64_t)-14;
                     return 0;
                 }
                 Process *c = NULL;
@@ -6542,8 +6705,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                                     !(options & 0x01000000) /* WNOWAIT */, &c);
                 if (r < 0) return (uint64_t)r;
                 if (a3) {
-                    int32_t *si = (int32_t *)(uintptr_t)a3;
-                    memset(si, 0, 128);
+                    int32_t si[32];
+                    memset(si, 0, sizeof si);
                     if (r > 0) {
                         bool killed = (c->wait_status & 0x7F) != 0;
                         si[0] = 17;                                   /* si_signo = SIGCHLD */
@@ -6553,8 +6716,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         si[6] = killed ? (c->wait_status & 0x7F)      /* si_status */
                                        : ((c->wait_status >> 8) & 0xFF);
                     }
+                    if (copy_to_user((void *)(uintptr_t)a3, si, sizeof si)) return (uint64_t)-14;
                 }
-                if (a5) memset((void *)(uintptr_t)a5, 0, 144);
+                static const uint8_t none[144];
+                if (a5 && copy_to_user((void *)(uintptr_t)a5, none, sizeof none)) return (uint64_t)-14;
                 return 0;
             }
 
@@ -7130,6 +7295,18 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 tid = pid_from_ns(tid, proc);
                 if (tgid) tgid = pid_from_ns(tgid, proc);
                 if (!tid || (num == 234 && !tgid)) return (uint64_t)-3; /* -ESRCH */
+                {
+                    Process *tp = NULL;               /* whose thread: may we? (any user could end root's) */
+                    uint64_t tf = tasks_lock();
+                    Thread *t0 = sched_get_thread_list(), *tt = t0;
+                    if (tt) do {
+                        if (tt->id == tid) { tp = tt->proc; break; }
+                        tt = tt->next;
+                    } while (tt != t0);
+                    bool ok = !tp || tp == proc || may_signal(tp);
+                    tasks_unlock(tf);
+                    if (!ok) return (uint64_t)-1;     /* -EPERM */
+                }
                 if (!signal_raise_thread(tid, tgid, sig)) {
                     return (uint64_t)-3; /* -ESRCH */
                 }
@@ -7244,8 +7421,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
             if ((fd_oflags[a1] & 3) == LINUX_O_RDONLY) return (uint64_t)-22;  /* -EINVAL: not open for writing */
             if ((int64_t)a2 < 0) return (uint64_t)-22;
-            if (a2 > 0xFFFFFFFFull) return (uint64_t)-27;                     /* -EFBIG: 32-bit sizes */
-            return vfs_ftruncate(fd_file(fd_table, a1), (uint32_t)a2) == 0 ? 0 : (uint64_t)-22;
+            if (a2 > VFS_MAX_FILE) return (uint64_t)-27;                      /* -EFBIG */
+            return vfs_ftruncate(fd_file(fd_table, a1), a2) == 0 ? 0 : (uint64_t)-22;
 
         case 285: // SYS_fallocate(fd, mode, offset, len)
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
@@ -7396,7 +7573,23 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 uint64_t nw = syscall_dispatcher(9, 0, new_sz, 0x3 /* RW */, 0x22 /* PRIVATE|ANON */,
                                                  (uint64_t)-1, regs);
                 if ((int64_t)nw < 0 || nw == 0) return (uint64_t)-12;
-                memcpy((void *)(uintptr_t)nw, (const void *)(uintptr_t)old, (size_t)old_sz);
+                {
+                    /* through the checked copies: with no page left for the
+                       new place the bare copy stopped the kernel */
+                    uint8_t *kb = (uint8_t *)kmalloc(65536);
+                    uint64_t at = 0;
+                    while (kb && at < old_sz) {
+                        uint64_t n = old_sz - at < 65536 ? old_sz - at : 65536;
+                        if (copy_from_user(kb, (const void *)(uintptr_t)(old + at), n) ||
+                            copy_to_user((void *)(uintptr_t)(nw + at), kb, n)) break;
+                        at += n;
+                    }
+                    if (kb) kfree(kb);
+                    if (at < old_sz) {
+                        syscall_dispatcher(11, nw, new_sz, 0, 0, 0, regs);
+                        return (uint64_t)-12;
+                    }
+                }
                 syscall_dispatcher(11, old, old_sz, 0, 0, 0, regs);
                 return nw;
             }
@@ -7663,7 +7856,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 271: // SYS_ppoll (Linux standard)
             {
                 uint64_t nfds = a2;
-                if (nfds > POLL_MAX_LOCAL) return (uint64_t)-22; /* -EINVAL: also bounds the kernel copy below */
+                if (nfds > MAX_OPEN_FILES) return (uint64_t)-22; /* -EINVAL: also bounds the kernel copy below */
 
                 /* Copy the caller's array into a bounded kernel buffer --
                    do_poll() writes revents into it repeatedly across
@@ -7671,9 +7864,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    that is safe to do directly against a raw user pointer
                    (unmapped, kernel-space, or a COW page mid-syscall). */
                 bool have_fds = (a1 != 0);
-                struct wl_pollfd kfds[POLL_MAX_LOCAL];
+                struct wl_pollfd few[POLL_MAX_LOCAL], *kfds = few, *many = NULL;
+                if (nfds > POLL_MAX_LOCAL) {
+                    kfds = many = (struct wl_pollfd *)kmalloc(nfds * sizeof(struct wl_pollfd));
+                    if (!many) return (uint64_t)-12;
+                }
+#define POLL_FAIL(e) do { if (many) kfree(many); return (uint64_t)(int64_t)(e); } while (0)
                 if (have_fds && nfds > 0 && copy_from_user(kfds, (const void *)a1, nfds * sizeof(struct wl_pollfd)) != 0) {
-                    return (uint64_t)-14; /* -EFAULT */
+                    POLL_FAIL(-14); /* -EFAULT */
                 }
 
                 /* Phase 22d: real timeout instead of the old single-check-
@@ -7689,8 +7887,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     timeout_ms = -1;
                 } else {
                     struct linux_timespec { int64_t tv_sec; int64_t tv_nsec; } tmo;
-                    if (copy_from_user(&tmo, (const void *)a3, sizeof(tmo)) != 0) return (uint64_t)-14;
-                    if (tmo.tv_sec < 0 || tmo.tv_nsec < 0 || tmo.tv_nsec >= 1000000000) return (uint64_t)-22; /* -EINVAL */
+                    if (copy_from_user(&tmo, (const void *)a3, sizeof(tmo)) != 0) POLL_FAIL(-14);
+                    if (tmo.tv_sec < 0 || tmo.tv_nsec < 0 || tmo.tv_nsec >= 1000000000) POLL_FAIL(-22);
                     /* ~292 million years in ms fits int64; beyond that, forever */
                     timeout_ms = (tmo.tv_sec > 9000000000000000LL / 1000) ? -1
                                : tmo.tv_sec * 1000 + (tmo.tv_nsec + 999999) / 1000000; /* round UP */
@@ -7698,13 +7896,15 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 /* ppoll(..., sigmask, size): that mask while it waits */
                 int64_t me = (num == 271 && a4) ? wait_mask_begin(a4, a5) : 0;
-                if (me < 0) return (uint64_t)me;
+                if (me < 0) POLL_FAIL(me);
                 int ready = do_poll(fd_table, have_fds ? kfds : NULL, nfds, timeout_ms);
                 if (me) wait_mask_end(ready);
 
                 if (have_fds && nfds > 0 && copy_to_user((void *)a1, kfds, nfds * sizeof(struct wl_pollfd)) != 0) {
-                    return (uint64_t)-14; /* -EFAULT */
+                    POLL_FAIL(-14); /* -EFAULT */
                 }
+                if (many) kfree(many);
+#undef POLL_FAIL
                 return (uint64_t)ready;
             }
 
@@ -7788,7 +7988,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     int udp_idx = udp_socket_create();
                     if (udp_idx < 0) {
                         kfree(sfile);
-                        return -24; // EMFILE (no free UDP socket slots)
+                        return (uint64_t)(int64_t)udp_idx;
                     }
                     sfile->node.first_cluster = SOCK_FD_UDP;
                     sfile->current_cluster    = (uint32_t)udp_idx;
@@ -7861,7 +8061,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 if (file->node.first_cluster == SOCK_FD_UDP) {
                     if (!have_addr) return -14; // EFAULT
-                    udp_socket_connect((int)file->current_cluster, addr.sin_addr, ntohs(addr.sin_port));
+                    if (addr.sin_family == 0) udp_socket_connect((int)file->current_cluster, 0, 0);   /* AF_UNSPEC: none any more */
+                    else udp_socket_connect((int)file->current_cluster, addr.sin_addr, ntohs(addr.sin_port));
                     return 0;
                 }
 
@@ -7871,18 +8072,25 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 if (!have_addr) return -14; // EFAULT
 
-                int idx = tcp_connect_slot(addr.sin_addr, ntohs(addr.sin_port));
-                if (idx < 0) return -110; // ETIMEDOUT (covers both handshake timeout and RST)
-
-                /* the handshake sleeps: another thread may have closed (and
-                   freed) this fd meanwhile -- don't write through a stale
-                   pointer */
-                if (fd_file(fd_table, (uint64_t)fd) != file) {
-                    tcp_close(tcp_get_connection(idx));
-                    return -9; // EBADF
+                bool wait = !(fd_oflags[fd] & LINUX_O_NONBLOCK);
+                bool fresh = file->current_cluster == TCP_FD_NOT_CONNECTED;
+                if (fresh) {
+                    int idx = tcp_open(addr.sin_addr, ntohs(addr.sin_port));
+                    if (idx < 0) return (uint64_t)(int64_t)idx;
+                    file->current_cluster = (uint32_t)idx;
                 }
-                file->current_cluster = (uint32_t)idx;
-                return 0;
+                /* (a reference of our own: it may sleep, and another thread
+                   may close the fd meanwhile) */
+                int idx = (int)file->current_cluster;
+                tcp_ref(idx);
+                int r = tcp_connect_result(idx, wait);
+                bool failed = r < 0 && r != -4 && r != -106 && r != -114 && r != -115;
+                if (failed && fd_file(fd_table, (uint64_t)fd) == file && file->current_cluster == (uint32_t)idx) {
+                    file->current_cluster = TCP_FD_NOT_CONNECTED;       /* it may try again */
+                    tcp_unref(idx);
+                }
+                tcp_unref(idx);
+                return (uint64_t)(int64_t)r;
             }
 
         case 44: // SYS_sendto(fd, buf, len, flags, dest_addr, addrlen) -- dest_addr is a5
@@ -7920,19 +8128,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bool have_addr = (a5 != 0) && (copy_from_user(&addr, (const void *)a5, sizeof(addr)) == 0);
                     uint32_t dst_ip   = have_addr ? addr.sin_addr : 0;
                     uint16_t dst_port = have_addr ? ntohs(addr.sin_port) : 0;
-                    int n = udp_socket_sendto((int)file->current_cluster, (const void *)a2, (uint32_t)a3, dst_ip, dst_port);
-                    if (n < 0) return (uint64_t)-1;
-                    return (uint64_t)n;
+                    return (uint64_t)inet_send(file, fd_oflags[fd], a2, a3, (uint32_t)a4, dst_ip, dst_port);
                 }
 
-                if (file->node.first_cluster == SOCK_FD_TCP) {
-                    if (file->current_cluster == TCP_FD_NOT_CONNECTED) return -107; // ENOTCONN
-                    TcpConnection *conn = tcp_get_connection((int)file->current_cluster);
-                    if (!conn) return -104; // ECONNRESET
-                    int n = tcp_send(conn, (const void *)a2, (uint32_t)a3);
-                    if (n < 0) return (uint64_t)-1;
-                    return (uint64_t)n;
-                }
+                if (file->node.first_cluster == SOCK_FD_TCP)
+                    return (uint64_t)inet_send(file, fd_oflags[fd], a2, a3, (uint32_t)a4, 0, 0);
                 // Non-TCP/UDP fds: fall back to plain write() semantics
                 return syscall_dispatcher(1, a1, a2, a3, 0, 0, regs);
             }
@@ -7980,11 +8180,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (file->node.first_cluster == SOCK_FD_UDP) {
                     uint32_t from_ip = 0;
                     uint16_t from_port = 0;
-                    if (((fd_oflags[fd] & LINUX_O_NONBLOCK) || (a4 & 0x40 /* MSG_DONTWAIT */)) &&
-                        !udp_socket_readable((int)file->current_cluster))
-                        return (uint64_t)-11; /* -EAGAIN */
-                    int n = udp_socket_recvfrom((int)file->current_cluster, (void *)a2, (uint32_t)a3, &from_ip, &from_port);
-                    if (n < 0) return (uint64_t)-1;
+                    uint32_t full = 0;
+                    int64_t n = inet_recv(file, fd_oflags[fd], a2, a3, (uint32_t)a4, &from_ip, &from_port, &full);
+                    if (n < 0) return (uint64_t)n;
+                    if (a4 & MSGF_TRUNC) n = full;
                     if (a5) {
                         struct linux_sockaddr_in addr;
                         addr.sin_family = 2; // AF_INET
@@ -8000,17 +8199,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     return (uint64_t)n;
                 }
 
-                if (file->node.first_cluster == SOCK_FD_TCP) {
-                    if (file->current_cluster == TCP_FD_NOT_CONNECTED) return -107; // ENOTCONN
-                    TcpConnection *conn = tcp_get_connection((int)file->current_cluster);
-                    if (!conn) return -104; // ECONNRESET
-                    if (((fd_oflags[a1] & LINUX_O_NONBLOCK) || (a4 & 0x40 /* MSG_DONTWAIT */)) &&
-                        !tcp_conn_readable(conn))
-                        return (uint64_t)-11; /* -EAGAIN */
-                    int n = tcp_recv(conn, (void *)a2, (uint32_t)a3);
-                    if (n < 0) return (uint64_t)(int64_t)n;
-                    return (uint64_t)n;
-                }
+                if (file->node.first_cluster == SOCK_FD_TCP)
+                    return (uint64_t)inet_recv(file, fd_oflags[fd], a2, a3, (uint32_t)a4, NULL, NULL, NULL);
                 // Non-TCP/UDP fds: fall back to plain read() semantics
                 return syscall_dispatcher(0, a1, a2, a3, 0, 0, regs);
             }
@@ -8032,7 +8222,36 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (proc->netns && (fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_TCP ||
                                         fd_file(fd_table, (uint64_t)fd)->node.first_cluster == SOCK_FD_UDP))
                         return (uint64_t)-101;   /* -ENETUNREACH */
-                    /* TCP/pipes etc.: no ancillary data here -- gather write */
+                    VfsFile *sf = fd_file(fd_table, (uint64_t)fd);
+                    if (is_inet_fd(sf)) {
+                        struct { uint64_t base, len; } v[IOV_MAX_LOCAL];
+                        if (mh.msg_iovlen && copy_from_user(v, (const void *)mh.msg_iov, mh.msg_iovlen * 16) != 0) return (uint64_t)-14;
+                        if (sf->node.first_cluster == SOCK_FD_TCP) {
+                            int64_t done = 0;
+                            for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+                                if (!v[i].len) continue;
+                                if (!user_check_read(v[i].base, v[i].len)) return done ? (uint64_t)done : (uint64_t)-14;
+                                int64_t r = inet_send(sf, fd_oflags[fd], v[i].base, v[i].len, (uint32_t)a3, 0, 0);
+                                if (r < 0) return done ? (uint64_t)done : (uint64_t)r;
+                                done += r;
+                                if ((uint64_t)r < v[i].len) break;
+                            }
+                            return (uint64_t)done;
+                        }
+                        /* one datagram of all the pieces, to the address given
+                           (each piece was one, and the address was not read) */
+                        uint8_t k[UDP_MAX_PAYLOAD];
+                        uint64_t n = 0;
+                        for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+                            if (v[i].len > sizeof k - n) return (uint64_t)-90;                      /* -EMSGSIZE */
+                            if (v[i].len && copy_from_user(k + n, (const void *)v[i].base, v[i].len) != 0) return (uint64_t)-14;
+                            n += v[i].len;
+                        }
+                        struct linux_sockaddr_in to = { 0 };
+                        if (mh.msg_name && (mh.msg_namelen < sizeof to || copy_from_user(&to, (const void *)mh.msg_name, sizeof to) != 0)) return (uint64_t)-14;
+                        return (uint64_t)(int64_t)udp_socket_sendto((int)sf->current_cluster, k, (uint32_t)n, to.sin_addr, ntohs(to.sin_port));
+                    }
+                    /* pipes etc.: no ancillary data here -- gather write */
                     return syscall_dispatcher(20, a1, mh.msg_iov, mh.msg_iovlen, 0, 0, regs);
                 }
                 /* (a Unix socket was usock_fast()'s: one closed meanwhile) */
@@ -8056,6 +8275,49 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     bool nl = fd_file(fd_table, (uint64_t)fd)->node.first_cluster == NETLINK_FD;
                     bool trunc = false;
                     int64_t n;
+                    VfsFile *rf = fd_file(fd_table, (uint64_t)fd);
+                    if (is_inet_fd(rf)) {
+                        /* the flags honoured (readv() has none: MSG_DONTWAIT
+                           waited, MSG_PEEK took), and the sender said */
+                        struct { uint64_t base, len; } v[IOV_MAX_LOCAL];
+                        if (mh.msg_iovlen && copy_from_user(v, (const void *)mh.msg_iov, mh.msg_iovlen * 16) != 0) return (uint64_t)-14;
+                        for (uint64_t i = 0; i < mh.msg_iovlen; i++)
+                            if (v[i].len && !user_prepare_write(v[i].base, v[i].len)) return (uint64_t)-14;
+                        bool udp = rf->node.first_cluster == SOCK_FD_UDP;
+                        struct linux_sockaddr_in from;
+                        memset(&from, 0, sizeof from);
+                        mh.msg_flags = 0;
+                        if (udp) {
+                            uint8_t k[2048];
+                            uint32_t full = 0; uint16_t port = 0;
+                            n = inet_recv(rf, fd_oflags[fd], (uint64_t)(uintptr_t)k, sizeof k, (uint32_t)a3, &from.sin_addr, &port, &full);
+                            if (n < 0) return (uint64_t)n;
+                            from.sin_family = 2; from.sin_port = htons(port);
+                            uint64_t off = 0;
+                            for (uint64_t i = 0; i < mh.msg_iovlen && off < (uint64_t)n; i++) {
+                                uint64_t c = v[i].len < (uint64_t)n - off ? v[i].len : (uint64_t)n - off;
+                                if (c && copy_to_user((void *)v[i].base, k + off, c) != 0) return (uint64_t)-14;
+                                off += c;
+                            }
+                            if (off < (uint64_t)n) mh.msg_flags = MSGF_TRUNC;
+                            n = (a3 & MSGF_TRUNC) ? (int64_t)full : (int64_t)off;
+                        } else {
+                            n = 0;
+                            for (uint64_t i = 0; i < mh.msg_iovlen; i++) {
+                                if (!v[i].len) continue;
+                                int64_t r = inet_recv(rf, fd_oflags[fd], v[i].base, v[i].len, (uint32_t)a3 | (n ? MSGF_DONTWAIT : 0), NULL, NULL, NULL);
+                                if (r < 0) { if (!n) return (uint64_t)r; break; }
+                                n += r;
+                                if ((uint64_t)r < v[i].len || (a3 & MSGF_PEEK)) break;
+                            }
+                        }
+                        uint32_t have = mh.msg_name && udp ? mh.msg_namelen : 0;
+                        if (have && copy_to_user((void *)mh.msg_name, &from, have < sizeof from ? have : sizeof from) != 0) return (uint64_t)-14;
+                        mh.msg_namelen = have ? sizeof from : 0;
+                        mh.msg_controllen = 0;
+                        if (copy_to_user((void *)a2, &mh, sizeof(mh)) != 0) return (uint64_t)-14;
+                        return (uint64_t)n;
+                    }
                     if (nl) {   /* one datagram into the first buffer, the flags honoured */
                         struct { uint8_t *base; uint64_t len; } v0 = { NULL, 0 };
                         if (mh.msg_iovlen && copy_from_user(&v0, (const void *)mh.msg_iov, sizeof(v0)) != 0) return (uint64_t)-14;
@@ -8110,6 +8372,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (!inet_is_local(addr.sin_addr)) return (uint64_t)-99;   /* -EADDRNOTAVAIL */
                 return (uint64_t)tcp_make_local(fd_file(fd_table, a1), ntohs(addr.sin_port));
             }
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP) {
+                struct linux_sockaddr_in addr;
+                if (!a2 || copy_from_user(&addr, (const void *)a2, sizeof(addr)) != 0) return (uint64_t)-14;
+                return (uint64_t)(int64_t)udp_socket_bind((int)fd_file(fd_table, a1)->current_cluster, ntohs(addr.sin_port),
+                                                          (fd_file(fd_table, a1)->flags & VFS_F_REUSE) != 0);
+            }
             return 0; // other sockets: pretend success (unchanged)
 
         case 50: // SYS_listen
@@ -8124,6 +8392,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 48: // SYS_shutdown
             if (fd_is_usock(fd_table, a1)) return (uint64_t)usock_shutdown((int)fd_file(fd_table, a1)->current_cluster, (int)a2);
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_TCP) {
+                if (fd_file(fd_table, a1)->current_cluster == TCP_FD_NOT_CONNECTED) return (uint64_t)-107;   /* -ENOTCONN */
+                return (uint64_t)(int64_t)tcp_sock_shutdown((int)fd_file(fd_table, a1)->current_cluster, (int)a2);
+            }
             return 0;
 
         case 54: // SYS_setsockopt
@@ -8132,6 +8404,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 int on = 0;
                 if (!a4 || a5 < sizeof(int) || copy_from_user(&on, (const void *)a4, sizeof(int)) != 0) return (uint64_t)-14;
                 return (uint64_t)usock_set_passcred((int)fd_file(fd_table, a1)->current_cluster, on != 0);
+            }
+            /* SO_REUSEADDR, SO_REUSEPORT: a UDP port may be shared (mDNS's 5353) */
+            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == SOCK_FD_UDP &&
+                (int)a2 == SOL_SOCKET_LVL && ((int)a3 == 2 || (int)a3 == 15)) {
+                int on = 0;
+                if (!a4 || a5 < sizeof(int) || copy_from_user(&on, (const void *)a4, sizeof(int)) != 0) return (uint64_t)-14;
+                if (on) fd_file(fd_table, a1)->flags |= VFS_F_REUSE; else fd_file(fd_table, a1)->flags &= ~VFS_F_REUSE;
+                return 0;
             }
             return 0; // accepted and ignored (buffer sizes, ...)
 
@@ -8189,6 +8469,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if ((int)a2 == SOL_SOCKET_LVL) {
                     switch ((int)a3) {
                         case 3:  iv = tcp ? 1 : 2; break;          /* SO_TYPE: STREAM / DGRAM */
+                        case 4:                                    /* SO_ERROR: how connect() went */
+                            if (tcp && fd_file(fd_table, a1)->current_cluster != TCP_FD_NOT_CONNECTED)
+                                iv = tcp_sock_error((int)fd_file(fd_table, a1)->current_cluster);
+                            break;
                         case 7:
                         case 8:  iv = 208 * 1024; break;           /* SO_SNDBUF, SO_RCVBUF */
                         case 38: iv = tcp ? 6 : 17; break;         /* SO_PROTOCOL */
@@ -8245,16 +8529,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         port = udp_socket_local_port(idx);
                     }
                 } else {
-                    TcpConnection *conn = f->current_cluster == TCP_FD_NOT_CONNECTED
-                                        ? NULL : tcp_get_connection((int)f->current_cluster);
-                    if (num == 52) {
-                        if (!conn) return (uint64_t)-107;                /* -ENOTCONN */
-                        ip = conn->remote_ip;
-                        port = conn->remote_port;
-                    } else if (conn) {
-                        ip = conn->local_ip;
-                        port = conn->local_port;
-                    }
+                    bool ok = f->current_cluster != TCP_FD_NOT_CONNECTED &&
+                              tcp_sock_name((int)f->current_cluster, num == 52, &ip, &port);
+                    if (num == 52 && !ok) return (uint64_t)-107;         /* -ENOTCONN */
                 }
                 struct linux_sockaddr_in sa;
                 memset(&sa, 0, sizeof(sa));
@@ -8313,7 +8590,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 efile->current_cluster = (uint32_t)slot;
                 ni->refs = 1;
                 ni->idx = (uint32_t)slot;
-                ni->num_watches = 0;
+                ni->num_watches = ni->cap_watches = 0;
+                ni->watches = NULL;
                 epoll_instances[slot] = ni;
                 fd_table[fd] = efile;
                 fd_set_open_flags(fd_flags, fd_oflags, fd, (num == 291 && (a1 & 02000000)) ? 02000000 : 0);
@@ -8342,6 +8620,15 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (op == EPOLL_CTL_ADD) {
                     if (at >= 0) return (uint64_t)-17;     /* -EEXIST */
                     if (inst->num_watches >= MAX_EPOLL_WATCHES) return (uint64_t)-28; /* -ENOSPC */
+                    if (inst->num_watches >= inst->cap_watches) {
+                        int cap = inst->cap_watches ? inst->cap_watches * 2 : 16;
+                        struct EpollWatch *nw = kmalloc((uint64_t)cap * sizeof *nw);
+                        if (!nw) return (uint64_t)-12;
+                        if (inst->num_watches) memcpy(nw, inst->watches, (uint64_t)inst->num_watches * sizeof *nw);
+                        if (inst->watches) kfree(inst->watches);
+                        inst->watches = nw;
+                        inst->cap_watches = cap;
+                    }
                     inst->watches[inst->num_watches].target_fd = fd;
                     inst->watches[inst->num_watches].target_file = fd_table[fd];
                     inst->watches[inst->num_watches].ev = event;

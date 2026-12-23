@@ -15,6 +15,7 @@
 #include <wynland/types.h>
 #include <wynland/tcp.h>
 #include <wynland/udpsock.h>
+#include <wynland/spinlock.h>
 
 /* ============================================================
  * External helpers (provided by the kernel elsewhere)
@@ -32,7 +33,6 @@ static uint8_t  our_mac[ETH_ALEN];
 static uint32_t our_ip;
 static uint32_t our_netmask;
 static uint32_t our_gateway;
-static uint32_t arp_pending_ip;   /* the address net_arp_resolve() asked about */
 static uint32_t our_dns;
 
 static ArpEntry arp_cache[ARP_CACHE_SIZE];
@@ -55,12 +55,14 @@ static uint16_t ip_id_counter;
 
 static uint32_t dhcp_offered_ip;
 static uint32_t dhcp_server_id;
+static uint32_t g_lease_s;                  /* the lease, s */
 
 /* ============================================================
  * Forward declarations of internal handlers
  * ============================================================ */
 
 static void handle_arp(const uint8_t *data, uint32_t len);
+static void arp_forget(void);
 static void handle_ipv4(const uint8_t *data, uint32_t len, const uint8_t *eth_frame);
 static void handle_icmp(const uint8_t *data, uint32_t len, const Ipv4Header *ip_hdr);
 static void handle_udp(const uint8_t *data, uint32_t len, const Ipv4Header *ip_hdr);
@@ -162,8 +164,19 @@ extern bool iwx_net_send(const void *data, uint32_t len);
 extern int  iwx_net_receive(void *buf, uint32_t max);
 extern void iwx_net_get_mac(uint8_t *mac);
 
+/* boot.cfg "netloss=N": every Nth frame, each way, is lost (tests/nettest.c
+   on a bad link) */
+static uint32_t g_loss;
+void net_set_loss(uint32_t n) { g_loss = n; }
+static bool lost(void)
+{
+    static uint32_t k;
+    return g_loss && __atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) % g_loss == 0;
+}
+
 static bool nic_send(const void *data, uint32_t len)
 {
+    if (lost()) return true;
     if (g_virtio_nic) return virtio_net_send(data, len);
     if (rge_net_ready()) return rge_net_send(data, len);
     if (usb_net_ready()) return usb_net_send(data, len);
@@ -203,7 +216,8 @@ void net_link_down(void)
 {
     network_up = false;
     our_ip = our_netmask = our_gateway = our_dns = 0;
-    memset(arp_cache, 0, sizeof(arp_cache));
+    g_lease_s = 0;
+    arp_forget();
 }
 
 bool net_init(void)
@@ -263,9 +277,9 @@ void net_poll(void)
         if (received <= 0)
             break;
         any = true;
-        net_process_packet(rx_buf, (uint32_t)received);
+        if (!lost()) net_process_packet(rx_buf, (uint32_t)received);
     }
-    if (any) tcp_poll_done();
+    tcp_poll_done(any);
     __sync_lock_release(&in_poll);
 }
 
@@ -318,10 +332,123 @@ void net_process_packet(const void *data, uint32_t len)
  * ARP handling
  * ============================================================ */
 
+/* ---- ARP's memory: the addresses known, those asked for, and the frames
+   that wait for an answer (g_arp_lock; the timer's side and any thread) */
+static Spinlock g_arp_lock = SPINLOCK_INIT("arp");
+static uint32_t g_arp_next;                 /* the entry given up next, when all are taken */
+
+#define ARP_ASKED 32
+static struct { uint32_t ip; uint64_t until; } g_arp_asked[ARP_ASKED];
+static uint32_t g_arp_asked_next;
+
+#define ARP_WAIT 32
+static struct { uint32_t ip; uint32_t len; uint64_t until; uint8_t frame[1514]; } g_arp_wait[ARP_WAIT];
+
+static bool arp_lookup(uint32_t ip, uint8_t *mac, bool *old)
+{
+    bool ok = false;
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    for (uint32_t i = 0; i < ARP_CACHE_SIZE && !ok; i++)
+        if (arp_cache[i].valid && arp_cache[i].ip == ip) {
+            memcpy(mac, arp_cache[i].mac, ETH_ALEN);
+            if (old) *old = net_past(arp_cache[i].fresh);
+            ok = true;
+        }
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+    return ok;
+}
+
+static void arp_store(uint32_t ip, const uint8_t *mac)
+{
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    uint32_t at = ARP_CACHE_SIZE;
+    for (uint32_t i = 0; i < ARP_CACHE_SIZE; i++)
+        if (arp_cache[i].valid && arp_cache[i].ip == ip) at = i;
+    for (uint32_t i = 0; i < ARP_CACHE_SIZE && at == ARP_CACHE_SIZE; i++)
+        if (!arp_cache[i].valid) at = i;
+    while (at == ARP_CACHE_SIZE) {          /* all taken: the next one, never the gateway's */
+        uint32_t i = g_arp_next++ % ARP_CACHE_SIZE;
+        if (arp_cache[i].ip != our_gateway) at = i;
+    }
+    arp_cache[at].ip = ip;
+    memcpy(arp_cache[at].mac, mac, ETH_ALEN);
+    arp_cache[at].fresh = net_deadline_ms(60000);   /* then asked again, and used meanwhile */
+    arp_cache[at].valid = true;
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+}
+
+/* is ip to be asked for now? (once in 500 ms at most) */
+static bool arp_may_ask(uint32_t ip)
+{
+    bool ask = true;
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    for (uint32_t i = 0; i < ARP_ASKED; i++)
+        if (g_arp_asked[i].ip == ip && !net_past(g_arp_asked[i].until)) ask = false;
+    if (ask) {
+        uint32_t i = g_arp_asked_next++ % ARP_ASKED;
+        g_arp_asked[i].ip = ip;
+        g_arp_asked[i].until = net_deadline_ms(500);
+    }
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+    return ask;
+}
+static bool arp_answered(uint32_t ip)
+{
+    bool asked = false;
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    for (uint32_t i = 0; i < ARP_ASKED; i++)
+        if (ip && g_arp_asked[i].ip == ip) {
+            if (!net_past(g_arp_asked[i].until + 2500000000ull)) asked = true;   /* (3 s to answer) */
+            g_arp_asked[i].ip = 0;
+        }
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+    return asked;
+}
+
+/* a frame whose receiver is being asked for (the oldest gives way) */
+static void arp_hold(uint32_t ip, const uint8_t *frame, uint32_t len)
+{
+    if (len > sizeof g_arp_wait[0].frame) return;
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < ARP_WAIT; i++) {
+        if (!g_arp_wait[i].len || net_past(g_arp_wait[i].until)) { at = i; break; }
+        if ((int64_t)(g_arp_wait[i].until - g_arp_wait[at].until) < 0) at = i;
+    }
+    g_arp_wait[at].ip = ip;
+    g_arp_wait[at].len = len;
+    g_arp_wait[at].until = net_deadline_ms(3000);
+    memcpy(g_arp_wait[at].frame, frame, len);
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+}
+static void arp_flush(uint32_t ip, const uint8_t *mac)
+{
+    uint8_t f[1514];
+    for (uint32_t i = 0; i < ARP_WAIT; i++) {
+        uint32_t len = 0;
+        uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+        if (g_arp_wait[i].len && g_arp_wait[i].ip == ip) {
+            if (!net_past(g_arp_wait[i].until)) { len = g_arp_wait[i].len; memcpy(f, g_arp_wait[i].frame, len); }
+            g_arp_wait[i].len = 0;
+        }
+        spin_unlock_irqrestore(&g_arp_lock, fl);
+        if (!len) continue;
+        memcpy(f, mac, ETH_ALEN);
+        nic_send(f, len);
+    }
+}
+static void arp_forget(void)
+{
+    uint64_t fl = spin_lock_irqsave(&g_arp_lock);
+    memset(arp_cache, 0, sizeof(arp_cache));
+    memset(g_arp_asked, 0, sizeof g_arp_asked);
+    for (uint32_t i = 0; i < ARP_WAIT; i++) g_arp_wait[i].len = 0;
+    spin_unlock_irqrestore(&g_arp_lock, fl);
+}
+
 static void handle_arp(const uint8_t *data, uint32_t len)
 {
     const ArpHeader *arp;
-    uint32_t i;
 
     if (len < sizeof(ArpHeader))
         return;
@@ -360,34 +487,10 @@ static void handle_arp(const uint8_t *data, uint32_t len)
             return;
         if (arp->target_ip != our_ip) return;
         if (our_netmask && (arp->sender_ip & our_netmask) != (our_ip & our_netmask)) return;
-        bool asked = arp_pending_ip && arp->sender_ip == arp_pending_ip;
-        bool known = false;
-        for (i = 0; i < ARP_CACHE_SIZE; i++)
-            if (arp_cache[i].valid && arp_cache[i].ip == arp->sender_ip) known = true;
-        if (!asked && !known) return;
-        if (known && !asked) return;   /* no silent changes to a cached address */
-        if (asked) arp_pending_ip = 0;
-        /* Update ARP cache */
-        /* First check if entry already exists */
-        for (i = 0; i < ARP_CACHE_SIZE; i++) {
-            if (arp_cache[i].valid && arp_cache[i].ip == arp->sender_ip) {
-                memcpy(arp_cache[i].mac, arp->sender_mac, ETH_ALEN);
-                return;
-            }
-        }
-        /* Find empty slot */
-        for (i = 0; i < ARP_CACHE_SIZE; i++) {
-            if (!arp_cache[i].valid) {
-                arp_cache[i].ip    = arp->sender_ip;
-                memcpy(arp_cache[i].mac, arp->sender_mac, ETH_ALEN);
-                arp_cache[i].valid = true;
-                return;
-            }
-        }
-        /* Cache full — overwrite first entry */
-        arp_cache[0].ip    = arp->sender_ip;
-        memcpy(arp_cache[0].mac, arp->sender_mac, ETH_ALEN);
-        arp_cache[0].valid = true;
+        bool asked = arp_answered(arp->sender_ip);
+        if (!asked) return;            /* no news, and no silent changes to a cached address */
+        arp_store(arp->sender_ip, arp->sender_mac);
+        arp_flush(arp->sender_ip, arp->sender_mac);
     }
 }
 
@@ -469,6 +572,7 @@ static void handle_ipv4(const uint8_t *data, uint32_t len,
  * ICMP handling
  * ============================================================ */
 
+static bool net_send_ipv4_later(uint32_t dst_ip, uint8_t protocol, const void *payload, uint32_t len);
 static void handle_icmp(const uint8_t *data, uint32_t len,
                         const Ipv4Header *ip_hdr)
 {
@@ -480,47 +584,17 @@ static void handle_icmp(const uint8_t *data, uint32_t len,
     icmp = (const IcmpHeader *)data;
 
     if (icmp->type == ICMP_TYPE_ECHO_REQUEST && icmp->code == 0) {
-        /* Build echo reply */
-        uint32_t total_ip_len = sizeof(Ipv4Header) + len;
-        uint8_t  reply_buf[ETH_HLEN + sizeof(Ipv4Header) + NET_PKT_BUF];
-        EthHeader  *eth_r;
-        Ipv4Header *ip_r;
-        IcmpHeader *icmp_r;
-        uint8_t dst_mac[ETH_ALEN];
-
-        if (len > NET_PKT_BUF)
-            return;
-
-        /* Resolve destination MAC */
-        if (!net_arp_resolve(ip_hdr->src_ip, dst_mac))
-            return;
-
-        eth_r = (EthHeader *)reply_buf;
-        memcpy(eth_r->dst, dst_mac, ETH_ALEN);
-        memcpy(eth_r->src, our_mac, ETH_ALEN);
-        eth_r->type = htons(ETH_TYPE_IPV4);
-
-        ip_r = (Ipv4Header *)(reply_buf + ETH_HLEN);
-        ip_r->ver_ihl      = 0x45;
-        ip_r->tos           = 0;
-        ip_r->total_length  = htons((uint16_t)total_ip_len);
-        ip_r->id            = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
-        ip_r->flags_frag    = 0;
-        ip_r->ttl           = 64;
-        ip_r->protocol      = IP_PROTO_ICMP;
-        ip_r->checksum      = 0;
-        ip_r->src_ip        = our_ip;
-        ip_r->dst_ip        = ip_hdr->src_ip;
-        ip_r->checksum      = htons(ip_checksum(ip_r, sizeof(Ipv4Header)));
-
-        icmp_r = (IcmpHeader *)(reply_buf + ETH_HLEN + sizeof(Ipv4Header));
-        memcpy(icmp_r, data, len);
+        /* the timer runs this: a sender whose address is not known must not
+           be waited for (a ping from anyone new stopped the machine for 1 s) */
+        uint8_t reply[NET_PKT_BUF];
+        if (len > 1480) return;
+        memcpy(reply, data, len);
+        IcmpHeader *icmp_r = (IcmpHeader *)reply;
         icmp_r->type     = ICMP_TYPE_ECHO_REPLY;
         icmp_r->code     = 0;
         icmp_r->checksum = 0;
         icmp_r->checksum = htons(ip_checksum(icmp_r, len));
-
-        nic_send(reply_buf, ETH_HLEN + total_ip_len);
+        net_send_ipv4_later(ip_hdr->src_ip, IP_PROTO_ICMP, reply, len);
 
     } else if (icmp->type == ICMP_TYPE_ECHO_REPLY) {
         ping_reply_received = true;
@@ -597,8 +671,10 @@ static bool net_send_raw_eth(const uint8_t *dst_mac, const uint8_t *src_mac,
  * IPv4 send helper
  * ============================================================ */
 
-bool net_send_ipv4(uint32_t dst_ip, uint8_t protocol,
-                   const void *payload, uint32_t len)
+static bool arp_known(uint32_t ip, uint8_t *out_mac);
+static uint32_t next_hop(uint32_t ip);
+
+static bool send_ipv4(uint32_t dst_ip, uint8_t protocol, const void *payload, uint32_t len, int wait)
 {
     uint8_t ip_pkt[sizeof(Ipv4Header) + NET_PKT_BUF];
     Ipv4Header *ip_hdr;
@@ -609,7 +685,8 @@ bool net_send_ipv4(uint32_t dst_ip, uint8_t protocol,
         return false;
 
     /* Resolve destination MAC */
-    if (!net_arp_resolve(dst_ip, dst_mac))
+    bool known = wait == 1 ? net_arp_resolve(dst_ip, dst_mac) : arp_known(dst_ip, dst_mac);
+    if (!known && wait != 2)
         return false;
 
     ip_hdr = (Ipv4Header *)ip_pkt;
@@ -627,7 +704,35 @@ bool net_send_ipv4(uint32_t dst_ip, uint8_t protocol,
 
     memcpy(ip_pkt + sizeof(Ipv4Header), payload, len);
 
+    if (!known) {                               /* it goes out with the answer (arp_flush) */
+        uint8_t f[1514];
+        if (ETH_HLEN + total_len > sizeof f) return false;
+        memset(f, 0, ETH_ALEN);
+        memcpy(f + ETH_ALEN, our_mac, ETH_ALEN);
+        f[12] = 0x08; f[13] = 0x00;
+        memcpy(f + ETH_HLEN, ip_pkt, total_len);
+        arp_hold(next_hop(dst_ip), f, ETH_HLEN + total_len);
+        return true;
+    }
     return net_send_raw_eth(dst_mac, our_mac, ETH_TYPE_IPV4, ip_pkt, total_len);
+}
+
+/* waits for the address of the host (or the gateway) if it must: a thread's */
+bool net_send_ipv4(uint32_t dst_ip, uint8_t protocol, const void *payload, uint32_t len)
+{
+    return send_ipv4(dst_ip, protocol, payload, len, 1);
+}
+/* never waits: false when the address is not known yet (it is asked for) or
+   the card is full. TCP's, whose timer sends again. */
+bool net_send_ipv4_now(uint32_t dst_ip, uint8_t protocol, const void *payload, uint32_t len)
+{
+    return send_ipv4(dst_ip, protocol, payload, len, 0);
+}
+
+/* never waits: with the address not known yet the packet is kept until it is */
+static bool net_send_ipv4_later(uint32_t dst_ip, uint8_t protocol, const void *payload, uint32_t len)
+{
+    return send_ipv4(dst_ip, protocol, payload, len, 2);
 }
 
 /* ============================================================
@@ -652,45 +757,41 @@ bool net_send_udp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
 
     memcpy(udp_pkt + sizeof(UdpHeader), data, len);
 
-    return net_send_ipv4(dst_ip, IP_PROTO_UDP, udp_pkt, udp_total);
+    return net_send_ipv4_later(dst_ip, IP_PROTO_UDP, udp_pkt, udp_total);
 }
 
 /* ============================================================
  * ARP resolution
  * ============================================================ */
 
-bool net_arp_resolve(uint32_t ip, uint8_t *out_mac)
+/* the MAC for ip (the gateway's, for another subnet) when it is known;
+   else it is asked for */
+static uint32_t next_hop(uint32_t ip)
 {
-    uint32_t i;
-    uint32_t target_ip;
+    return (ip & our_netmask) != (our_ip & our_netmask) ? our_gateway : ip;
+}
+static bool ip_is_bcast(uint32_t ip)
+{
+    return ip == 0xFFFFFFFFu || (our_netmask && ip == ((our_ip & our_netmask) | ~our_netmask));
+}
+
+static bool arp_known(uint32_t ip, uint8_t *out_mac)
+{
+    if (ip_is_bcast(ip)) { memset(out_mac, 0xFF, ETH_ALEN); return true; }
+    if ((ip & 0xF0) == 0xE0) {                  /* multicast: the group's own MAC */
+        const uint8_t *b = (const uint8_t *)&ip;
+        out_mac[0] = 0x01; out_mac[1] = 0x00; out_mac[2] = 0x5E;
+        out_mac[3] = b[1] & 0x7F; out_mac[4] = b[2]; out_mac[5] = b[3];
+        return true;
+    }
+    uint32_t target_ip = next_hop(ip);
+    bool old = false, known = arp_lookup(target_ip, out_mac, &old);
+    if (known && !old) return true;
+    if (!target_ip || !arp_may_ask(target_ip)) return known;
+
     uint8_t broadcast_mac[ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     uint8_t arp_pkt[sizeof(ArpHeader)];
-    ArpHeader *arp;
-
-    /* Check ARP cache first */
-    for (i = 0; i < ARP_CACHE_SIZE; i++) {
-        if (arp_cache[i].valid && arp_cache[i].ip == ip) {
-            memcpy(out_mac, arp_cache[i].mac, ETH_ALEN);
-            return true;
-        }
-    }
-
-    /* Determine actual target: if different subnet, resolve gateway */
-    if ((ip & our_netmask) != (our_ip & our_netmask)) {
-        target_ip = our_gateway;
-        /* Check cache for gateway too */
-        for (i = 0; i < ARP_CACHE_SIZE; i++) {
-            if (arp_cache[i].valid && arp_cache[i].ip == target_ip) {
-                memcpy(out_mac, arp_cache[i].mac, ETH_ALEN);
-                return true;
-            }
-        }
-    } else {
-        target_ip = ip;
-    }
-
-    /* Build ARP request */
-    arp = (ArpHeader *)arp_pkt;
+    ArpHeader *arp = (ArpHeader *)arp_pkt;
     arp->hw_type    = htons(1);
     arp->proto_type = htons(ETH_TYPE_IPV4);
     arp->hw_len     = ETH_ALEN;
@@ -700,29 +801,21 @@ bool net_arp_resolve(uint32_t ip, uint8_t *out_mac)
     arp->sender_ip  = our_ip;
     memset(arp->target_mac, 0, ETH_ALEN);
     arp->target_ip  = target_ip;
-    arp_pending_ip  = target_ip;
-
     net_send_raw_eth(broadcast_mac, our_mac, ETH_TYPE_ARP,
                      arp_pkt, sizeof(ArpHeader));
+    return known;
+}
 
-    /* Poll for reply */
+/* waits for the answer: a thread's, never the timer's */
+bool net_arp_resolve(uint32_t ip, uint8_t *out_mac)
+{
+    if (arp_known(ip, out_mac)) return true;
     uint64_t arp_deadline = net_deadline_ms(1000);
-    for (i = 0; !net_past(arp_deadline); i++) {
+    while (!net_past(arp_deadline)) {
         net_wait_tick();
         net_poll();
-
-        /* Check if the target appeared in the cache */
-        {
-            uint32_t j;
-            for (j = 0; j < ARP_CACHE_SIZE; j++) {
-                if (arp_cache[j].valid && arp_cache[j].ip == target_ip) {
-                    memcpy(out_mac, arp_cache[j].mac, ETH_ALEN);
-                    return true;
-                }
-            }
-        }
+        if (arp_known(ip, out_mac)) return true;    /* (asks again after 500 ms) */
     }
-
     return false;
 }
 
@@ -730,275 +823,186 @@ bool net_arp_resolve(uint32_t ip, uint8_t *out_mac)
  * DHCP flow
  * ============================================================ */
 
+/* The answer waited for: DHCP_OFFER, DHCP_ACK, or 0 -- then every DHCP
+   packet is somebody else's. Broadcast answers to other machines used to
+   be taken for ours, and their address, gateway and DNS became ours. */
+static volatile uint8_t g_dhcp_want;
+static volatile bool g_dhcp_nak;
+static uint32_t g_dhcp_xid;
+
+static bool same_mac(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < ETH_ALEN; i++) if (a[i] != b[i]) return false;
+    return true;
+}
+
 static void handle_dhcp(const uint8_t *data, uint32_t len)
 {
-    const DhcpHeader *dhcp;
-    const uint8_t *opts;
-    uint32_t opts_len;
-    uint8_t msg_type = 0;
-
-    if (len < sizeof(DhcpHeader))
+    if (len < sizeof(DhcpHeader)) return;
+    const DhcpHeader *dhcp = (const DhcpHeader *)data;
+    if (!g_dhcp_want || dhcp->op != 2 || dhcp->xid != g_dhcp_xid ||
+        !same_mac(dhcp->chaddr, our_mac))
         return;
 
-    dhcp = (const DhcpHeader *)data;
-
-    /* Only process replies */
-    if (dhcp->op != 2)
-        return;
-
-    /* Parse options after magic cookie */
-    opts     = data + sizeof(DhcpHeader);
-    opts_len = len  - sizeof(DhcpHeader);
-
-    {
-        uint32_t offset = 0;
-        while (offset < opts_len) {
-            uint8_t code = opts[offset];
-            uint8_t opt_len;
-
-            if (code == DHCP_OPT_END)
-                break;
-            if (code == 0) {  /* Pad */
-                offset++;
-                continue;
-            }
-
-            if (offset + 1 >= opts_len)
-                break;
-            opt_len = opts[offset + 1];
-            if (offset + 2 + opt_len > opts_len)
-                break;
-
-            switch (code) {
-            case DHCP_OPT_MSGTYPE:
-                if (opt_len >= 1)
-                    msg_type = opts[offset + 2];
-                break;
-            case DHCP_OPT_SUBNET:
-                if (opt_len >= 4)
-                    memcpy(&our_netmask, &opts[offset + 2], 4);
-                break;
-            case DHCP_OPT_ROUTER:
-                if (opt_len >= 4)
-                    memcpy(&our_gateway, &opts[offset + 2], 4);
-                break;
-            case DHCP_OPT_DNS:
-                if (opt_len >= 4)
-                    memcpy(&our_dns, &opts[offset + 2], 4);
-                break;
-            case DHCP_OPT_SERVERID:
-                if (opt_len >= 4)
-                    memcpy(&dhcp_server_id, &opts[offset + 2], 4);
-                break;
-            default:
-                break;
-            }
-
-            offset += 2 + opt_len;
-        }
+    const uint8_t *opts = data + sizeof(DhcpHeader);
+    uint32_t opts_len = len - sizeof(DhcpHeader), offset = 0;
+    uint8_t type = 0;
+    uint32_t mask = 0, gw = 0, dns = 0, server = 0, lease = 0;
+    while (offset < opts_len) {
+        uint8_t code = opts[offset];
+        if (code == DHCP_OPT_END) break;
+        if (code == 0) { offset++; continue; }              /* pad */
+        if (offset + 1 >= opts_len) break;
+        uint8_t n = opts[offset + 1];
+        const uint8_t *v = &opts[offset + 2];
+        if (offset + 2 + n > opts_len) break;
+        if (code == DHCP_OPT_MSGTYPE && n >= 1) type = v[0];
+        else if (code == DHCP_OPT_SUBNET && n >= 4) memcpy(&mask, v, 4);
+        else if (code == DHCP_OPT_ROUTER && n >= 4) memcpy(&gw, v, 4);
+        else if (code == DHCP_OPT_DNS && n >= 4) memcpy(&dns, v, 4);
+        else if (code == DHCP_OPT_SERVERID && n >= 4) memcpy(&server, v, 4);
+        else if (code == 51 && n >= 4)                      /* the lease's time, s */
+            lease = (uint32_t)v[0] << 24 | (uint32_t)v[1] << 16 | (uint32_t)v[2] << 8 | v[3];
+        offset += 2 + n;
     }
 
-    if (msg_type == DHCP_OFFER) {
+    if (type == DHCP_OFFER && g_dhcp_want == DHCP_OFFER && dhcp->yiaddr) {
         dhcp_offered_ip = dhcp->yiaddr;
+        dhcp_server_id = server;
+        g_dhcp_want = 0;
         dhcp_offer_received = true;
         serial_write_string("[DHCP] Offer received\n");
-
-    } else if (msg_type == DHCP_ACK) {
+    } else if (type == DHCP_ACK && g_dhcp_want == DHCP_ACK && dhcp->yiaddr) {
+        if (dhcp->yiaddr != our_ip) { extern void tcp_addr_changed(uint32_t ip); tcp_addr_changed(dhcp->yiaddr); }
         our_ip = dhcp->yiaddr;
-        /* netmask, gateway, dns already parsed from options */
-        dhcp_ack_received = true;
+        our_netmask = mask;
+        our_gateway = gw;
+        our_dns = dns ? dns : gw;
+        g_lease_s = lease ? lease : 0xFFFFFFFFu;
+        g_dhcp_want = 0;
         network_up = true;
+        dhcp_ack_received = true;
         serial_write_string("[DHCP] ACK received — network up\n");
+    } else if (type == 6 && g_dhcp_want == DHCP_ACK) {      /* NAK */
+        g_dhcp_want = 0;
+        g_dhcp_nak = true;
+        serial_write_string("[DHCP] the server refused the address\n");
     }
 }
 
-bool net_dhcp_request(void)
+/* one message out, by hand: there may be no address yet. from: 0, or our
+   address (a renewal: ciaddr says it, no other option) */
+static void dhcp_send(uint8_t type, uint32_t from)
 {
-    /*
-     * We build DHCP frames manually because we have no IP yet —
-     * can't use net_send_udp (which calls net_send_ipv4 / ARP resolve).
-     */
-    uint8_t frame[ETH_HLEN + sizeof(Ipv4Header) + sizeof(UdpHeader) +
-                  sizeof(DhcpHeader) + 64];
-    EthHeader  *eth;
-    Ipv4Header *ip;
-    UdpHeader  *udp;
-    DhcpHeader *dhcp;
-    uint8_t    *opts;
-    uint32_t    frame_len;
-    uint32_t    dhcp_len;
-    uint32_t    udp_len;
-    uint32_t    ip_total;
-    uint32_t    opt_offset;
-    uint32_t    i;
-
-    /* ---- DHCPDISCOVER ---- */
-
+    uint8_t frame[ETH_HLEN + sizeof(Ipv4Header) + sizeof(UdpHeader) + sizeof(DhcpHeader) + 64];
     memset(frame, 0, sizeof(frame));
 
-    eth = (EthHeader *)frame;
-    memset(eth->dst, 0xFF, ETH_ALEN);   /* broadcast */
-    memcpy(eth->src, our_mac, ETH_ALEN);
-    eth->type = htons(ETH_TYPE_IPV4);
-
-    dhcp = (DhcpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header) + sizeof(UdpHeader));
-    dhcp->op           = 1;   /* BOOTREQUEST */
-    dhcp->htype        = 1;   /* Ethernet */
-    dhcp->hlen         = 6;
-    dhcp->hops         = 0;
-    dhcp->xid          = htonl(0x12345678);
-    dhcp->secs         = 0;
-    dhcp->flags        = htons(0x8000);  /* Broadcast flag */
-    dhcp->ciaddr       = 0;
-    dhcp->yiaddr       = 0;
-    dhcp->siaddr       = 0;
-    dhcp->giaddr       = 0;
-    memcpy(dhcp->chaddr, our_mac, ETH_ALEN);
-    dhcp->magic_cookie = htonl(0x63825363);
-
-    opts = (uint8_t *)(dhcp) + sizeof(DhcpHeader);
-    opt_offset = 0;
-
-    /* Option 53: DHCP Message Type = DISCOVER (1) */
-    opts[opt_offset++] = DHCP_OPT_MSGTYPE;
-    opts[opt_offset++] = 1;
-    opts[opt_offset++] = DHCP_DISCOVER;
-
-    /* Option 255: End */
-    opts[opt_offset++] = DHCP_OPT_END;
-
-    dhcp_len  = sizeof(DhcpHeader) + opt_offset;
-    udp_len   = sizeof(UdpHeader) + dhcp_len;
-    ip_total  = sizeof(Ipv4Header) + udp_len;
-    frame_len = ETH_HLEN + ip_total;
-
-    udp = (UdpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header));
-    udp->src_port = htons(DHCP_CLIENT_PORT);
-    udp->dst_port = htons(DHCP_SERVER_PORT);
-    udp->length   = htons((uint16_t)udp_len);
-    udp->checksum = 0;
-
-    ip = (Ipv4Header *)(frame + ETH_HLEN);
-    ip->ver_ihl     = 0x45;
-    ip->tos          = 0;
-    ip->total_length = htons((uint16_t)ip_total);
-    ip->id           = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
-    ip->flags_frag   = 0;
-    ip->ttl          = 64;
-    ip->protocol     = IP_PROTO_UDP;
-    ip->checksum     = 0;
-    ip->src_ip       = 0;
-    ip->dst_ip       = 0xFFFFFFFF;
-    ip->checksum     = htons(ip_checksum(ip, sizeof(Ipv4Header)));
-
-    dhcp_offer_received = false;
-    dhcp_ack_received   = false;
-
-    serial_write_string("[DHCP] Sending DISCOVER\n");
-    nic_send(frame, frame_len);
-
-    /* Poll for DHCPOFFER */
-    uint64_t offer_deadline = net_deadline_ms(3000);
-    for (i = 0; !net_past(offer_deadline); i++) {
-        net_wait_tick();
-        net_poll();
-        if (dhcp_offer_received)
-            break;
-    }
-    if (!dhcp_offer_received) {
-        serial_write_string("[DHCP] No OFFER received — timeout\n");
-        return false;
-    }
-
-    /* ---- DHCPREQUEST ---- */
-
-    memset(frame, 0, sizeof(frame));
-
-    eth = (EthHeader *)frame;
+    EthHeader *eth = (EthHeader *)frame;
     memset(eth->dst, 0xFF, ETH_ALEN);
     memcpy(eth->src, our_mac, ETH_ALEN);
     eth->type = htons(ETH_TYPE_IPV4);
 
-    dhcp = (DhcpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header) + sizeof(UdpHeader));
-    dhcp->op           = 1;
-    dhcp->htype        = 1;
+    DhcpHeader *dhcp = (DhcpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header) + sizeof(UdpHeader));
+    dhcp->op           = 1;                 /* BOOTREQUEST */
+    dhcp->htype        = 1;                 /* Ethernet */
     dhcp->hlen         = 6;
-    dhcp->hops         = 0;
-    dhcp->xid          = htonl(0x12345678);
-    dhcp->secs         = 0;
-    dhcp->flags        = htons(0x8000);
-    dhcp->ciaddr       = 0;
-    dhcp->yiaddr       = 0;
-    dhcp->siaddr       = 0;
-    dhcp->giaddr       = 0;
+    dhcp->xid          = g_dhcp_xid;
+    dhcp->flags        = htons(0x8000);     /* answers by broadcast */
+    dhcp->ciaddr       = from;
     memcpy(dhcp->chaddr, our_mac, ETH_ALEN);
     dhcp->magic_cookie = htonl(0x63825363);
 
-    opts = (uint8_t *)(dhcp) + sizeof(DhcpHeader);
-    opt_offset = 0;
+    uint8_t *opts = (uint8_t *)(dhcp) + sizeof(DhcpHeader);
+    uint32_t o = 0;
+    opts[o++] = DHCP_OPT_MSGTYPE;
+    opts[o++] = 1;
+    opts[o++] = type;
+    if (type == DHCP_REQUEST && !from) {
+        opts[o++] = DHCP_OPT_REQIP;
+        opts[o++] = 4;
+        memcpy(&opts[o], &dhcp_offered_ip, 4);
+        o += 4;
+        opts[o++] = DHCP_OPT_SERVERID;
+        opts[o++] = 4;
+        memcpy(&opts[o], &dhcp_server_id, 4);
+        o += 4;
+    }
+    opts[o++] = 55;                         /* what we ask for: mask, router, DNS, lease time */
+    opts[o++] = 4;
+    opts[o++] = 1; opts[o++] = 3; opts[o++] = 6; opts[o++] = 51;
+    opts[o++] = DHCP_OPT_END;
 
-    /* Option 53: DHCP Message Type = REQUEST (3) */
-    opts[opt_offset++] = DHCP_OPT_MSGTYPE;
-    opts[opt_offset++] = 1;
-    opts[opt_offset++] = DHCP_REQUEST;
-
-    /* Option 50: Requested IP */
-    opts[opt_offset++] = DHCP_OPT_REQIP;
-    opts[opt_offset++] = 4;
-    memcpy(&opts[opt_offset], &dhcp_offered_ip, 4);
-    opt_offset += 4;
-
-    /* Option 54: Server Identifier */
-    opts[opt_offset++] = DHCP_OPT_SERVERID;
-    opts[opt_offset++] = 4;
-    memcpy(&opts[opt_offset], &dhcp_server_id, 4);
-    opt_offset += 4;
-
-    /* Option 255: End */
-    opts[opt_offset++] = DHCP_OPT_END;
-
-    dhcp_len  = sizeof(DhcpHeader) + opt_offset;
-    udp_len   = sizeof(UdpHeader) + dhcp_len;
-    ip_total  = sizeof(Ipv4Header) + udp_len;
-    frame_len = ETH_HLEN + ip_total;
-
-    udp = (UdpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header));
+    uint32_t udp_len  = sizeof(UdpHeader) + sizeof(DhcpHeader) + o;
+    uint32_t ip_total = sizeof(Ipv4Header) + udp_len;
+    UdpHeader *udp = (UdpHeader *)(frame + ETH_HLEN + sizeof(Ipv4Header));
     udp->src_port = htons(DHCP_CLIENT_PORT);
     udp->dst_port = htons(DHCP_SERVER_PORT);
     udp->length   = htons((uint16_t)udp_len);
-    udp->checksum = 0;
 
-    ip = (Ipv4Header *)(frame + ETH_HLEN);
-    ip->ver_ihl     = 0x45;
-    ip->tos          = 0;
+    Ipv4Header *ip = (Ipv4Header *)(frame + ETH_HLEN);
+    ip->ver_ihl      = 0x45;
     ip->total_length = htons((uint16_t)ip_total);
     ip->id           = htons(__atomic_fetch_add(&ip_id_counter, 1, __ATOMIC_RELAXED));
-    ip->flags_frag   = 0;
     ip->ttl          = 64;
     ip->protocol     = IP_PROTO_UDP;
-    ip->checksum     = 0;
-    ip->src_ip       = 0;
+    ip->src_ip       = from;
     ip->dst_ip       = 0xFFFFFFFF;
     ip->checksum     = htons(ip_checksum(ip, sizeof(Ipv4Header)));
 
-    serial_write_string("[DHCP] Sending REQUEST\n");
-    nic_send(frame, frame_len);
+    nic_send(frame, ETH_HLEN + ip_total);
+}
 
-    /* Poll for DHCPACK */
-    uint64_t ack_deadline = net_deadline_ms(3000);
-    for (i = 0; !net_past(ack_deadline); i++) {
-        net_wait_tick();
-        net_poll();
-        if (dhcp_ack_received)
-            break;
+/* a message, sent again after 1 and 3 s (one lost frame is nothing on
+   Wi-Fi), until its answer */
+static bool dhcp_ask(uint8_t type, uint32_t from, volatile bool *answer)
+{
+    *answer = false;
+    g_dhcp_nak = false;
+    g_dhcp_want = type == DHCP_DISCOVER ? DHCP_OFFER : DHCP_ACK;
+    static const uint16_t wait_ms[3] = { 1000, 2000, 3000 };
+    for (int t = 0; t < 3; t++) {
+        dhcp_send(type, from);
+        uint64_t until = net_deadline_ms(wait_ms[t]);
+        while (!net_past(until) && !*answer && !g_dhcp_nak) {
+            net_wait_tick();
+            net_poll();
+        }
+        if (*answer) return true;
+        if (g_dhcp_nak) break;
     }
-    if (!dhcp_ack_received) {
+    g_dhcp_want = 0;
+    return false;
+}
+
+bool net_dhcp_request(void)
+{
+    extern void random_bytes(void *buf, uint64_t len);
+    random_bytes(&g_dhcp_xid, 4);
+    serial_write_string("[DHCP] Sending DISCOVER\n");
+    if (!dhcp_ask(DHCP_DISCOVER, 0, &dhcp_offer_received)) {
+        serial_write_string("[DHCP] No OFFER received — timeout\n");
+        return false;
+    }
+    serial_write_string("[DHCP] Sending REQUEST\n");
+    if (!dhcp_ask(DHCP_REQUEST, 0, &dhcp_ack_received)) {
         serial_write_string("[DHCP] No ACK received — timeout\n");
         return false;
     }
-
     serial_write_string("[DHCP] Network configured successfully\n");
     return true;
+}
+
+/* the lease's length in seconds (0xFFFFFFFF: for ever) */
+uint32_t net_dhcp_lease(void) { return g_lease_s; }
+
+/* the same address for another term: 1 yes, 0 no answer, -1 refused */
+int net_dhcp_renew(void)
+{
+    extern void random_bytes(void *buf, uint64_t len);
+    if (!our_ip) return -1;
+    random_bytes(&g_dhcp_xid, 4);
+    if (dhcp_ask(DHCP_REQUEST, our_ip, &dhcp_ack_received)) return 1;
+    return g_dhcp_nak ? -1 : 0;
 }
 
 /* ============================================================

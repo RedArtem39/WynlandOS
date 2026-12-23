@@ -348,7 +348,9 @@ static void exception_handler_main(InterruptRegisters *regs)
                rather than spin re-faulting forever in that case. */
             KMutex *mm = sched_current() && sched_current()->proc ? sched_current()->proc->mm : NULL;
             if (mm) kmutex_lock(mm);
-            bool ok = vmm_resolve_cow_page(pml4, cr2);
+            extern bool mem_wait(void);
+            bool ok;
+            while (!(ok = vmm_resolve_cow_page(pml4, cr2)) && mem_wait()) ;
             if (mm) kmutex_unlock(mm);
             if (ok) return;
         }
@@ -399,7 +401,7 @@ static void exception_handler_main(InterruptRegisters *regs)
         }
         /* the process's handler for the signal this fault means */
         extern bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2);
-        if (signal_deliver_fault(regs, pf_cr2)) return;
+        if (!sched_dying() && signal_deliver_fault(regs, pf_cr2)) return;
     }
 
     /* Check if the exception happened in user mode (Ring 3) */
@@ -536,6 +538,7 @@ static void exception_handler_main(InterruptRegisters *regs)
             else if (regs->int_no == 17) sig = 7;                /* SIGBUS */
             Thread *ct = sched_current();
             if (regs->int_no == 14 && ct && ct->fault_sigbus) sig = 7;   /* a memfd page it could not have */
+            if (sched_dying()) sig = 9;      /* killed while it waited for the page (out of memory) */
             if (ct && ct->proc) {
                 signal_kill_process(ct->proc, sig);
                 sched_schedule();

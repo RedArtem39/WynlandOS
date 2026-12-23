@@ -20,7 +20,7 @@
 
 /* Linux's default soft limit: a desktop shell (Wayland, dmabufs, threads'
    eventfds) with Qt Multimedia (sound streams, their memfds) passes 128 */
-#define MAX_OPEN_FILES 1024
+#define MAX_OPEN_FILES 4096
 #define FD_CLOEXEC 1
 
 /* Phase 2 (sec hardening): private per-process heap slot. PML4 index 176
@@ -66,7 +66,7 @@ typedef struct Process {
        parent's wait, nor a file's read() into user memory. */
     KMutex    *mm;
     KMutex     mm_own;
-    /* The open files, MAX_OPEN_FILES of each: one block of 18 KB, freed when
+    /* The open files, MAX_OPEN_FILES of each: one block of 66 KB, freed when
        the process is torn down -- the struct itself stays (process_files_free();
        after it they are tables with nothing in them, for whoever still looks). */
     VfsFile  **fd_table;
@@ -107,7 +107,8 @@ typedef struct Process {
     /* next free address of each mmap() slot (MMAP_SLOT_*, kernel/syscall.c);
        0 = slot unused yet. Per process: they were global, so every mmap of
        every process ever pushed them up until one slot ran into the next. */
-    uint64_t mmap_next[6];
+    uint64_t mmap_next[7];
+    uint8_t  mmap_wrapped;               /* a bit per slot: past its end once, look for free ranges */
     /* JIT: anonymous memory may be writable and executable at once
        (JavaScriptCore's JIT on Linux wants RWX). Off by default -- W^X --
        on for a program started with WYNLAND_ALLOW_JIT=1 in its

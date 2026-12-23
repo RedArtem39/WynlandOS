@@ -10,6 +10,7 @@
 #include <wynland/heap.h>
 #include <wynland/process.h>
 #include <wynland/sched.h>
+#include <wynland/smp.h>
 #include <wynland/signal.h>
 #include <wynland/usercopy.h>
 #include <wynland/vfs.h>
@@ -270,6 +271,7 @@ static void filter_unref(struct SeccompFilter *f) {
 
 /* strict mode kills with SIGKILL, a filter's KILL action with SIGSYS */
 static void seccomp_kill(Process *p, uint64_t nr, int sig) {
+    bkl_lock();
     char b[24];
     extern void uint_to_str(uint64_t val, char *buf);
     serial_write_string("[seccomp] killed ");
@@ -301,11 +303,15 @@ bool seccomp_filter_syscall(uint64_t nr, const uint64_t a[6], uint64_t ip, uint6
        ERRNO, USER_NOTIF, TRACE, LOG, ALLOW) */
     uint32_t r = RET_ALLOW;
     bool log = false;
-    for (const struct SeccompFilter *f = p->seccomp; f; f = f->prev) {
+    /* Run without the big lock (syscall_lock()): a filter never changes once
+       it is in the list, the list only grows at its head, and it goes with
+       the process, after its last thread. */
+    for (const struct SeccompFilter *f = __atomic_load_n(&p->seccomp, __ATOMIC_ACQUIRE); f; f = f->prev) {
         uint32_t cr = bpf_run(f, &d);
         if ((int32_t)(cr & RET_ACTION_FULL) < (int32_t)(r & RET_ACTION_FULL)) { r = cr; log = f->log; }
     }
     uint32_t action = r & RET_ACTION_FULL, data = r & RET_DATA;
+    if (action != RET_ALLOW && action != RET_ERRNO) bkl_lock();
     switch (action) {
     case RET_ALLOW:
         return false;
@@ -384,8 +390,8 @@ int64_t sandbox_seccomp(uint32_t op, uint32_t flags, uint64_t uargs) {
         nf->refs = 1;
         nf->log = (flags & FLAG_LOG) != 0;
         nf->prev = p->seccomp;           /* the old chain's reference moves into nf */
-        p->seccomp = nf;
-        p->seccomp_mode = 2;
+        __atomic_store_n(&p->seccomp, nf, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->seccomp_mode, 2, __ATOMIC_RELEASE);
         return 0;
     }
     case SECCOMP_GET_ACTION_AVAIL: {

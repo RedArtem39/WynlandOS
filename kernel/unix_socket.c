@@ -92,7 +92,7 @@ typedef struct UMsg {
     uint32_t off;          /* bytes already consumed (stream) */
     uint32_t cap;          /* allocated data capacity */
     uint32_t nfds;
-    VfsFile *fds[USOCK_MAX_MSG_FDS];
+    VfsFile **fds;         /* of their own memory: few messages carry any */
     struct UCred scred;    /* the sender's, when it was sent (SO_PASSCRED) */
     uint16_t src_len;      /* datagram sender's bound name, for recvfrom */
     char     src[USOCK_NAME_MAX];
@@ -158,6 +158,7 @@ static void reap_finish(Reap *r) {
         UMsg *m = r->msgs;
         r->msgs = m->next;
         for (uint32_t i = 0; i < m->nfds; i++) if (m->fds[i]) kfile_close(m->fds[i]);
+        if (m->fds) kfree(m->fds);
         kfree(m);
     }
     while (r->socks) {
@@ -589,6 +590,16 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
     uint64_t total = iov_total_r(iov, iovcnt);
     const struct UCred me = current_cred();
     if (nfds > USOCK_MAX_MSG_FDS) return -EINVAL;
+    VfsFile **fdv = NULL;        /* the descriptors, in memory the message takes over */
+    if (nfds) {
+        fdv = (VfsFile **)kmalloc(nfds * sizeof *fdv);
+        if (!fdv) {
+            bkl_lock();
+            for (uint32_t i = 0; i < nfds; i++) if (fds[i]) kfile_close(fds[i]);
+            return -ENOMEM;
+        }
+        for (uint32_t i = 0; i < nfds; i++) fdv[i] = fds[i];
+    }
 
     uint32_t dl = 0, dscope = SCOPE_NONE;
     if (dest) { dl = norm_name_len(dest, dest_len); dscope = name_scope(dest, dl); }
@@ -615,6 +626,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
         else stage->len = (uint32_t)total;
         if (ret) {
             if (stage) kfree(stage);
+            if (fdv) kfree(fdv);
             if (nfds) { bkl_lock(); for (uint32_t i = 0; i < nfds; i++) if (fds[i]) kfile_close(fds[i]); }
             return ret;
         }
@@ -688,7 +700,8 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
                     m->off = 0;
                     m->scred = me;
                     if (with_fds) {
-                        for (uint32_t i = 0; i < nfds; i++) m->fds[i] = fds[i];
+                        m->fds = fdv;
+                        fdv = NULL;
                         m->nfds = nfds;
                         fds_sent = true;
                     }
@@ -705,7 +718,8 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
                 UMsg *m = stage;
                 stage = NULL;
                 m->scred = me;
-                for (uint32_t i = 0; i < nfds; i++) m->fds[i] = fds[i];
+                m->fds = fdv;
+                fdv = NULL;
                 m->nfds = nfds;
                 fds_sent = true;
                 if (s->bound) { kmemcpy(m->src, s->name, s->name_len); m->src_len = s->name_len; }
@@ -733,6 +747,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
 out_nosock:
     uunlock(f);
     if (stage) kfree(stage);
+    if (fdv) kfree(fdv);
     /* fds the caller handed us are ours now: close any we didn't queue */
     if (!fds_sent) {
         for (uint32_t i = 0; i < nfds && rp.nfds < USOCK_MAX_MSG_FDS; i++) if (fds[i]) rp.fds[rp.nfds++] = fds[i];

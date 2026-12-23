@@ -24,6 +24,7 @@
    (and every copy kfile_get() made of it) is open, so an unlinked file
    stays readable and writable through its fds, as on Linux */
 #define VFS_F_PINNED  0x80000000u
+#define VFS_F_REUSE   0x01000000u  /* a UDP socket: SO_REUSEADDR (its port may be shared) */
 #define VFS_F_ROMNT   0x40000000u  /* opened on a read-only mount: no changes through it */
 #define VFS_F_NBFLIGHT 0x20000000u /* an SCM_RIGHTS copy whose sender had O_NONBLOCK (cleared once installed) */
 /* the sender's access mode (O_RDONLY 0, O_WRONLY 1, O_RDWR 2) + 1, in
@@ -51,7 +52,7 @@
 
 typedef struct {
     char name[MAX_FILENAME];
-    uint32_t size;
+    uint64_t size;
     bool is_dir;
     uint32_t first_cluster; /* real file: ext2 inode number; devices: DEV_* sentinel */
     bool readonly;          /* true iff no write bit at all in the ext2 mode */
@@ -64,11 +65,14 @@ typedef struct {
 /* A file position shared by the fds of one open file (fork, dup, spawn
    inherit it -- one process's write moves the others' position, as on
    Linux). Regular ext2 files only; NULL until first shared. */
-typedef struct VfsPos { uint32_t refs; uint32_t pos; } VfsPos;
+typedef struct VfsPos { uint32_t refs; uint64_t pos; } VfsPos;
+
+/* the biggest file: what an inode's block pointers reach with 4 KB blocks */
+#define VFS_MAX_FILE (4ULL << 40)
 
 typedef struct {
     VfsNode  node;
-    uint32_t offset;
+    uint64_t offset;
     uint32_t current_cluster;        /* unused under ext2 (kept: ABI + syscall.c sentinels) */
     uint32_t current_cluster_offset; /* unused under ext2 */
     uint32_t flags;                  /* VFS_O_* flags */
@@ -88,7 +92,7 @@ typedef struct {
 /* File statistics */
 typedef struct {
     char     name[MAX_FILENAME];
-    uint32_t size;
+    uint64_t size;
     bool     is_dir;
     uint32_t first_cluster; /* consumers pass this on as st_ino */
     uint16_t create_time;   /* FAT-era fields, zeroed under ext2 */
@@ -116,8 +120,8 @@ VfsFile *vfs_open_flags(const char *path, uint32_t flags);
 int      vfs_read(VfsFile *file, void *buf, uint32_t size);
 int      vfs_write(VfsFile *file, const void *buf, uint32_t size);
 void     vfs_close(VfsFile *file);
-int      vfs_seek(VfsFile *file, int32_t offset, int whence);
-uint32_t vfs_tell(VfsFile *file);
+int      vfs_seek(VfsFile *file, int64_t offset, int whence);
+uint64_t vfs_tell(VfsFile *file);
 
 /* Directory operations */
 bool vfs_readdir(const char *path, void (*callback)(VfsNode *node));
@@ -155,7 +159,7 @@ int  vfs_fchmod(VfsFile *file, uint32_t mode);
 /* the mode of a node just made (open O_CREAT, mkdir): the same, told to no one (inotify) */
 bool vfs_chmod_new(const char *path, uint32_t mode);
 int  vfs_fchmod_new(VfsFile *file, uint32_t mode);
-int  vfs_ftruncate(VfsFile *file, uint32_t len);  /* 0 ok, -1 error */   /* same, an open file: -1 not ext2, 0 EPERM, 1 ok */
+int  vfs_ftruncate(VfsFile *file, uint64_t len);  /* 0 ok, -1 error */   /* same, an open file: -1 not ext2, 0 EPERM, 1 ok */
 bool vfs_may_access(const char *path, uint32_t want); /* 4 r, 2 w, 1 x; root always */
 
 /* ---- ext2 mount diagnostics (shell disk_dump etc.) ---- */

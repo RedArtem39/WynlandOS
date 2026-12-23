@@ -26,7 +26,7 @@
 #define ARP_OP_REQUEST  1
 #define ARP_OP_REPLY    2
 
-#define ARP_CACHE_SIZE  16
+#define ARP_CACHE_SIZE  128
 #define NET_PKT_BUF     2048   /* Packet buffer size */
 
 /* ============================================================
@@ -162,6 +162,7 @@ typedef struct {
     uint32_t ip;
     uint8_t  mac[ETH_ALEN];
     bool     valid;
+    uint64_t fresh;     /* until then it is not asked for again */
 } ArpEntry;
 
 /* ============================================================

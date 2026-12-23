@@ -127,6 +127,13 @@ static bool heap_grow(size_t size_needed)
         void *phys = pmm_alloc_page();
         if (!phys) {
             serial_write_string("Heap Error: Out of physical memory during heap_grow!\r\n");
+            /* what it had taken so far goes back: it stayed mapped where the
+               next growth maps anew, and was lost for good */
+            while (i--) {
+                uint64_t va = heap_end_addr + i * PAGE_SIZE, ph = vmm_get_phys(pml4, va);
+                vmm_unmap_page(pml4, va);
+                if (ph) pmm_free_page((void *)(uintptr_t)ph);
+            }
             return false;
         }
         uint64_t virt = heap_end_addr + i * PAGE_SIZE;

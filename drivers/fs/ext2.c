@@ -185,6 +185,13 @@ typedef struct {
 
 _Static_assert(sizeof(Ext2Inode) == 128, "Ext2Inode must be exactly 128 bytes");
 
+/* a file's size: 64 bits, the high half in i_dir_acl (regular files only) */
+static uint64_t isize(const Ext2Inode *inode) {
+    uint64_t hi = (inode->i_mode & 0xF000) == 0x8000 ? inode->i_dir_acl : 0;
+    return hi << 32 | inode->i_size;
+}
+static void isize_set(Ext2Inode *inode, uint64_t size);
+
 /* 8-byte directory entry header; the name bytes follow immediately */
 typedef struct {
     uint32_t inode;
@@ -741,7 +748,7 @@ bool ext2_read_inode(uint32_t inum, Ext2Inode *out) {
 int64_t ext2_inode_size(uint32_t inum) {
     FS_GUARD();
     Ext2Inode inode;
-    return ext2_read_inode(inum, &inode) ? (int64_t)inode.i_size : -1;
+    return ext2_read_inode(inum, &inode) ? (int64_t)isize(&inode) : -1;
 }
 
 bool ext2_write_inode(uint32_t inum, const Ext2Inode *in) {
@@ -932,9 +939,24 @@ void ext2_free_inode(uint32_t inum) {
    revisit if it ever does.
    NOTE: when allocation happens, the caller owns flushing the modified
    inode (the write path does exactly that via ext2_write_inode). */
+/* where a block past the direct ones hangs: how many tables down (1..3, the
+   first is i_block[11 + depth]) and the entry in each; 0: past the end */
+static int block_path(uint32_t logical, uint32_t idx[3]) {
+    const uint64_t ppb = g_block_size / 4;
+    uint64_t rel = (uint64_t)logical - 12;
+    if (rel < ppb) { idx[0] = (uint32_t)rel; return 1; }
+    rel -= ppb;
+    if (rel < ppb * ppb) { idx[0] = (uint32_t)(rel / ppb); idx[1] = (uint32_t)(rel % ppb); return 2; }
+    rel -= ppb * ppb;
+    if (rel >= ppb * ppb * ppb) return 0;
+    idx[0] = (uint32_t)(rel / (ppb * ppb));
+    idx[1] = (uint32_t)(rel / ppb % ppb);
+    idx[2] = (uint32_t)(rel % ppb);
+    return 3;
+}
+
 uint32_t ext2_resolve_block(Ext2Inode *inode, uint32_t logical, bool alloc) {
     FS_GUARD();
-    uint32_t ptrs_per_block = g_block_size / 4;
 
     /* direct blocks [0..11] */
     if (logical < 12) {
@@ -947,88 +969,36 @@ uint32_t ext2_resolve_block(Ext2Inode *inode, uint32_t logical, bool alloc) {
         return nb;
     }
 
-    uint8_t *blkbuf = (uint8_t *)kmalloc(g_block_size);
-    if (!blkbuf) return 0;
-
-    /* singly indirect [12 .. 12+N) */
-    uint32_t l1_end = 12 + ptrs_per_block;
-    if (logical < l1_end) {
-        if (!inode->i_block[12]) {
-            if (!alloc) { kfree(blkbuf); return 0; }
-            uint32_t ib = ext2_alloc_block();
-            if (!ib) { kfree(blkbuf); return 0; }
-            inode->i_blocks += g_sectors_per_block;
-            memset(blkbuf, 0, g_block_size);
-            ext2_write_block(ib, blkbuf);
-            inode->i_block[12] = ib;
-        }
-        if (!ext2_read_block(inode->i_block[12], blkbuf)) { kfree(blkbuf); return 0; }
-        uint32_t idx = logical - 12;
-        uint32_t phys = ((uint32_t *)blkbuf)[idx];
-        if (!phys) {
-            if (!alloc) { kfree(blkbuf); return 0; }
-            phys = ext2_alloc_block();
-            if (!phys) { kfree(blkbuf); return 0; }
-            inode->i_blocks += g_sectors_per_block;
-            ((uint32_t *)blkbuf)[idx] = phys;
-            ext2_write_block(inode->i_block[12], blkbuf);
-        }
-        kfree(blkbuf);
-        return phys;
+    uint32_t idx[3];
+    int depth = block_path(logical, idx);
+    uint32_t cur = depth ? inode->i_block[11 + depth] : 0;
+    if (!depth || (!cur && !alloc)) return 0;
+    uint32_t *tbl = (uint32_t *)kmalloc(g_block_size);
+    if (!tbl) return 0;
+    if (!cur) {
+        cur = ext2_alloc_block();
+        if (!cur) { kfree(tbl); return 0; }
+        inode->i_blocks += g_sectors_per_block;
+        memset(tbl, 0, g_block_size);
+        ext2_write_block(cur, tbl);
+        inode->i_block[11 + depth] = cur;
     }
-
-    /* doubly indirect [l1_end .. l1_end+N*N) */
-    uint32_t l2_end = l1_end + ptrs_per_block * ptrs_per_block;
-    if (logical < l2_end) {
-        if (!inode->i_block[13]) {
-            if (!alloc) { kfree(blkbuf); return 0; }
-            uint32_t ib = ext2_alloc_block();
-            if (!ib) { kfree(blkbuf); return 0; }
+    for (int l = 0; l < depth && cur; l++) {
+        if (!ext2_read_block(cur, tbl)) { cur = 0; break; }
+        uint32_t next = tbl[idx[l]];
+        if (!next && alloc && (next = ext2_alloc_block()) != 0) {
             inode->i_blocks += g_sectors_per_block;
-            memset(blkbuf, 0, g_block_size);
-            ext2_write_block(ib, blkbuf);
-            inode->i_block[13] = ib;
-        }
-        uint32_t rel = logical - l1_end;
-        uint32_t outer_idx = rel / ptrs_per_block;
-        uint32_t inner_idx = rel % ptrs_per_block;
-
-        if (!ext2_read_block(inode->i_block[13], blkbuf)) { kfree(blkbuf); return 0; }
-        uint32_t outer_blk = ((uint32_t *)blkbuf)[outer_idx];
-        if (!outer_blk) {
-            if (!alloc) { kfree(blkbuf); return 0; }
-            outer_blk = ext2_alloc_block();
-            if (!outer_blk) { kfree(blkbuf); return 0; }
-            inode->i_blocks += g_sectors_per_block;
-            /* blkbuf holds the doubly-indirect table read above: add the
-               new entry to it. It was zeroed first -- every other entry of
-               the table was lost, and with it all data a file had past
-               ~4 MB as soon as it grew another 4 MB. */
-            ((uint32_t *)blkbuf)[outer_idx] = outer_blk;
-            ext2_write_block(inode->i_block[13], blkbuf);
-            /* freshly allocated inner table must start zeroed */
-            memset(blkbuf, 0, g_block_size);
-            ext2_write_block(outer_blk, blkbuf);
-        } else {
-            if (!ext2_read_block(outer_blk, blkbuf)) { kfree(blkbuf); return 0; }
-        }
-
-        uint32_t phys = ((uint32_t *)blkbuf)[inner_idx];
-        if (!phys && alloc) {
-            phys = ext2_alloc_block();
-            if (phys) {
-                inode->i_blocks += g_sectors_per_block;
-                ((uint32_t *)blkbuf)[inner_idx] = phys;
-                ext2_write_block(outer_blk, blkbuf);
+            tbl[idx[l]] = next;
+            ext2_write_block(cur, tbl);
+            if (l + 1 < depth) {          /* a new table starts empty */
+                memset(tbl, 0, g_block_size);
+                ext2_write_block(next, tbl);
             }
         }
-        kfree(blkbuf);
-        return phys;
+        cur = next;
     }
-
-    /* triple-indirect deliberately deferred */
-    kfree(blkbuf);
-    return 0;
+    kfree(tbl);
+    return cur;
 }
 
 /* ============================================================
@@ -1043,7 +1013,8 @@ typedef struct {
     uint32_t l1_blk;   /* cached singly-indirect table (i_block[12]) */
     uint32_t dind_blk; /* cached doubly-indirect top table (i_block[13]) */
     uint32_t l2_blk;   /* cached second-level table under it */
-    uint32_t *l1, *dind, *l2;
+    uint32_t tind_blk; /* cached triply-indirect top table (i_block[14]) */
+    uint32_t *l1, *dind, *l2, *tind;
 } Ext2MapCache;
 
 static uint32_t ext2_map_ro(const Ext2Inode *inode, uint32_t logical, Ext2MapCache *mc)
@@ -1060,24 +1031,33 @@ static uint32_t ext2_map_ro(const Ext2Inode *inode, uint32_t logical, Ext2MapCac
         }
         return mc->l1[logical - 12];
     }
-    uint32_t l2_end = l1_end + ppb * ppb;
-    if (logical < l2_end) {
-        uint32_t top = inode->i_block[13];
-        if (!top) return 0;
-        if (mc->dind_blk != top) {
-            if (!ext2_read_block(top, mc->dind)) return 0;
-            mc->dind_blk = top;
+    uint32_t idx[3];
+    int depth = block_path(logical, idx);
+    if (depth < 2) return 0;
+    uint32_t top = inode->i_block[11 + depth];
+    if (depth == 3 && top) {
+        if (mc->tind_blk != top) {
+            if (!ext2_read_block(top, mc->tind)) return 0;
+            mc->tind_blk = top;
         }
-        uint32_t rel = logical - l1_end;
-        uint32_t outer = mc->dind[rel / ppb];
-        if (!outer) return 0;
-        if (mc->l2_blk != outer) {
-            if (!ext2_read_block(outer, mc->l2)) return 0;
-            mc->l2_blk = outer;
-        }
-        return mc->l2[rel % ppb];
+        top = mc->tind[idx[0]];
+        idx[0] = idx[1];
+        idx[1] = idx[2];
     }
-    return 0; /* triple-indirect: not supported (see ext2_resolve_block) */
+    if (!top) return 0;
+    if (mc->dind_blk != top) {
+        mc->dind_blk = 0;
+        if (!ext2_read_block(top, mc->dind)) return 0;
+        mc->dind_blk = top;
+    }
+    uint32_t leaf = mc->dind[idx[0]];
+    if (!leaf) return 0;
+    if (mc->l2_blk != leaf) {
+        mc->l2_blk = 0;
+        if (!ext2_read_block(leaf, mc->l2)) return 0;
+        mc->l2_blk = leaf;
+    }
+    return mc->l2[idx[1]];
 }
 
 /* Physically contiguous bounce buffer for multi-block DMA reads. */
@@ -1085,11 +1065,12 @@ static uint32_t ext2_map_ro(const Ext2Inode *inode, uint32_t logical, Ext2MapCac
 static uint8_t *g_run_buf = NULL;
 static uint32_t g_run_cap = 0; /* bytes */
 
-uint32_t ext2_read_file_data(const Ext2Inode *inode, uint32_t offset, uint32_t len, void *buf) {
+uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t len, void *buf) {
     FS_GUARD();
     if (!inode || !buf || len == 0) return 0;
-    if (offset >= inode->i_size) return 0;
-    if (offset + len > inode->i_size) len = inode->i_size - offset;
+    const uint64_t size = isize(inode);
+    if (offset >= size) return 0;
+    if (len > size - offset) len = (uint32_t)(size - offset);
 
     if (!g_run_buf) {
         extern void *pmm_alloc_contiguous(uint32_t count);
@@ -1104,8 +1085,10 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint32_t offset, uint32_t l
     mc.l1 = (uint32_t *)kmalloc(g_block_size);
     mc.dind = (uint32_t *)kmalloc(g_block_size);
     mc.l2 = (uint32_t *)kmalloc(g_block_size);
+    mc.tind = (uint32_t *)kmalloc(g_block_size);
     uint8_t *block_buf = (uint8_t *)kmalloc(g_block_size);
-    if (!mc.l1 || !mc.dind || !mc.l2 || !block_buf) {
+    if (!mc.l1 || !mc.dind || !mc.l2 || !mc.tind || !block_buf) {
+        if (mc.tind) kfree(mc.tind);
         if (mc.l1) kfree(mc.l1);
         if (mc.dind) kfree(mc.dind);
         if (mc.l2) kfree(mc.l2);
@@ -1116,12 +1099,10 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint32_t offset, uint32_t l
     uint8_t *out = (uint8_t *)buf;
     uint32_t bytes_read = 0;
 
-    /* i_dir_acl doubles as the size-high word for regular files; this
-       OS never stores >4GB files, and VfsNode.size is 32-bit anyway. */
     while (bytes_read < len) {
-        uint32_t abs_pos = offset + bytes_read;
-        uint32_t logical_block = abs_pos / g_block_size;
-        uint32_t block_offset = abs_pos % g_block_size;
+        uint64_t abs_pos = offset + bytes_read;
+        uint32_t logical_block = (uint32_t)(abs_pos / g_block_size);
+        uint32_t block_offset = (uint32_t)(abs_pos % g_block_size);
         uint32_t chunk = g_block_size - block_offset;
         if (chunk > len - bytes_read) chunk = len - bytes_read;
 
@@ -1176,6 +1157,7 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint32_t offset, uint32_t l
     kfree(mc.l1);
     kfree(mc.dind);
     kfree(mc.l2);
+    kfree(mc.tind);
 
     return bytes_read;
 }
@@ -1184,15 +1166,18 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint32_t offset, uint32_t l
 
 /* Extends the file as needed (allocating blocks via ext2_resolve_block's
    allocate=true path), updates i_size/i_blocks, and writes the inode
-   back. Known, accepted v1 gap: a partial-block write landing entirely
-   within a block that's being allocated for the very first time reads
-   back whatever bytes are already on that freshly-allocated disk block
-   for the untouched portion (not guaranteed zero) -- real-world callers
-   here are all append-style sequential writes (new files, growing
-   config files), never sparse partial overwrites of pre-existing
-   content, so this hasn't mattered in practice; revisit if it ever
-   does. */
-uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint32_t offset, uint32_t len, const void *buf) {
+   back. */
+static void isize_set(Ext2Inode *inode, uint64_t size) {
+    inode->i_size = (uint32_t)size;
+    if ((inode->i_mode & 0xF000) != 0x8000) return;
+    inode->i_dir_acl = (uint32_t)(size >> 32);
+    if (size >= (1ULL << 31) && !(g_sb.s_feature_ro_compat & EXT2_FEAT_ROCOMPAT_LARGE_FILE)) {
+        g_sb.s_feature_ro_compat |= EXT2_FEAT_ROCOMPAT_LARGE_FILE;
+        ext2_write_sb();
+    }
+}
+
+uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, uint32_t len, const void *buf) {
     FS_GUARD();
     pcache_drop_inode(inum);   /* mapped copies of the old contents (kernel/vma.c) */
     const uint8_t *in = (const uint8_t *)buf;
@@ -1201,17 +1186,21 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint32_t offset, 
     if (!block_buf) return 0;
 
     while (bytes_written < len) {
-        uint32_t abs_pos = offset + bytes_written;
-        uint32_t logical_block = abs_pos / g_block_size;
-        uint32_t block_offset = abs_pos % g_block_size;
+        uint64_t abs_pos = offset + bytes_written;
+        if (abs_pos >= VFS_MAX_FILE) break;
+        uint32_t logical_block = (uint32_t)(abs_pos / g_block_size);
+        uint32_t block_offset = (uint32_t)(abs_pos % g_block_size);
         uint32_t chunk = g_block_size - block_offset;
         if (chunk > len - bytes_written) chunk = len - bytes_written;
 
+        /* a part of a block not there yet: the rest of it is zeros, not what
+           a deleted file left on that place of the disk */
+        const bool fresh = chunk != g_block_size && !ext2_resolve_block(inode, logical_block, false);
         uint32_t phys_block = ext2_resolve_block(inode, logical_block, true);
         if (phys_block == 0) break; /* out of space */
 
         if (chunk != g_block_size) {
-            if (!ext2_read_block(phys_block, block_buf)) memset(block_buf, 0, g_block_size);
+            if (fresh || !ext2_read_block(phys_block, block_buf)) memset(block_buf, 0, g_block_size);
         }
         for (uint32_t i = 0; i < chunk; i++) block_buf[block_offset + i] = in[bytes_written + i];
         ext2_write_block(phys_block, block_buf);
@@ -1220,8 +1209,8 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint32_t offset, 
     }
     kfree(block_buf);
 
-    uint32_t new_end = offset + bytes_written;
-    if (new_end > inode->i_size) inode->i_size = new_end;
+    uint64_t new_end = offset + bytes_written;
+    if (bytes_written && new_end > isize(inode)) isize_set(inode, new_end);
     /* i_blocks is kept exact by ext2_resolve_block(): every data and
        pointer block it allocates is counted there (this used to be a
        data-only estimate from i_size, which fsck flagged) */
@@ -1646,37 +1635,58 @@ bool ext2_mkdir(uint32_t parent_inum, Ext2Inode *parent, const char *name) {
 
 /* ---------------- unlink (file delete) ---------------- */
 
-static void ext2_free_all_blocks(const Ext2Inode *inode) {
-    for (int i = 0; i < 12; i++) {
-        if (inode->i_block[i]) ext2_free_block(inode->i_block[i]);
+/* The blocks of the file at logical index >= first under the table *slot,
+   `depth` levels of tables deep, whose first entry is block `start`; the
+   table itself too once it is empty. Freed blocks are taken off *blocks. */
+static void free_tree(uint32_t *slot, int depth, uint64_t start, uint64_t first, uint32_t *blocks) {
+    if (!*slot) return;
+    if (depth == 0) {
+        if (start < first) return;
+        ext2_free_block(*slot);
+        *slot = 0;
+        *blocks -= g_sectors_per_block;
+        return;
     }
-    uint32_t ptrs_per_block = g_block_size / 4;
-
-    if (inode->i_block[12]) {
-        uint32_t *ptrs = (uint32_t *)kmalloc(g_block_size);
-        if (ptrs && ext2_read_block(inode->i_block[12], ptrs)) {
-            for (uint32_t i = 0; i < ptrs_per_block; i++) if (ptrs[i]) ext2_free_block(ptrs[i]);
-        }
-        if (ptrs) kfree(ptrs);
-        ext2_free_block(inode->i_block[12]);
-    }
-
-    if (inode->i_block[13]) {
-        uint32_t *outer = (uint32_t *)kmalloc(g_block_size);
-        if (outer && ext2_read_block(inode->i_block[13], outer)) {
-            for (uint32_t o = 0; o < ptrs_per_block; o++) {
-                if (!outer[o]) continue;
-                uint32_t *inner = (uint32_t *)kmalloc(g_block_size);
-                if (inner && ext2_read_block(outer[o], inner)) {
-                    for (uint32_t i = 0; i < ptrs_per_block; i++) if (inner[i]) ext2_free_block(inner[i]);
-                }
-                if (inner) kfree(inner);
-                ext2_free_block(outer[o]);
+    const uint32_t ppb = g_block_size / 4;
+    uint64_t span = 1;                    /* blocks under one entry */
+    for (int i = 1; i < depth; i++) span *= ppb;
+    if (start + span * ppb <= first) return;                /* wholly kept */
+    uint32_t *tbl = (uint32_t *)kmalloc(g_block_size);
+    if (!tbl) return;
+    if (ext2_read_block(*slot, tbl)) {
+        bool any = false, changed = false;
+        for (uint32_t i = 0; i < ppb; i++) {
+            if (!tbl[i]) continue;
+            if (start + (i + 1) * span > first) {
+                free_tree(&tbl[i], depth - 1, start + i * span, first, blocks);
+                changed = true;
             }
+            if (tbl[i]) any = true;
         }
-        if (outer) kfree(outer);
-        ext2_free_block(inode->i_block[13]);
+        if (!any) free_tree(slot, 0, 0, 0, blocks);
+        else if (changed) ext2_write_block(*slot, tbl);
     }
+    kfree(tbl);
+}
+
+/* Free the data blocks at logical index >= first (and the indirect blocks
+   left empty), keeping i_blocks exact. */
+static void ext2_free_blocks_from(Ext2Inode *inode, uint32_t first) {
+    const uint64_t ppb = g_block_size / 4;
+    uint32_t blocks = inode->i_blocks;
+    uint32_t top[15];
+    memcpy(top, inode->i_block, sizeof top);
+    for (uint32_t i = 0; i < 12; i++) free_tree(&top[i], 0, i, first, &blocks);
+    free_tree(&top[12], 1, 12, first, &blocks);
+    free_tree(&top[13], 2, 12 + ppb, first, &blocks);
+    free_tree(&top[14], 3, 12 + ppb + ppb * ppb, first, &blocks);
+    memcpy(inode->i_block, top, sizeof top);
+    inode->i_blocks = blocks;
+}
+
+static void ext2_free_all_blocks(const Ext2Inode *inode) {
+    Ext2Inode gone = *inode;
+    ext2_free_blocks_from(&gone, 0);
 }
 
 /* Inodes held by lazy file mappings (kernel/vma.c VmaFile) and by open
@@ -2136,7 +2146,7 @@ static bool ext2_lookup_nofollow(const char *path, uint32_t *out_inum, Ext2Inode
 static void fill_node_from_inode(VfsNode *node, uint32_t inum,
                                  const Ext2Inode *inode, const char *name) {
     str_copy(node->name, name);
-    node->size = inode->i_size; /* >4GB files deliberately unsupported */
+    node->size = isize(inode);
     node->is_dir = ((inode->i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
     /* first_cluster keeps its historical role as "what identifies this
        node downstream": real files carry their ext2 inode number here.
@@ -2242,6 +2252,8 @@ static VfsFile *open_drm(const char *path, uint32_t flags) {
         extern bool i915_ready(void);
         extern uint32_t i915_open_client(void);
         if (f) f->current_cluster = i915_ready() ? i915_open_client() : drm_open_client();
+        /* no room for another client: said, or Mesa takes the card for a plain screen and draws by the CPU */
+        if (f && i915_ready() && !f->current_cluster) { kfree(f); return NULL; }
         return f;
     }
     if (str_compare(path, "/dev/dri/card0") == 0) {
@@ -2709,38 +2721,7 @@ int vfs_read(VfsFile *file, void *buf, uint32_t size) {
             extern int kbd_raw_read_queue(uint8_t *buf, int size);
             return kbd_raw_read_queue((uint8_t *)buf, (int)size);
         }
-        if (file->node.first_cluster == DEV_TTY) {
-            uint32_t read_bytes = 0;
-            char *cbuf = (char *)buf;
-            while (read_bytes < size) {
-                extern bool keyboard_has_scancode(void);
-                extern uint8_t keyboard_pop_scancode(void);
-                extern bool serial_received(void);
-                extern char serial_read_char(void);
-                if (keyboard_has_scancode()) {
-                    uint8_t sc = keyboard_pop_scancode();
-                    if (!(sc & 0x80)) {
-                        extern const char scancode_to_ascii_lower[59];
-                        if (sc < 59) {
-                            char ch = scancode_to_ascii_lower[sc];
-                            if (ch != 0) {
-                                cbuf[read_bytes++] = ch;
-                                if (ch == '\n' || ch == '\r') break;
-                            }
-                        }
-                    }
-                } else if (serial_received()) {
-                    char ch = serial_read_char();
-                    if (ch == '\r') ch = '\n';
-                    cbuf[read_bytes++] = ch;
-                    if (ch == '\n') break;
-                } else {
-                    extern void sched_yield(void);
-                    sched_yield();
-                }
-            }
-            return (int)read_bytes;
-        }
+        if (file->node.first_cluster == DEV_TTY) return -1;   /* console_read()'s, kernel/syscall.c: it sleeps */
         /* PCI sysfs attributes of the DRM device (/sys/dev/char/226:N/device/
            vendor, device, revision, uevent) -- what libdrm's drmGetDevice2()
            parses. Generated from the real virtio-gpu PCI function; the old
@@ -2899,10 +2880,10 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
     if (!ext2_read_inode(file->node.first_cluster, &inode)) return -1;
     /* O_APPEND: every write at the end as it is now (only open() used to
        go there: two writers of one log wrote over each other) */
-    if (file->flags & VFS_O_APPEND) file->offset = inode.i_size;
+    if (file->flags & VFS_O_APPEND) file->offset = isize(&inode);
     uint32_t n = ext2_write_file_data(file->node.first_cluster, &inode, file->offset, size, buf);
     file->offset += n;
-    file->node.size = inode.i_size;
+    file->node.size = isize(&inode);
     /* nothing written: the disk is full. A 0 return made writers retry
        forever (leaf hung unpacking wine onto a full disk). */
     if (n == 0) return -28;   /* -ENOSPC */
@@ -2913,7 +2894,7 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
  * VFS API -- seek / tell
  * ============================================================ */
 
-int vfs_seek(VfsFile *file, int32_t offset, int whence) {
+int vfs_seek(VfsFile *file, int64_t offset, int whence) {
     FS_GUARD();
     if (!file) return -1;
     int64_t new_offset;
@@ -2924,11 +2905,11 @@ int vfs_seek(VfsFile *file, int32_t offset, int whence) {
         default: return -1;
     }
     if (new_offset < 0) return -1;
-    file->offset = (uint32_t)new_offset;
+    file->offset = (uint64_t)new_offset;
     return 0;
 }
 
-uint32_t vfs_tell(VfsFile *file) {
+uint64_t vfs_tell(VfsFile *file) {
     FS_GUARD();
     return file ? file->offset : 0;
 }
@@ -3074,65 +3055,11 @@ static bool vfs_chmod_raw(const char *path, uint32_t mode) {
     return ext2_write_inode(inum, &inode);
 }
 
-/* Free the data blocks at logical index >= first (and the indirect blocks
-   left empty), keeping i_blocks exact. */
-static void ext2_free_blocks_from(Ext2Inode *inode, uint32_t first)
-{
-    uint32_t ppb = g_block_size / 4;
-    for (uint32_t i = first; i < 12; i++) {
-        if (inode->i_block[i]) {
-            ext2_free_block(inode->i_block[i]);
-            inode->i_block[i] = 0;
-            inode->i_blocks -= g_sectors_per_block;
-        }
-    }
-    uint32_t *ptrs = (uint32_t *)kmalloc(g_block_size);
-    uint32_t *inner = (uint32_t *)kmalloc(g_block_size);
-    if (!ptrs || !inner) { if (ptrs) kfree(ptrs); if (inner) kfree(inner); return; }
-
-    /* singly indirect: logical 12 .. 12+ppb-1 */
-    if (inode->i_block[12] && ext2_read_block(inode->i_block[12], ptrs)) {
-        uint32_t from = first > 12 ? first - 12 : 0;
-        bool any = false;
-        for (uint32_t i = 0; i < ppb; i++) {
-            if (!ptrs[i]) continue;
-            if (i >= from) { ext2_free_block(ptrs[i]); ptrs[i] = 0; inode->i_blocks -= g_sectors_per_block; }
-            else any = true;
-        }
-        if (any) ext2_write_block(inode->i_block[12], ptrs);
-        else { ext2_free_block(inode->i_block[12]); inode->i_block[12] = 0; inode->i_blocks -= g_sectors_per_block; }
-    }
-
-    /* doubly indirect: logical 12+ppb .. */
-    uint32_t base = 12 + ppb;
-    if (inode->i_block[13] && ext2_read_block(inode->i_block[13], ptrs)) {
-        bool any_outer = false;
-        for (uint32_t o = 0; o < ppb; o++) {
-            if (!ptrs[o]) continue;
-            uint32_t ostart = base + o * ppb;
-            if (ostart + ppb <= first) { any_outer = true; continue; }     /* wholly kept */
-            if (!ext2_read_block(ptrs[o], inner)) { any_outer = true; continue; }
-            bool any = false;
-            for (uint32_t i = 0; i < ppb; i++) {
-                if (!inner[i]) continue;
-                if (ostart + i >= first) { ext2_free_block(inner[i]); inner[i] = 0; inode->i_blocks -= g_sectors_per_block; }
-                else any = true;
-            }
-            if (any) { ext2_write_block(ptrs[o], inner); any_outer = true; }
-            else { ext2_free_block(ptrs[o]); ptrs[o] = 0; inode->i_blocks -= g_sectors_per_block; }
-        }
-        if (any_outer) ext2_write_block(inode->i_block[13], ptrs);
-        else { ext2_free_block(inode->i_block[13]); inode->i_block[13] = 0; inode->i_blocks -= g_sectors_per_block; }
-    }
-    kfree(ptrs);
-    kfree(inner);
-}
-
 /* ftruncate(): the open file to `len` bytes -- shorter frees the blocks
    past it and zeroes the rest of the last one (so growing again reads
    zeros), longer leaves a hole. SQLite truncates its WAL and journals with
    it (it was ENOSYS: those operations failed). 0 ok, -1 error. */
-static int vfs_ftruncate_raw(VfsFile *file, uint32_t len)
+static int vfs_ftruncate_raw(VfsFile *file, uint64_t len)
 {
     FS_GUARD();
     if (file && (file->flags & VFS_F_ROMNT)) return -30;   /* -EROFS: opened on a read-only mount */
@@ -3143,11 +3070,11 @@ static int vfs_ftruncate_raw(VfsFile *file, uint32_t len)
     if (!ext2_read_inode(inum, &inode)) return -1;
     if ((inode.i_mode & 0xF000) != 0x8000) return -1;          /* regular files only */
     pcache_drop_inode(inum);
-    if (len < inode.i_size) {
+    if (len < isize(&inode)) {
         uint32_t bs = g_block_size;
-        ext2_free_blocks_from(&inode, (len + bs - 1) / bs);
+        ext2_free_blocks_from(&inode, (uint32_t)((len + bs - 1) / bs));
         if (len % bs) {
-            uint32_t blk = ext2_resolve_block(&inode, len / bs, false);
+            uint32_t blk = ext2_resolve_block(&inode, (uint32_t)(len / bs), false);
             uint8_t *buf = blk ? (uint8_t *)kmalloc(bs) : NULL;
             if (buf && ext2_read_block(blk, buf)) {
                 memset(buf + len % bs, 0, bs - len % bs);
@@ -3156,7 +3083,7 @@ static int vfs_ftruncate_raw(VfsFile *file, uint32_t len)
             if (buf) kfree(buf);
         }
     }
-    inode.i_size = len;
+    isize_set(&inode, len);
     inode.i_mtime = inode.i_ctime = (uint32_t)rtc_get_unix_time();
     if (!ext2_write_inode(inum, &inode)) return -1;
     file->node.size = len;
@@ -3509,7 +3436,7 @@ static void fill_stat(VfsStat *out, const char *path, uint32_t inum, const Ext2I
     split_path(path, dirname, basename);
 
     str_copy(out->name, basename);
-    out->size = inode.i_size;
+    out->size = isize(&inode);
     out->is_dir = ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR);
     out->first_cluster = inum; /* consumers use this as st_ino */
     /* VfsStat's FAT-era timestamp fields have no ext2 equivalent shape;
@@ -3971,7 +3898,7 @@ int vfs_write(VfsFile *file, const void *buf, uint32_t size) {
     return r;
 }
 
-int vfs_ftruncate(VfsFile *file, uint32_t len) {
+int vfs_ftruncate(VfsFile *file, uint64_t len) {
     FS_GUARD();
     int r = vfs_ftruncate_raw(file, len);
     if (r == 0 && inotify_active()) in_file(file, IN_MODIFY);

@@ -142,6 +142,8 @@ typedef struct Thread {
     bool     fs_unlocked;
     /* the open files its system call works on (kernel/syscall.c fd_hold()):
        their numbers, and the wrappers those meant when the call began */
+    uint64_t        mem_wait_ms;    /* since when it waits for RAM (kernel/vma.c, mem_wait()) */
+    bool            mem_waiting;    /* asleep there now */
     uint64_t        held_no[2];
     void    *held_file[2];           /* VfsFile * */
     uint8_t         held_n;

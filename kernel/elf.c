@@ -458,6 +458,13 @@ static bool jit_listed(const char *path, const struct Process *proc)
     return false;
 }
 
+static uint64_t str_bytes(const char *s)
+{
+    uint64_t n = 0;
+    while (s[n]) n++;
+    return n + 1;
+}
+
 bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, PageTable *pml4, const char **argv, const char **envp, struct Process *proc)
 {
     VfsFile *f = vfs_open(path);
@@ -653,7 +660,19 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
        are written there right below, possibly not from this process's own
        context) get frames now; the rest arrives on first touch. All 8 MB
        used to be allocated and zeroed for every process. */
-    uint64_t stack_eager = proc ? 128 * 1024 : stack_size;
+    uint64_t arg_bytes = 0;
+    int arg_count = 16;                   /* (and the defaults') */
+    if (argv) for (int i = 0; argv[i]; i++, arg_count++) arg_bytes += str_bytes(argv[i]);
+    if (envp) for (int i = 0; envp[i]; i++, arg_count++) arg_bytes += str_bytes(envp[i]);
+    arg_bytes += (uint64_t)arg_count * 8;
+    if (arg_bytes > stack_size / 2) {     /* (execve() refused it before: -E2BIG) */
+        serial_write_string("ELF Loader Error: arguments too long.\r\n");
+        goto error_cleanup_no_file;
+    }
+    /* where each string went, envp's first */
+    uint64_t *str_addrs = (uint64_t *)kmalloc((uint64_t)arg_count * 8);
+    if (!str_addrs) goto error_cleanup_no_file;
+    uint64_t stack_eager = proc ? 128 * 1024 + ((arg_bytes + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) : stack_size;
     for (uint64_t offset = stack_size - stack_eager; offset < stack_size; offset += PAGE_SIZE) {
         uint64_t addr = stack_base + offset;
         void *phys = find_mapped_page(pml4, addr);
@@ -661,6 +680,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
             phys = pmm_alloc_page();
             if (!phys) {
                 serial_write_string("ELF Loader Error: Out of physical memory for stack allocation.\r\n");
+                kfree(str_addrs);
                 goto error_cleanup_no_file;
             }
 
@@ -754,13 +774,6 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
        existing caller relies on. A real caller-supplied array (Phase 18's
        execve()) fully replaces it, mirroring argv's own NULL-means-default
        convention immediately below. */
-    #define MAX_SPAWN_ENVP 128
-    /* argv + envp strings must fit in the eagerly mapped top of the stack
-       (see stack_eager above: this may run from another process's
-       context, where a lazy stack page could not be faulted in) */
-    #define ARG_BYTES_MAX (96 * 1024)
-    uint64_t arg_bytes = 0;
-    uint64_t envp_addrs[MAX_SPAWN_ENVP];
     int envp_count = 0;
 
     if (proc) {
@@ -794,7 +807,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
             char *ptr = (char *)addr;
             for (uint32_t i = 0; i <= len; i++) ptr[i] = default_envp[e][i];
             sp = addr;
-            envp_addrs[envp_count++] = addr;
+            str_addrs[envp_count++] = addr;
         }
     } else {
         /* WYNLAND_ALLOW_JIT=1: this program may have RWX anonymous memory */
@@ -806,16 +819,14 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
                 if (!k[i] && envp[e][i] == '\0') { proc->allow_wx = true; break; }
             }
         }
-        for (int e = 0; envp[e] != NULL && envp_count < MAX_SPAWN_ENVP; e++) {
+        for (int e = 0; envp[e] != NULL; e++) {
             uint32_t len = 0;
             while (envp[e][len] != '\0') len++;
-            if (arg_bytes + len + 1 > ARG_BYTES_MAX) break;
-            arg_bytes += len + 1;
             uint64_t addr = sp - (len + 1);
             char *ptr = (char *)addr;
             for (uint32_t i = 0; i <= len; i++) ptr[i] = envp[e][i];
             sp = addr;
-            envp_addrs[envp_count++] = addr;
+            str_addrs[envp_count++] = addr;
         }
     }
 
@@ -830,8 +841,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
        appended after) was tried first and produced a duplicated/shifted
        argv in the child -- caught live via a spawn test where the child's
        argv[1] came back as the path string instead of the intended arg. */
-    #define MAX_SPAWN_ARGV 512
-    uint64_t argv_addrs[MAX_SPAWN_ARGV];
+    uint64_t *argv_addrs = str_addrs + envp_count;
     int argv_count = 0;
 
     if (argv == NULL) {
@@ -854,11 +864,9 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
                 }
             proc->cmdline_len = (uint16_t)n;
         }
-        for (int a = 0; argv[a] != NULL && argv_count < MAX_SPAWN_ARGV; a++) {
+        for (int a = 0; argv[a] != NULL; a++) {
             uint32_t len = 0;
             while (argv[a][len] != '\0') len++;
-            if (arg_bytes + len + 1 > ARG_BYTES_MAX) break;
-            arg_bytes += len + 1;
             uint64_t addr = sp - (len + 1);
             char *ptr = (char *)addr;
             for (uint32_t i = 0; i <= len; i++) ptr[i] = argv[a][i];
@@ -887,8 +895,9 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     for (int a = 0; a < argv_count; a++) sp_ptr[idx++] = argv_addrs[a];
     sp_ptr[idx++] = 0; // NULL
     /* envp */
-    for (int e = 0; e < envp_count; e++) sp_ptr[idx++] = envp_addrs[e];
+    for (int e = 0; e < envp_count; e++) sp_ptr[idx++] = str_addrs[e];
     sp_ptr[idx++] = 0; // NULL
+    kfree(str_addrs);
 
     /* Copied byte-by-byte through a volatile pointer rather than a plain
        `sp_auxv[i] = auxv[i]` struct assignment. This is NOT the same bug as

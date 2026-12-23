@@ -380,9 +380,32 @@ static void boot_network(void *arg)
         /* (or another takes over: a cable put in while on Wi-Fi) */
         extern int net_nic_kind(void);
         int kind = net_nic_kind();
-        while (net_nic_present() && net_nic_kind() == kind) sched_sleep_ms(500);
+        /* the lease renewed at its half, then every eighth of it; at its
+           end the address is another machine's */
+        extern uint32_t net_dhcp_lease(void);
+        extern int net_dhcp_renew(void);
+        extern uint64_t timer_get_ms(void);
+        uint64_t got = timer_get_ms(), lease = (uint64_t)net_dhcp_lease() * 1000, next = lease / 2;
+        bool forever = net_dhcp_lease() == 0xFFFFFFFFu;
+        while (net_nic_present() && net_nic_kind() == kind) {
+            sched_sleep_ms(500);
+            uint64_t age = timer_get_ms() - got;
+            if (forever || age < next) continue;
+            uint32_t had = net_get_ip();
+            int r = net_dhcp_renew();
+            if (r > 0) {
+                got = timer_get_ms();
+                lease = (uint64_t)net_dhcp_lease() * 1000;
+                forever = net_dhcp_lease() == 0xFFFFFFFFu;
+                next = lease / 2;
+                boot_mark(net_get_ip() == had ? "the DHCP lease renewed" : "the DHCP lease renewed, another address");
+                continue;
+            }
+            if (r < 0 || age >= lease) { boot_mark("the DHCP lease is over: a new one"); break; }
+            next = age + (lease / 8 < 5000 ? 5000 : lease / 8);
+        }
         net_link_down();
-        boot_mark("network down: the card, or its link, is gone");
+        if (!net_nic_present()) boot_mark("network down: the card, or its link, is gone");
         waiting_said = false;
     }
 }
@@ -1101,6 +1124,8 @@ void kernel_main(BootInfo *boot_info_loader)
         thread_create(ext2_flusher_thread, NULL);
         extern void swap_start_daemon(void);
         swap_start_daemon();            /* pages out to the swap partition when RAM runs low */
+        extern void memd_thread(void *arg);
+        thread_create(memd_thread, NULL);   /* keeps some RAM free: the file cache, then the biggest program */
     }
     {   /* alarm(), setitimer(): SIGALRM when due */
         extern void itimer_thread(void *arg);
@@ -1151,7 +1176,6 @@ void kernel_main(BootInfo *boot_info_loader)
         boot_mark("USB (xHCI)");
     }
     tcp_init();
-    udp_socket_init();
 
     /* Automatically request a DHCP lease and write /etc/resolv.conf so
        real Ring-3 programs' standard DNS resolvers (musl's getaddrinfo(),
@@ -1252,6 +1276,14 @@ void kernel_main(BootInfo *boot_info_loader)
             extern void lockdep_start(void);
             lockdep_start();
         }
+        for (const char *q = cfg; *q; q++)                       /* boot.cfg "netloss=N" (drivers/net/net.c) */
+            if (str_starts_with(q, "netloss=")) {
+                extern void net_set_loss(uint32_t n);
+                uint32_t v = 0;
+                for (q += 8; *q >= '0' && *q <= '9'; q++) v = v * 10 + (uint32_t)(*q - '0');
+                net_set_loss(v);
+                break;
+            }
         if (str_contains(cfg, "stucktest=1")) { extern void stuck_selftest(void); stuck_selftest(); }
         if (str_contains(cfg, "stucktest=3")) { extern void stuck_selftest_spin(void); stuck_selftest_spin(); }
         if (str_contains(cfg, "stucktest=2")) { extern void stuck_selftest_forever(void); stuck_selftest_forever(); }
