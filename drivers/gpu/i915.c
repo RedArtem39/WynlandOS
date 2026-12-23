@@ -329,6 +329,7 @@ static uint32_t ctx_submit(GpuCtx *c, const uint32_t *cmds, uint32_t n)
         c->tail = 0;
     }
     uint32_t t = c->tail / 4;
+    const uint32_t first = c->tail;                   /* where this request begins */
     if (c->stamp) {                                   /* MI_STORE_REGISTER_MEM, GGTT: the timestamp */
         ring[t++] = 0x12000002 | (1u << 22);
         ring[t++] = e->base + 0x358;
@@ -366,7 +367,12 @@ static uint32_t ctx_submit(GpuCtx *c, const uint32_t *cmds, uint32_t n)
         flush(r, 64);
         r[3] = masked(1u << 3, 1) | masked(1u << 0, 0);
         r[7] = c->tail;
+        /* after a reset the saved head still stands before the batch that
+           hung: it ran again, over memory given back meanwhile, and hung
+           again -- three times, and the context was banned */
+        if (c->skip) r[5] = first;
     }
+    c->skip = false;
     flush(c->ring.v, 4096);
     flush(c->img.v + 1024, 4096);
     uint64_t desc = (uint64_t)c->img.ggtt | 1u | ((c->pml4 ? 3u : 1u) << 3) | (1u << 8) |

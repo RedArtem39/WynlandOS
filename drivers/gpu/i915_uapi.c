@@ -49,6 +49,7 @@
 #include <wynland/smp.h>
 #include <wynland/sched.h>
 #include <wynland/process.h>
+#include <wynland/signal.h>
 
 extern void serial_write_string(const char *s);
 extern void uint_to_hex(uint64_t v, char *buf);
@@ -65,12 +66,12 @@ extern void kfree(void *p);
 #define ENOTTY 25
 #define ETIME  62
 
-#define MAX_CLIENTS 16
-#define MAX_BOS     4096
-#define MAX_HANDLES 2048
-#define MAX_CTXS    16
+#define MAX_CLIENTS 256
+#define MAX_BOS     16384
+#define MAX_HANDLES 8192
+#define MAX_CTXS    64
 #define MAX_VMS     8
-#define MAX_SYNCOBJ 256
+#define MAX_SYNCOBJ 4096
 
 static void say(const char *s, uint64_t v)
 {
@@ -128,6 +129,7 @@ typedef struct {
         uint32_t fcls; uint64_t fnum;                 /* binary: its fence -- done when that request is (0: none) */
         uint32_t pcls; uint64_t pnum, ppoint;         /* timeline: the last queued request to signal a point, and it */
     } sync[MAX_SYNCOBJ];
+    uint32_t sync_top, h_top;                         /* above them no syncobj / handle was ever used: loops end there */
     /* where each object is mapped in this client's VMs (one place each) */
     uint64_t map_va[MAX_HANDLES];
     uint32_t map_vm[MAX_HANDLES];                     /* VM index + 1; 0: not mapped */
@@ -215,6 +217,7 @@ static int64_t bo_new(Client *c, uint64_t size, uint32_t *handle)
     memset(P2V(bo->phys), 0, size);
     i915_flush(P2V(bo->phys), size);
     c->bo[h - 1] = b;
+    if (h > c->h_top) c->h_top = h;
     c->map_vm[h - 1] = 0;
     *handle = h;
     return 0;
@@ -235,7 +238,7 @@ static void bo_unref(Bo *bo)
     for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
         Client *c = g_clients[i];
         if (!c) continue;
-        for (uint32_t h = 0; h < MAX_HANDLES; h++)
+        for (uint32_t h = 0; h < c->h_top; h++)
             if (c->bo[h] == b) {
                 if (!holders) say("AN OBJECT WOULD BE FREED WHILE STILL HELD: ", b);
                 say("  client, handle ", ((uint64_t)(i + 1) << 32) | (h + 1));
@@ -376,7 +379,7 @@ void i915_release(uint32_t slot)
 /* its objects closed (once the GPU is done with them), the client gone */
 static void client_free(Client *c)
 {
-    for (uint32_t h = 1; h <= MAX_HANDLES; h++) handle_close(c, h);
+    for (uint32_t h = 1; h <= c->h_top; h++) handle_close(c, h);
     for (uint32_t i = 0; i < MAX_CTXS; i++) ctx_hw_free(&c->ctxs[i]);
     for (uint32_t i = 0; i < MAX_VMS; i++)
         if (c->vms[i].used) { i915_vm_destroy(&c->vms[i].vm); c->vms[i].used = false; }
@@ -668,9 +671,21 @@ typedef struct {
     WaitQueue wq;                                     /* the engine's thread, for new requests */
     WaitQueue done_wq;                                /* waiters for `done` */
     bool thread;
+#define DONE_TIMES 1024
+    uint64_t done_ns[DONE_TIMES];                     /* when its last requests ended */
 } Queue;
 
+static uint64_t done_time(uint32_t e, uint64_t num);
 static Queue g_q[2];                                  /* render, copy */
+/* when a request ended, ns (an old one's: the oldest known) */
+static uint64_t done_time(uint32_t e, uint64_t num)
+{
+    extern uint64_t sched_clock_ns(void);
+    Queue *q = &g_q[e & 1];
+    if (!num || !q->done) return sched_clock_ns();
+    if (q->done >= num + DONE_TIMES) num = q->done - DONE_TIMES + 1;
+    return q->done_ns[num % DONE_TIMES];
+}
 /* where each engine's thread is (said by waits that last) */
 static const char *volatile g_eng_at[2] = { "not started", "not started" };
 static volatile uint64_t g_eng_req[2];
@@ -804,25 +819,34 @@ static void eng_run(Req *r)
                     say("  free RAM, MB ", pmm_get_free_memory() >> 20);
                     /* each client's share: who keeps the GPU busy */
                     for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
+                        /* copied under the mutex: a client closed meanwhile was read after it was freed */
+                        char kn[24]; int kpid = 0; uint64_t kst_n = 0, kst_ns = 0;
+                        if (!g_clients[i]) continue;
+                        kmutex_lock(&g_mtx);
                         Client *k = g_clients[i];
-                        if (!k || !k->st_n) continue;
+                        if (k) {
+                            memcpy(kn, k->name, sizeof kn);
+                            kpid = k->pid; kst_n = k->st_n; kst_ns = k->st_ns;
+                            k->st_n = k->st_ns = 0;
+                        }
+                        kmutex_unlock(&g_mtx);
+                        if (!kst_n) continue;
                         /* "i915:   client zerp2 pid 45: 149 batches, 1769 ms" (decimal) */
                         char ln[96]; uint32_t n = 0;
-                        const char *parts[2] = { "i915:   client ", k->name[0] ? k->name : "?" };
+                        const char *parts[2] = { "i915:   client ", kn[0] ? kn : "?" };
                         for (int pi = 0; pi < 2; pi++)
-                            for (const char *q = parts[pi]; *q && n < 60; q++) ln[n++] = *q;
-                        uint64_t vals[3] = { (uint64_t)k->pid, k->st_n, k->st_ns / 1000000 };
+                            for (const char *q = parts[pi]; *q && n < 40; q++) ln[n++] = *q;
+                        uint64_t vals[3] = { (uint64_t)kpid, kst_n, kst_ns / 1000000 };
                         const char *seps[3] = { " pid ", ": ", " batches, " };
                         for (int vi = 0; vi < 3; vi++) {
                             for (const char *q = seps[vi]; *q; q++) ln[n++] = *q;
-                            char d[24]; int dn = 0; uint64_t v = vals[vi];
+                            char d[24]; int dn = 0; uint64_t v = vals[vi] % 1000000000ull;
                             do { d[dn++] = (char)('0' + v % 10); v /= 10; } while (v && dn < 20);
                             while (dn) ln[n++] = d[--dn];
                         }
                         for (const char *q = " ms\r\n"; *q; q++) ln[n++] = *q;
                         ln[n] = 0;
                         serial_write_string(ln);
-                        k->st_n = k->st_ns = 0;
                     }
                 }
                 n_eb = busy_ns = 0;
@@ -862,6 +886,7 @@ static void eng_run(Req *r)
                 }
             }
             i915_engine_reset(e);                     /* (forcewake still held) */
+            x->hw[r->slot].skip = true;               /* its saved head stands before this very batch */
             g_resets++;
             /* refused from now on only when it keeps hanging the GPU (a
                third hang within 30 s), as Linux bans: banned at the first,
@@ -905,6 +930,7 @@ static void eng_thread(void *arg)
         kmutex_lock(&g_mtx);
         q->head = r->next;
         if (!q->head) q->tail = NULL;
+        q->done_ns[r->num % DONE_TIMES] = sched_clock_ns();
         q->done = r->num;
         Client *c = r->c;
         g_eng_at[me] = "freeing a request";
@@ -1157,7 +1183,7 @@ static int64_t execbuffer(Client *c, uint64_t argp)
     r->c = c; r->x = x; r->slot = slot; r->cls = cls;
     r->num = ++q->queued;
     for (uint32_t i = 0; i < r->nheld; i++) g_bos[r->held[i] - 1].last[cls] = r->num;
-    for (uint32_t i = 0; i < MAX_SYNCOBJ; i++) {
+    for (uint32_t i = 0; i < c->sync_top; i++) {
         if (!c->sync[i].used) continue;
         if (c->sync[i].fnum == ~0ull) { c->sync[i].fcls = cls; c->sync[i].fnum = r->num; }
         if (c->sync[i].pnum == ~0ull) { c->sync[i].pcls = cls; c->sync[i].pnum = r->num; }
@@ -1206,7 +1232,11 @@ static void sync_signal(Client *c, uint32_t h, uint64_t point)
 static bool sync_done(Client *c, uint32_t h, uint64_t point, bool *bad)
 {
     if (!h || h > MAX_SYNCOBJ || !c->sync[h - 1].used) { *bad = true; return true; }
-    if (point) return c->sync[h - 1].point >= point;
+    if (point) {
+        __typeof__(c->sync[0]) *s = &c->sync[h - 1];
+        return s->point >= point ||
+               (s->ppoint >= point && s->pnum && s->pnum != ~0ull && g_q[s->pcls & 1].done >= s->pnum);
+    }
     if (c->sync[h - 1].signaled) return true;
     return c->sync[h - 1].fnum && g_q[c->sync[h - 1].fcls].done >= c->sync[h - 1].fnum;
 }
@@ -1238,6 +1268,7 @@ static int64_t sync_wait(Client *c, uint64_t handles, uint64_t points, uint32_t 
             return 0;
         }
         if ((int64_t)sched_clock_ns() >= timeout_ns) return -ETIME;
+        if (sched_dying() || signal_actionable(sched_current())) return -4;   /* -EINTR: Mesa asks again */
         {
             static uint64_t said;
             uint64_t now = sched_clock_ns();
@@ -1273,6 +1304,7 @@ static int64_t syncobj(Client *c, uint32_t nr, uint64_t argp)
         for (uint32_t i = 0; i < MAX_SYNCOBJ; i++) {
             if (c->sync[i].used) continue;
             c->sync[i].used = true;
+            if (i + 1 > c->sync_top) c->sync_top = i + 1;
             c->sync[i].signaled = (a[1] & 1) != 0;    /* CREATE_SIGNALED */
             c->sync[i].fnum = 0;
             c->sync[i].point = 0;
@@ -1370,8 +1402,21 @@ static int64_t syncobj(Client *c, uint32_t nr, uint64_t argp)
         bool bad = false;
         bool done = sync_done(c, t.src, t.src_point, &bad);
         if (bad || !t.dst || t.dst > MAX_SYNCOBJ || !c->sync[t.dst - 1].used) return -EINVAL;
-        if (done) sync_signal(c, t.dst, t.dst_point);
-        else if (!t.dst_point) { c->sync[t.dst - 1].signaled = false; c->sync[t.dst - 1].fnum = 0; }
+        if (done) { sync_signal(c, t.dst, t.dst_point); return 0; }
+        /* not done yet: its fence itself goes over. (It was dropped: what
+           Mesa's vkQueuePresent hands on so was never signaled, and the
+           next present of that image waited for ever.) */
+        __typeof__(c->sync[0]) *f = &c->sync[t.src - 1], *d = &c->sync[t.dst - 1];
+        uint32_t cls = t.src_point ? f->pcls : f->fcls;
+        uint64_t num = t.src_point ? (f->ppoint >= t.src_point ? f->pnum : 0) : f->fnum;
+        if (!num || num == ~0ull) return -EINVAL;     /* no fence there (as Linux) */
+        if (t.dst_point) {
+            if (t.dst_point > d->ppoint) { d->ppoint = t.dst_point; d->pcls = cls; d->pnum = num; }
+        } else {
+            d->signaled = false;
+            d->fcls = cls;
+            d->fnum = num;
+        }
         return 0;
     }
     default:
@@ -1387,7 +1432,7 @@ static int64_t syncobj(Client *c, uint32_t nr, uint64_t argp)
    when both engines got that far. poll() says when; SYNC_IOC_MERGE and
    SYNC_IOC_FILE_INFO as Linux's sync_file. */
 
-#define MAX_SYNCFILES 256
+#define MAX_SYNCFILES 4096
 static struct { uint32_t refs; uint64_t num[2]; } g_sf[MAX_SYNCFILES];
 
 static uint32_t sf_new(uint64_t n0, uint64_t n1)
@@ -1439,6 +1484,33 @@ bool i915_syncfile_ready(uint32_t i, WaitQueue **wq)
     return true;
 }
 
+/* ioctls of a dma-buf fd: who still draws into the buffer, as a sync file
+   -- and a sync file handed to it (Chromium does both with every frame) */
+int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp)
+{
+    uint32_t b = idx & ~I915_CLIENT_BIT;
+    if ((uint32_t)request == 0x40086200) return 0;    /* DMA_BUF_IOCTL_SYNC: the CPU's caches see the GPU's writes */
+    if (!(idx & I915_CLIENT_BIT) || !b || b > MAX_BOS) return -25;    /* -ENOTTY: another card's */
+    struct { uint32_t flags; int32_t fd; } a;
+    if (copy_from_user(&a, (void *)argp, 8)) return -EFAULT;
+    int64_t err = 0;
+    kmutex_lock(&g_mtx);
+    Bo *bo = &g_bos[b - 1];
+    if (!bo->used) err = -EINVAL;
+    else if ((uint32_t)request == 0xC0086202) {       /* EXPORT_SYNC_FILE */
+        uint32_t sf = sf_new(bo->last[0] > g_q[0].done ? bo->last[0] : 0, bo->last[1] > g_q[1].done ? bo->last[1] : 0);
+        a.fd = sf ? drm_install_sync_fd(sf, true) : -ENOMEM;
+        if (a.fd < 0) { if (sf) i915_syncfile_put(sf); err = a.fd; }
+    } else if ((uint32_t)request == 0x40086203) {     /* IMPORT_SYNC_FILE */
+        uint64_t n[2];
+        if (!sf_nums(drm_sync_fd_idx(a.fd), n)) err = -EINVAL;
+        else for (int e = 0; e < 2; e++) if (n[e] > bo->last[e]) bo->last[e] = n[e];
+    } else err = -25;
+    kmutex_unlock(&g_mtx);
+    if (!err && (uint32_t)request == 0xC0086202 && copy_to_user((void *)argp, &a, 8)) return -EFAULT;
+    return err;
+}
+
 int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp)
 {
     uint64_t n[2];
@@ -1474,6 +1546,7 @@ int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp)
                 memcpy(e.obj, q ? "bcs" : "rcs", 4);
                 memcpy(e.drv, "i915", 5);
                 e.status = g_q[q].done >= n[q] ? 1 : 0;
+                if (e.status) e.ts = done_time(q, n[q]);
                 if (copy_to_user((void *)(f.info + (uint64_t)k * sizeof e), &e, sizeof e)) return -EFAULT;
                 k++;
             }

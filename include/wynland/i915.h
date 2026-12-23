@@ -37,6 +37,7 @@ typedef struct {
     GpuMem ring;                                      /* 4 KB */
     uint32_t tail;
     bool ran;                                         /* submitted before: restore its state */
+    bool skip;                                        /* its request hung: the next one starts after it */
     uint64_t pml4;                                    /* 0: GGTT only */
     bool inval;                                       /* invalidate the TLB before a request (blitter) */
     bool stamp;                                       /* the engine's timestamp before and after */
