@@ -119,7 +119,7 @@ static uint8_t g_pmk[32], g_ptk[48], g_snonce[32], g_anonce[32];
 static uint8_t g_mac[6], g_ap[6], g_rsn[24];
 static uint8_t g_last_rc[8];
 static int g_hs, g_hs_msg1;                    /* 0: nothing yet, 1: message 2 sent, 2: keys in */
-static bool g_linkup, g_wrong_mic, g_mic3;   /* (g_mic3: message 3 itself failed the check) */
+static bool g_linkup, g_wrong_mic;
 
 /* PRF-SHA1 (802.11i 8.5.1.1) */
 static void prf(const uint8_t *key, int klen, const char *label, const uint8_t *data, int dlen, uint8_t *out, int outlen)
@@ -257,6 +257,8 @@ static bool find_gtk(const uint8_t *d, int n, uint8_t *id, uint8_t *gtk)
     return false;
 }
 
+static uint8_t g_gtk[16], g_gid;                /* the group key in the card */
+
 static void handle_key(const uint8_t *f, int n)
 {
     if (n < KEYHDR || f[1] != 3 || (f[4] != 2 && f[4] != 254)) return;
@@ -269,9 +271,14 @@ static void handle_key(const uint8_t *f, int n)
 
     if (pairwise && ack && !mic) {                      /* message 1: ANonce -> PTK, message 2 */
         memcpy(g_anonce, f + 17, 32);
-        int rf = open("/dev/urandom", O_RDONLY);
-        if (rf < 0 || read(rf, g_snonce, 32) != 32) { logf_("wifid: no random numbers"); if (rf >= 0) close(rf); return; }
-        close(rf);
+        /* one SNonce a handshake: message 1 again (our answer was slow) must
+           not change it, or message 3, made from the first, fails its check
+           and a good password looks wrong */
+        if (g_hs != 1) {
+            int rf = open("/dev/urandom", O_RDONLY);
+            if (rf < 0 || read(rf, g_snonce, 32) != 32) { logf_("wifid: no random numbers"); if (rf >= 0) close(rf); return; }
+            close(rf);
+        }
         derive_ptk();
         memcpy(g_last_rc, rc, 8);
         g_hs = 1;
@@ -284,7 +291,7 @@ static void handle_key(const uint8_t *f, int n)
     if (pairwise && ack && mic && install_) {           /* message 3: the keys, message 4 */
         if (memcmp(f + 17, g_anonce, 32)) { logf_("wifid: message 3 with another ANonce"); return; }
         if (memcmp(rc, g_last_rc, 8) <= 0 && g_hs == 2) { return; }      /* a replay of the last one */
-        if (!check_mic(f, n)) { logf_("wifid: message 3: WRONG MIC (the password?)"); g_wrong_mic = g_mic3 = true; return; }
+        if (!check_mic(f, n)) { logf_("wifid: message 3: WRONG MIC (the password?)"); g_wrong_mic = true; return; }
         uint8_t kd[256], gtk[16], gid = 0;
         int kl = kdlen;
         if (enc) {
@@ -295,8 +302,12 @@ static void handle_key(const uint8_t *f, int n)
         memcpy(g_last_rc, rc, 8);
         send_key_ptk(0x030a, rc, NULL, NULL, 0);
         logf_("wifid: handshake message 3 -> 4");
-        install(0, 0, g_ptk + 32);
-        install(1, gid, gtk);
+        /* message 3 again (our message 4 was lost): answered, but the same
+           key is not loaded twice -- that starts its packet counter anew */
+        if (g_hs != 2) install(0, 0, g_ptk + 32);
+        if (g_hs != 2 || gid != g_gid || memcmp(gtk, g_gtk, 16)) install(1, gid, gtk);
+        memcpy(g_gtk, gtk, 16);
+        g_gid = gid;
         g_hs = 2;
         memset(gtk, 0, sizeof gtk);
         return;
@@ -345,10 +356,10 @@ static bool make_rsn(const Net *n)
 }
 
 /* ---- the networks seen, the networks known ---------------------------------- */
-#define MAX_SEEN  64
+#define MAX_SEEN  192                           /* access points, not names: a name has several */
 #define MAX_KNOWN 32
 typedef struct { char ssid[33]; Net n; char sec[12]; } Seen;
-typedef struct { char ssid[33]; char psk[64]; bool saved; bool bad; uint8_t refused; } Known;
+typedef struct { char ssid[33]; char psk[64]; bool saved; bool bad; uint8_t refused; bool worked; } Known;
 static Seen g_seen[MAX_SEEN], g_fresh[MAX_SEEN];  /* the last scan's; the one coming in */
 static int g_nseen, g_nfresh;
 static bool g_bgscan;                           /* a scan while connected */
@@ -474,7 +485,7 @@ static void join(Seen *s, Known *k)
     memcpy(j + 8, g_rsn, 22);
     g_hs = 0;
     g_hs_msg1 = 0;
-    g_wrong_mic = g_mic3 = false;
+    g_wrong_mic = false;
     g_linkup = false;
     dev_send(j, sizeof j);
     g_state = ST_JOINING;
@@ -483,7 +494,22 @@ static void join(Seen *s, Known *k)
     logf_("wifid: joining \"%s\" (channel %u, %d dBm)", s->ssid, s->n.ch, s->n.rssi);
 }
 
-/* after a scan: the wanted network, else the best known one (5 GHz preferred a little) */
+/* the access point that refused us last: another of the same name first, for a while */
+static uint8_t g_avoid[6];
+static uint64_t g_avoid_until;
+static void avoid_ap(void) { memcpy(g_avoid, g_ap, 6); g_avoid_until = now_ms() + 300000; }
+
+/* 5 GHz whenever it is good enough: 2.4 GHz is nearly always the stronger
+   one, and many times slower */
+static int ap_score(const Seen *s)
+{
+    int v = s->n.rssi;
+    if (s->n.ch > 14) v += s->n.rssi >= -70 ? 50 : s->n.rssi >= -76 ? 8 : 0;
+    if (now_ms() < g_avoid_until && !memcmp(s->n.bssid, g_avoid, 6)) v -= 80;
+    return v;
+}
+
+/* after a scan: the wanted network, else the best known one */
 static void pick(void)
 {
     Seen *best = NULL;
@@ -494,7 +520,7 @@ static void pick(void)
         Known *k = known_find(s->ssid);
         if (!k || k->bad || strcmp(s->sec, "wpa2")) continue;
         if (g_want[0] && strcmp(g_want, s->ssid)) continue;
-        int score = s->n.rssi + (s->n.ch > 14 && s->n.rssi > -72 ? 12 : 0);
+        int score = ap_score(s);
         if (score > bs) { bs = score; best = s; bk = k; }
     }
     if (best) { join(best, bk); return; }
@@ -525,7 +551,7 @@ static void on_event(const uint8_t *e, int n)
         char ssid[33];
         memcpy(ssid, e + 10, (size_t)sl);
         ssid[sl] = 0;
-        for (int i = 0; i < g_nfresh; i++) if (!strcmp(g_fresh[i].ssid, ssid)) { sl = -1; break; }   /* (strongest first) */
+        for (int i = 0; i < g_nfresh; i++) if (!memcmp(g_fresh[i].n.bssid, e + 1, 6)) { sl = -1; break; }
         if (sl < 0) break;
         Seen *s = &g_fresh[g_nfresh++];
         snprintf(s->ssid, sizeof s->ssid, "%s", ssid);
@@ -552,7 +578,8 @@ static void on_event(const uint8_t *e, int n)
         logf_("wifid: could not join: stage %u, status %u", le16(e + 1), le16(e + 3));
         snprintf(g_reason, sizeof g_reason, "the access point refused us");
         g_state = ST_IDLE;
-        g_next_scan = now_ms() + 10000;
+        avoid_ap();
+        g_next_scan = now_ms() + 3000;
         break;
     case 0x85:
         if (n > 7) handle_key(e + 7, n - 7);
@@ -562,7 +589,7 @@ static void on_event(const uint8_t *e, int n)
         g_state = ST_CONNECTED;
         g_want[0] = 0;
         logf_("wifid: LINK UP -- WPA2 handshake done");
-        { Known *k = known_find(g_cur); if (k) k->refused = 0; }
+        { Known *k = known_find(g_cur); if (k) { k->refused = 0; k->worked = true; } }
         break;
     case 0x87:
         logf_("wifid: link down, reason %u", le16(e + 1));
@@ -584,10 +611,11 @@ static void tick(void)
         /* message 1 again and again says our message 2 was refused: the
            password, most likely -- or the card's link (the kernel tries
            the join again more simply, drivers/net/iwx.c): a few times
-           before the password is given up; a wrong message 3 at once */
-        if (g_wrong_mic && k && !g_mic3 && ++k->refused < 4) {
+           before the password is given up */
+        avoid_ap();
+        if (g_wrong_mic && k && ++k->refused < (k->worked ? 12 : 4)) {
             snprintf(g_reason, sizeof g_reason, "the handshake did not finish");
-            logf_("wifid: \"%s\": message 2 refused (%u of 4 before the password counts as wrong)", g_cur, k->refused);
+            logf_("wifid: \"%s\": message 2 refused (%u times; the password counts as wrong after 4, 12 if it has worked)", g_cur, k->refused);
         } else if (g_wrong_mic && k) {
             k->bad = true;
             snprintf(g_reason, sizeof g_reason, "wrong password");
@@ -633,6 +661,9 @@ static void request(int fd, char *l)
         out(fd, "auto\t%d\n", g_auto ? 1 : 0);
     } else if (!strcmp(l, "list")) {
         for (int i = 0; i < g_nseen; i++) {
+            bool again = false;                         /* a name once, its strongest (they come sorted) */
+            for (int j = 0; j < i && !again; j++) again = !strcmp(g_seen[j].ssid, g_seen[i].ssid);
+            if (again) continue;
             Known *k = known_find(g_seen[i].ssid);
             out(fd, "net\t%s\t%d\t%u\t%s\t%d\t%d\n", g_seen[i].ssid, g_seen[i].n.rssi, g_seen[i].n.ch, g_seen[i].sec,
                 k ? (k->bad ? 2 : 1) : 0, (g_state == ST_CONNECTED && !strcmp(g_cur, g_seen[i].ssid)) ? 1 : 0);

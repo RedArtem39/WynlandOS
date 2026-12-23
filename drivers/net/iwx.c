@@ -47,6 +47,7 @@
 #include <wynland/sched.h>
 #include <wynland/vfs.h>
 #include <wynland/spinlock.h>
+#include <wynland/heap.h>
 
 extern void serial_write_string(const char *s);
 extern void uint_to_hex(uint64_t v, char *buf);
@@ -603,7 +604,7 @@ static uint8_t g_resp[4096];                    /* its reply's payload */
 static uint32_t g_resp_len;
 static uint8_t g_resp_flags;
 static int g_tx_cur;
-static int g_unknown_said;
+static uint8_t g_unknown_said[32];          /* a bit a code, group << 8 | code folded */
 
 /* the networks seen */
 typedef struct {
@@ -616,7 +617,10 @@ typedef struct {
     uint8_t sco;                                /* HT: secondary channel 0 none, 1 above, 3 below */
     uint8_t vht_width, vht_center;              /* VHT operation: 0 20/40, 1 80 MHz; the centre channel */
 } Bss;
-#define MAX_BSS 64
+static volatile bool g_dev_ready;                /* /dev/wifi is there */
+static volatile uint32_t g_beacons, g_missed;  /* our access point: beacons heard, missed in a row */
+static volatile uint64_t g_beacon_ms;
+#define MAX_BSS 192
 static Bss g_bss[MAX_BSS];
 static int g_nbss;
 static Bss g_ap;                                /* the access point being joined */
@@ -736,15 +740,26 @@ static void handle_frame(const uint8_t *p, uint32_t plen)
     n->sco = sco; n->vht_width = vw; n->vht_center = vc;
     if (rssi > n->rssi) n->rssi = rssi;
     if (g_ctx_mac && same6(bssid, g_ap.bssid)) {      /* our access point's beacon: the DTIM timing */
+        g_beacons++;
+        g_beacon_ms = timer_get_ms();
         g_ap_tsf = ((uint64_t)ld32(f + body + 4) << 32) | ld32(f + body);
         g_ap_gp2 = ld32(p + 36);
         g_ap_dtimcnt = dtimcnt;
     }
 }
 
+/* the firmware missed beacons of our access point (iwx_missed_beacons_notif) */
+static void missed_beacons(const uint8_t *p, uint32_t plen)
+{
+    if (plen < 12) return;
+    g_missed = ld32(p + 4);                     /* in a row, nothing else heard either */
+}
+
 static void say_notif(uint8_t grp, uint8_t code, uint32_t plen)
 {
-    if (g_unknown_said++ >= 24) return;
+    uint8_t slot = (uint8_t)(code ^ (uint8_t)(grp * 37));       /* each kind once: one of them comes all the time */
+    if (g_unknown_said[slot >> 3] & (1u << (slot & 7))) return;
+    g_unknown_said[slot >> 3] |= (uint8_t)(1u << (slot & 7));
     char b[96], *q = put_s(b, "wifi: notification group 0x");
     q = put_x2(q, grp);
     q = put_s(q, " code 0x");
@@ -764,6 +779,7 @@ static void handle_pkt(uint8_t grp, uint8_t code, uint8_t idx, uint8_t qid, cons
         g_cmd_done = true;
         return;
     }
+    if ((grp & 0x3f) == 3 && code == 0xf6) { missed_beacons(p, plen); return; }
     if ((grp & 0x3f) > GRP_LONG) { say_notif(grp, code, plen); return; }
     switch (code) {
     case CMD_ALIVE:
@@ -796,6 +812,9 @@ static void handle_pkt(uint8_t grp, uint8_t code, uint8_t idx, uint8_t qid, cons
             say("  for command ", p[4]);
         }
         break;
+    case 0xa2:                                  /* MISSED_BEACONS_NOTIFICATION */
+        missed_beacons(p, plen);
+        break;
     case 0x1c:                                  /* TX_CMD: a frame of ours went out (or not) */
         tx_done(p, plen);
         break;
@@ -806,6 +825,8 @@ static void handle_pkt(uint8_t grp, uint8_t code, uint8_t idx, uint8_t qid, cons
     }
 }
 
+static bool netrx_full(void);
+
 static void rx_drain(void)
 {
     uint16_t hw = *(volatile uint16_t *)g_rx_stat.virt & 0xfff;
@@ -813,6 +834,7 @@ static void rx_drain(void)
     if (hw == g_rx_cur) return;
     int seen = 0;
     while (g_rx_cur != hw && seen++ < RX_RING) {
+        if (netrx_full() && g_wait_idx < 0) break;   /* the stack is behind: the rest stays in the card's buffers */
         const uint8_t *b = (const uint8_t *)g_rxbuf[g_rx_cur].virt;
         uint32_t off = 0;
         while (off + 8 < RBUF_SIZE) {
@@ -827,7 +849,7 @@ static void rx_drain(void)
         g_rx_cur = (g_rx_cur + 1) % RX_RING;
     }
     /* what has been read, back to the card (aligned by 8, as iwx does) */
-    uint16_t back = hw == 0 ? RX_RING - 1 : hw - 1;
+    uint16_t back = g_rx_cur == 0 ? RX_RING - 1 : g_rx_cur - 1;
     wr(RFH_Q0_FRBDCB_WIDX_TRG, back & ~7u);
 }
 
@@ -934,6 +956,7 @@ static bool send_cmd(const char *what, uint32_t id, const void *data, uint32_t l
         sayx(g_fw_error ? "command failed (firmware error):" : "NO REPLY to the command:");
         sayx(what);
         sticklog_flush_now();
+        if (g_dev_ready) g_fw_error = true;     /* it hangs: started again by its thread */
         return false;
     }
     if (g_resp_flags & CMD_FAILED_MSK) { sayx("the firmware REFUSED the command:"); sayx(what); return false; }
@@ -1220,9 +1243,9 @@ static void list_networks(void)
 /* ---- the queues between the card's thread and the rest ------------------ */
 typedef struct { uint16_t len; uint8_t d[1700]; } Pkt;
 #define EV_MAX      96
-#define NETRX_MAX   48
-#define REQ_MAX     8
-static Pkt g_ev[EV_MAX], g_netrx[NETRX_MAX], g_req[REQ_MAX];
+#define NETRX_MAX   1024                        /* 1.7 MB, from the heap: a burst of the window's size */
+#define REQ_MAX     32
+static Pkt g_ev[EV_MAX], *g_netrx, g_req[REQ_MAX];
 static int g_ev_h, g_ev_t, g_netrx_h, g_netrx_t, g_req_h, g_req_t;
 static Spinlock g_ev_lock = SPINLOCK_INIT("wifi-ev");
 static Spinlock g_netrx_lock = SPINLOCK_INIT("wifi-netrx");
@@ -1255,6 +1278,11 @@ static int ring_get(Pkt *ring, int max, int *h, int *t, Spinlock *lk, void *out,
     spin_unlock_irqrestore(lk, fl);
     return (int)n;
 }
+static bool netrx_full(void)
+{
+    int used = (g_netrx_h - g_netrx_t + NETRX_MAX) % NETRX_MAX;
+    return used > NETRX_MAX - 64;               /* (a buffer of the card's holds a few frames) */
+}
 static void ev_push(const uint8_t *a, uint32_t al, const uint8_t *b, uint32_t bl)
 {
     ring_put(g_ev, EV_MAX, &g_ev_h, &g_ev_t, &g_ev_lock, a, al, b, bl);
@@ -1271,6 +1299,7 @@ static volatile int g_auth_status = -1, g_assoc_status = -1;
 static volatile uint16_t g_aid;
 static volatile bool g_ptk, g_gtk, g_link_up, g_link_lost;
 static volatile uint16_t g_lost_reason;
+static uint64_t g_link_ms;                      /* when the link came up */
 static int g_rate_ver = 1;                      /* rate_n_flags version of this firmware */
 
 static int notif_ver(uint8_t grp, uint8_t cmd)
@@ -1285,6 +1314,8 @@ static Dma g_mq, g_mq_bc, g_mqbuf[TX_RING];
 static int g_mq_cur, g_mq_inflight;
 static Spinlock g_mq_lock = SPINLOCK_INIT("wifi-mq");
 static uint32_t g_tx_ok, g_tx_fail;
+static bool g_mq_open;                          /* frames may go out (g_mq_lock): not while the queue is removed */
+static uint64_t g_mq_wait, g_mq_last;           /* the first frame since the last answer (0: none), the last frame */
 
 static void tx_done(const uint8_t *p, uint32_t plen)
 {
@@ -1292,6 +1323,7 @@ static void tx_done(const uint8_t *p, uint32_t plen)
     uint16_t st = ld16(p + 40) & 0xff;
     uint64_t fl = spin_lock_irqsave(&g_mq_lock);
     if (g_mq_inflight > 0) g_mq_inflight--;
+    g_mq_wait = 0;
     spin_unlock_irqrestore(&g_mq_lock, fl);
     if (st == 1 || st == 2) { g_tx_ok++; return; }       /* SUCCESS, DIRECT_DONE */
     if (++g_tx_fail <= 12) say("a frame was not sent, TX status ", st);
@@ -1317,7 +1349,9 @@ static bool tx_frame(const uint8_t *hdr, const uint8_t *pre, uint32_t prel,
     uint32_t len = 24 + prel + blen;
     if (len > 4096 - 24 || !g_mq.virt) return false;
     uint64_t fl = spin_lock_irqsave(&g_mq_lock);
-    if (g_mq_inflight >= 200) { spin_unlock_irqrestore(&g_mq_lock, fl); return false; }
+    if (g_mq_inflight >= 200 || !g_mq_open) { spin_unlock_irqrestore(&g_mq_lock, fl); return false; }
+    g_mq_last = timer_get_ms();
+    if (!g_mq_wait) g_mq_wait = g_mq_last;
     int idx = g_mq_cur;
     uint8_t *c = (uint8_t *)g_mqbuf[idx].virt;
     memset(c, 0, 24);
@@ -1383,7 +1417,7 @@ static bool queue_cfg(bool enable)
             uint32_t tid = MGMT_TID;            /* remove: sta_mask, tid (u32) */
             memcpy(c + 8, &tid, 4);
         }
-        return send_cmd(enable ? "SCD_QUEUE_CONFIG (add)" : "SCD_QUEUE_CONFIG (remove)", WIDE(GRP_DATA_PATH, 0x17), c, enable ? 36 : 12);
+        return send_cmd(enable ? "SCD_QUEUE_CONFIG (add)" : "SCD_QUEUE_CONFIG (remove)", WIDE(GRP_DATA_PATH, 0x17), c, sizeof c);
     }
     say("unsupported TX queue config version ", (uint64_t)ver);
     return false;
@@ -1396,6 +1430,7 @@ static bool enable_queue(void)
         if (!g_mqbuf[i].virt && !dma_alloc(&g_mqbuf[i], 4096)) return false;
     g_mq_cur = 0;
     g_mq_inflight = 0;
+    g_mq_wait = 0;
     if (!queue_cfg(true)) return false;
     if (g_resp_len >= 6) {
         say("  queue ", ld16(g_resp));
@@ -1403,6 +1438,7 @@ static bool enable_queue(void)
         if (ld16(g_resp) != MQ_ID || ld16(g_resp + 4) != 0) { sayx("the firmware gave another queue / pointer"); return false; }
     }
     g_ctx_queue = true;
+    g_mq_open = true;
     return true;
 }
 
@@ -1618,6 +1654,39 @@ static void addba_decline(const uint8_t *f, uint32_t flen)
     tx_frame(h, b, sizeof b, 0, 0, TXF_RATE | TXF_NOENC, rate_mgmt());
 }
 
+/* before the station goes (iwx_flush_sta): no more frames for it, what is
+   queued thrown away, then the queue itself -- the firmware asserts on
+   REMOVE_STA with a queue still there (UMAC 0x20103620 on the laptop) */
+static void ctx_sta_drain(bool on)
+{
+    AddSta s;
+    memset(&s, 0, sizeof s);
+    s.add_modify = 1;
+    s.station_flags_msk = 1u << 12;                          /* DRAIN_FLOW */
+    s.station_flags = on ? 1u << 12 : 0;
+    send_cmd(on ? "ADD_STA (drain)" : "ADD_STA (drained)", 0x18, &s, sizeof s);
+}
+static void queue_close(void)
+{
+    uint64_t fl = spin_lock_irqsave(&g_mq_lock);
+    g_mq_open = false;
+    spin_unlock_irqrestore(&g_mq_lock, fl);
+}
+static void queue_remove(void)
+{
+    queue_close();
+    for (int i = 0; i < 100 && g_mq_inflight > 0 && !g_fw_error; i++) { service(); sched_sleep_ms(1); }
+    if (g_ctx_sta) {
+        uint8_t f[8] = { 0, 0, 0, 0, 0xff, 0xff, 0, 0 };     /* station 0, every tid */
+        ctx_sta_drain(true);
+        send_cmd("TXPATH_FLUSH", 0x1e, f, sizeof f);
+        ctx_sta_drain(false);
+    }
+    queue_cfg(false);
+    g_mq_inflight = 0;
+    g_mq_wait = 0;
+}
+
 static bool ctx_sta_remove(void)
 {
     uint32_t r = 0;                                          /* struct iwx_rm_sta_cmd: sta 0 */
@@ -1748,7 +1817,7 @@ static void data_rx(const uint8_t *f, uint32_t flen, uint8_t flags2, uint32_t st
         memcpy(eth, f + 4, 6);                                  /* destination (address 1) */
         memcpy(eth + 6, f + 16, 6);                             /* source (address 3) */
         eth[12] = llc[6]; eth[13] = llc[7];
-        ring_put(g_netrx, NETRX_MAX, &g_netrx_h, &g_netrx_t, &g_netrx_lock, eth, sizeof eth, llc + 8, pl);
+        if (g_netrx) ring_put(g_netrx, NETRX_MAX, &g_netrx_h, &g_netrx_t, &g_netrx_lock, eth, sizeof eth, llc + 8, pl);
     }
 }
 
@@ -1798,22 +1867,27 @@ static bool wait_status(volatile int *st, uint32_t ms)
      0  legacy, as step 3 */
 static bool g_ht_on;
 static int g_ht_level = 3;
+static uint8_t g_ht_bssid[6];                   /* whose level it is */
+static int g_ht_fails;
+static void ht_step_down(void)
+{
+    if (++g_ht_fails < 2) return;
+    g_ht_fails = 0;
+    g_ht_level--;
+    say("the handshake did not complete, twice: HT level now (3 all, 2 20 MHz, 1 no rate scaling, 0 legacy) ",
+        (uint64_t)g_ht_level);
+}
 static int ht_level(void) { return g_ht_on && g_ap.ch > 14 ? g_ht_level : 0; }
 
 static void teardown(void)
 {
     /* associated, but no keys: the handshake did not complete -- the next
        join one level down */
-    if (g_ctx_sta && g_assoc_status == 0 && !g_ptk && ht_level() > 0) {
-        g_ht_level--;
-        say("the handshake did not complete: HT level now (3 all, 2 20 MHz, 1 no rate scaling, 0 legacy) ",
-            (uint64_t)g_ht_level);
-    }
+    if (g_ctx_sta && g_assoc_status == 0 && !g_ptk && ht_level() > 0) ht_step_down();
     g_link_up = false;
     g_ptk = g_gtk = false;
     g_wide = g_tlc = false;
-    int qv = cmd_ver(GRP_DATA_PATH, 0x17);
-    if (g_ctx_queue && (qv == 0 || qv == 99)) queue_cfg(false);   /* (the new command: the station's removal does it) */
+    if (g_ctx_queue) queue_remove();
     g_ctx_queue = false;
     if (g_ctx_sta) { ctx_sta_remove(); g_ctx_sta = false; }
     if (g_ctx_bind) { ctx_binding(ACT_REMOVE); g_ctx_bind = false; }
@@ -1834,6 +1908,8 @@ static void connect_ap(const uint8_t *bssid, const uint8_t *rsn, uint32_t rsnlen
     if (i == g_nbss) { sayx("connect: that network is not in the scan"); ev_simple(0x84, 1, 0xfffe); return; }
     if (g_ctx_mac) teardown();
     g_ap = g_bss[i];
+    if (!same6(g_ht_bssid, bssid)) { memcpy(g_ht_bssid, bssid, 6); g_ht_level = 3; g_ht_fails = 0; }
+    g_beacons = g_missed = 0;
     const int lvl = ht_level();
     if (lvl == 0) g_ap.ht = g_ap.vht = g_ap.wmm = false;      /* (as step 3 joined: legacy rates, no QoS) */
     g_rate_ver = (notif_ver(GRP_LONG, 0x1c) != 99 && notif_ver(GRP_LONG, 0x1c) > 6) ? 2 : 1;
@@ -1886,9 +1962,11 @@ static void connect_ap(const uint8_t *bssid, const uint8_t *rsn, uint32_t rsnlen
     send_cmd("MCAST_FILTER", 0xd0, mc, sizeof mc);
     uint8_t pw[40];
     memset(pw, 0, sizeof pw);
-    pw[4] = 25;                                                 /* keep-alive 25 s, no power saving */
+    pw[6] = 25;                                                 /* keep_alive_seconds; flags (at 4) 0: no power saving */
     send_cmd("MAC_POWER", 0xa9, pw, sizeof pw);
-    if (lvl < 2) sayx("no rate scaling (HT level): data at 24 Mbit/s");
+    /* (2.4 GHz: legacy rates, but the firmware picks among them -- at a
+       fixed 24 Mbit/s a busy band lost our ACKs and lookups) */
+    if (lvl < 2 && !(g_ht_on && g_ap.ch <= 14)) sayx("no rate scaling (HT level): data at 24 Mbit/s");
     else if (!tlc_config()) sayx("no rate scaling: data at 24 Mbit/s");
     ev_simple(0x83, g_aid & 0x7ff, 0);
 }
@@ -1912,6 +1990,9 @@ static bool set_key(uint8_t kind, uint8_t keyid, const uint8_t *tk, const uint8_
     if (kind) g_gtk = true; else g_ptk = true;
     if (g_ptk && g_gtk && !g_link_up) {
         g_link_up = true;
+        g_ht_fails = 0;
+        g_link_ms = g_beacon_ms = timer_get_ms();
+        g_missed = 0;
         step("LINK UP: both keys in");
         ev_simple(0x86, 0, 0);
     }
@@ -1940,12 +2021,21 @@ static void scan_events(void)
     ev_simple(0x82, (uint16_t)g_nbss, 0);
 }
 
+static void handle_req(const uint8_t *r, uint32_t n);
+
 static void scan_once(void)
 {
     /* (associated: a background scan -- the firmware keeps coming back to our channel) */
     if (!start_scan(g_ctx_mac)) { ev_simple(0x82, 0, 0); return; }
+    static uint8_t r[sizeof g_req[0].d];
     for (uint64_t until = timer_get_ms() + 20000; !g_scan_done && !g_fw_error && timer_get_ms() < until;) {
         service();
+        /* a rekey's answer and its keys do not wait for the scan's end: the AP drops us after 3 s */
+        uint8_t next = g_req_h != g_req_t ? g_req[g_req_t].d[0] : 0xff;
+        if (next == 0x03 || next == 0x04) {
+            int n = ring_get(g_req, REQ_MAX, &g_req_h, &g_req_t, &g_req_lock, r, sizeof r);
+            if (n > 0) handle_req(r, (uint32_t)n);
+        }
         sched_sleep_ms(2);
     }
     list_networks();
@@ -1987,16 +2077,18 @@ bool iwx_net_send(const void *data, uint32_t len)
 {
     if (!g_link_up || len < 14 || len > 1514) return false;
     const uint8_t *d = (const uint8_t *)data;
+    /* an upload leaves room for the rest (lookups, ACKs): TCP sends again by itself */
+    if (len > 300 && d[12] == 0x08 && d[13] == 0x00 && d[23] == 6 && g_mq_inflight >= 160) return false;
     return send_eth(d, d + 12, d + 14, len - 14, false);
 }
 
 int iwx_net_receive(void *buf, uint32_t max)
 {
+    if (!g_netrx) return 0;
     return ring_get(g_netrx, NETRX_MAX, &g_netrx_h, &g_netrx_t, &g_netrx_lock, buf, max);
 }
 
 /* ---- what the program uses: /dev/wifi (root's) ------------------------------------------ */
-static volatile bool g_dev_ready;
 bool iwx_dev_present(void) { return g_dev_ready; }
 
 int iwx_dev_write(const void *buf, uint32_t len)
@@ -2022,13 +2114,10 @@ static bool card_boot(void);
    -- wifid joins again by itself. A few times a boot at most. */
 static bool card_restart(void)
 {
-    static int restarts;
-    if (++restarts > 3) { sayx("the card failed too often: Wi-Fi off until the next boot"); return false; }
+    g_link_up = false;
+    queue_close();
     step("restarting the card after the firmware error");
-    if (g_ctx_sta && g_assoc_status == 0 && !g_ptk && ht_level() > 0) {   /* (teardown's rule: no commands now) */
-        g_ht_level--;
-        say("the handshake did not complete: HT level now ", (uint64_t)g_ht_level);
-    }
+    if (g_ctx_sta && g_assoc_status == 0 && !g_ptk && ht_level() > 0) ht_step_down();   /* (teardown's rule: no commands now) */
     /* iwx_stop_device: interrupts off, RX DMA stopped, bus mastering
        stopped (iwx_apm_stop), the processor reset */
     wr(CSR_INT_MASK, 0);
@@ -2063,6 +2152,7 @@ static bool card_restart(void)
     g_wide = g_tlc = false;
     g_addba = false;
     g_mq_cur = g_mq_inflight = 0;
+    g_mq_wait = 0;
     memset(g_rx_free.virt, 0, (size_t)g_rx_free.pages * 4096);
     memset(g_rx_used.virt, 0, (size_t)g_rx_used.pages * 4096);
     memset(g_rx_stat.virt, 0, (size_t)g_rx_stat.pages * 4096);
@@ -2074,22 +2164,57 @@ static bool card_restart(void)
     return true;
 }
 
-/* the card's thread after the first scan: it serves the program and the stack */
+/* A link that died without a word: the beacons stopped (the router was
+   switched off, changed its channel, or we walked away), or the card
+   answers no frame any more. */
+static void link_watch(void)
+{
+    uint64_t now = timer_get_ms();
+    uint64_t fl = spin_lock_irqsave(&g_mq_lock);
+    bool hung = g_mq_open && g_mq_wait && now - g_mq_wait > 8000;
+    if (g_mq_open && !g_mq_wait && g_mq_inflight > 0 && now - g_mq_last > 10000) g_mq_inflight = 0;   /* (an answer that never came) */
+    spin_unlock_irqrestore(&g_mq_lock, fl);
+    if (hung) { sayx("no answer to a frame in 8 s: the card hangs"); g_fw_error = true; return; }
+    if (!g_link_up || g_link_lost) return;
+    static uint64_t said;
+    if (said != g_link_ms && now - g_link_ms > 30000) { said = g_link_ms; say("beacons in the link's first 30 s ", g_beacons); }
+    /* (the silence counts only where the firmware hands us the beacons at all) */
+    if (g_missed >= 60 || (g_beacons >= 50 && now - g_beacon_ms > 8000)) {
+        say("the access point is not heard any more; beacons missed ", g_missed);
+        g_lost_reason = 0xfffd;
+        g_link_lost = true;
+    }
+}
+
+/* the card's thread after the first scan: it serves the program and the
+   stack. It never ends: a card that failed is started again, the pauses
+   growing while it does not come back or fails at once. */
 static void wifi_main(void)
 {
     static uint8_t r[sizeof g_req[0].d];
-    g_dev_ready = true;
-    step("ready for wifid (/dev/wifi)");
+    int fails = 0;
+    uint64_t up_ms = timer_get_ms();
+    if (!g_fw_error) {
+        g_dev_ready = true;
+        step("ready for wifid (/dev/wifi)");
+    }
     for (;;) {
         service();
         if (g_fw_error) {
-            sayx("the card stopped (firmware error)");
+            static const uint16_t pause_s[] = { 0, 1, 5, 30, 60, 300 };
+            if (timer_get_ms() - up_ms > 300000) fails = 0;     /* (it ran well for 5 minutes) */
+            g_link_up = false;
+            sayx("the card stopped");
             ev_simple(0x87, 0xffff, 0);
-            if (!card_restart()) return;
+            if (fails) sched_sleep_ms((uint64_t)pause_s[fails < 6 ? fails : 5] * 1000);
+            fails++;
+            if (!card_restart()) { g_fw_error = true; up_ms = timer_get_ms(); continue; }
+            up_ms = timer_get_ms();
             continue;
         }
         int n = ring_get(g_req, REQ_MAX, &g_req_h, &g_req_t, &g_req_lock, r, sizeof r);
         if (n > 0) handle_req(r, (uint32_t)n);
+        link_watch();
         if (g_addba) { g_addba = false; if (g_ctx_mac) addba_decline(g_addba_frame, sizeof g_addba_frame); }
         if (g_link_lost && g_ctx_mac) {
             g_link_lost = false;
@@ -2108,10 +2233,10 @@ static void wifi_up(void)
     say("  more capability bits ", ((uint64_t)g_capa[3] << 32) | g_capa[2]);
     say("command versions ", (uint64_t)g_ncmdver);
     say("scan channels at most ", g_n_scan_channels);
-    if (!radio_up()) { step("the radio did not come up -- step 2 stops here"); return; }
+    if (!radio_up()) { step("the radio did not come up: again"); g_fw_error = true; wifi_main(); return; }
     step("RADIO UP");
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (!start_scan(false)) return;
+        if (!start_scan(false)) { g_fw_error = true; break; }
         for (uint64_t until = timer_get_ms() + 20000; !g_scan_done && !g_fw_error && timer_get_ms() < until;) {
             service();
             sched_sleep_ms(2);
@@ -2201,7 +2326,10 @@ static void wifi_thread(void *arg)
     if (!read_firmware(fw)) return;
     step("allocate the queues");
     if (!alloc_queues()) return;
+    g_netrx = (Pkt *)kmalloc(sizeof(Pkt) * NETRX_MAX);
+    if (!g_netrx) { sayx("no memory for the frames"); return; }
     if (card_boot()) { step("FIRMWARE ALIVE -- step 1 done"); wifi_up(); }
+    else { g_fw_error = true; wifi_main(); }
 }
 
 /* the card reset, its firmware started (iwx_start_hw, iwx_start_fw):
