@@ -22,7 +22,7 @@ void kmutex_lock(KMutex *m)
         spin_unlock_irqrestore(&m->lock, f);
         return;
     }
-    uint64_t t0 = m->owner ? timer_get_ms() : 0;
+    uint64_t t0 = m->owner ? timer_get_ms() : 0, w0 = m->owner ? sched_clock_ns() : 0;
     bool told = false;
     while (m->owner) {
         /* parked before the lock goes (no lost wake-up); a dying thread
@@ -44,6 +44,7 @@ void kmutex_lock(KMutex *m)
     }
     m->owner = me;
     m->depth = 1;
+    if (w0) { me->mtx_wait_ns += sched_clock_ns() - w0; me->mtx_wait_name = m->name; }
     spin_unlock_irqrestore(&m->lock, f);
 }
 

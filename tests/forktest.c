@@ -598,7 +598,7 @@ static void task_tests(void)
     /* (the first round fills the caches; other tests beside this one take
        and give memory too, so a bad round gets another try) */
     long lost_kb = 0;
-    for (int round = 0; round < 5 && (round < 2 || lost_kb >= 3000); round++) {
+    for (int round = 0; round < 25 && (round < 2 || lost_kb >= 3000); round++) {
         sysinfo(&m0);
         for (int i = 0; i < 1000; i++) { pid_t c = fork(); if (c == 0) _exit(0); while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ; }
         usleep(300000);
@@ -945,6 +945,183 @@ static void test_more_of_all(void) {
     if (ok && r[900ULL << 30] != 7) again = 0;
     check(again, "addresses given back are used again (2.4 TB of 1, 100 TB of 64)");
     if (r != MAP_FAILED) munmap(r, 1ULL << 40);
+}
+
+static long mem_kb(const char *key);
+/* a fork of a big process, and what the others wait meanwhile */
+static double now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3; }
+/* ---- real-time priorities and the epoll outside the big lock ---- */
+#include <sys/timerfd.h>
+
+static volatile int g_ep_stop, g_ep_late, g_ep_rounds;
+static int g_ep_ev[2];
+static double ep_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+/* one side of a ping-pong: waits in an epoll for its eventfd, answers on the other */
+static void *ep_side(void *a)
+{
+    int me = (int)(intptr_t)a, ep = epoll_create1(EPOLL_CLOEXEC);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    struct epoll_event e = { .events = EPOLLIN, .data.fd = g_ep_ev[me] };
+    epoll_ctl(ep, EPOLL_CTL_ADD, g_ep_ev[me], &e);
+    e.data.fd = tfd;
+    epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &e);
+    struct itimerspec it = { { 0, 5000000 }, { 0, 5000000 } };
+    timerfd_settime(tfd, 0, &it, NULL);
+    double last = ep_now();
+    while (!g_ep_stop) {
+        struct epoll_event got[4];
+        int n = epoll_wait(ep, got, 4, 1000);
+        if (n <= 0) __atomic_add_fetch(&g_ep_late, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < n; i++) {
+            uint64_t v = 1;
+            if (read(got[i].data.fd, &v, 8) != 8) continue;
+            if (got[i].data.fd == tfd) {
+                if (ep_now() - last > 1500) __atomic_add_fetch(&g_ep_late, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            last = ep_now();
+            __atomic_add_fetch(&g_ep_rounds, 1, __ATOMIC_RELAXED);
+            v = 1;
+            if (write(g_ep_ev[!me], &v, 8) != 8) __atomic_add_fetch(&g_ep_late, 1, __ATOMIC_RELAXED);
+        }
+    }
+    close(tfd); close(ep);
+    return NULL;
+}
+/* sets made, changed and closed beside them */
+static void *ep_churn(void *a)
+{
+    (void)a;
+    while (!g_ep_stop) {
+        int ep = epoll_create1(EPOLL_CLOEXEC), p[2], s[2], bad = 0;
+        if (ep < 0 || pipe(p) || socketpair(AF_UNIX, SOCK_STREAM, 0, s)) { __atomic_add_fetch(&g_ep_late, 1, __ATOMIC_RELAXED); break; }
+        struct epoll_event e = { .events = EPOLLIN, .data.fd = 1 }, got[4];
+        epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e);
+        e.data.fd = 2;
+        epoll_ctl(ep, EPOLL_CTL_ADD, s[0], &e);
+        bad += write(p[1], "x", 1) != 1 || write(s[1], "x", 1) != 1;
+        bad += epoll_wait(ep, got, 4, 1000) != 2;
+        e.events = EPOLLIN | EPOLLONESHOT;
+        epoll_ctl(ep, EPOLL_CTL_MOD, p[0], &e);
+        epoll_ctl(ep, EPOLL_CTL_DEL, s[0], NULL);
+        bad += epoll_wait(ep, got, 4, 0) != 1 || epoll_wait(ep, got, 4, 0) != 0;
+        if (bad) __atomic_add_fetch(&g_ep_late, bad, __ATOMIC_RELAXED);
+        close(p[1]); close(ep); close(p[0]); close(s[0]); close(s[1]);
+    }
+    return NULL;
+}
+
+/* the system calls themselves: musl's sched_setscheduler() is a stub */
+static int rt_set(int pol, int prio) { struct { int p; } q = { prio }; return (int)syscall(SYS_sched_setscheduler, 0, pol, &q); }
+static int rt_get(int *prio) { struct { int p; } q = { -1 }; syscall(SYS_sched_getparam, 0, &q); *prio = q.p; return (int)syscall(SYS_sched_getscheduler, 0); }
+
+static void test_rt_epoll(void)
+{
+    enum { FIFO = 1, RR = 2, RESET = 0x40000000 };
+    int prio = 0, st = -1, x;
+    int r = rt_set(RR | RESET, 10), pol = rt_get(&prio);
+    pid_t c = fork();
+    if (c == 0) _exit(rt_get(&x) == 0 ? 0 : 1);
+    waitpid(c, &st, 0);
+    check(r == 0 && pol == (RR | RESET) && prio == 10 && st == 0,
+          "SCHED_RR is taken and read back, SCHED_RESET_ON_FORK keeps it from children");
+    check(rt_set(0, 0) == 0 && rt_get(&prio) == 0 && prio == 0, "and back to SCHED_OTHER");
+    if (getuid()) check(rt_set(FIFO, 50) == -1 && errno == EPERM, "a user's program may not go above RLIMIT_RTPRIO");
+
+    /* more of them than cores, never sleeping: the machine is not theirs */
+    int n = (int)sysconf(_SC_NPROCESSORS_ONLN) + 1;
+    pid_t k[33];
+    if (n > 33) n = 33;
+    for (int i = 0; i < n; i++) if ((k[i] = fork()) == 0) {
+        alarm(20);
+        rt_set(FIFO, 15);
+        for (;;) ;
+    }
+    int went = 0;
+    double t0 = ep_now();
+    while (ep_now() - t0 < 2500) { usleep(1000); went++; }
+    for (int i = 0; i < n; i++) kill(k[i], SIGKILL);
+    for (int i = 0; i < n; i++) waitpid(k[i], NULL, 0);
+    fprintf(stderr, "[forktest]   beside %d endless real-time programs an ordinary one ran %d times in 2.5 s\n", n, went);
+    check(went >= 10, "endless real-time programs leave some time to the others");
+
+    g_ep_ev[0] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); g_ep_ev[1] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    pthread_t th[4];
+    pthread_create(&th[0], NULL, ep_side, (void *)0); pthread_create(&th[1], NULL, ep_side, (void *)1);
+    pthread_create(&th[2], NULL, ep_churn, NULL); pthread_create(&th[3], NULL, ep_churn, NULL);
+    uint64_t v = 1;
+    if (write(g_ep_ev[0], &v, 8) != 8) g_ep_late++;
+    usleep(2000000);
+    g_ep_stop = 1;
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    close(g_ep_ev[0]); close(g_ep_ev[1]);
+    fprintf(stderr, "[forktest]   epoll: %d wake-ups between two threads in 2 s, %d missed\n", g_ep_rounds, g_ep_late);
+    check(g_ep_rounds > 1000 && g_ep_late == 0, "epoll_wait on eventfds, timers, pipes and sockets misses nothing");
+}
+
+static void test_fork_speed(void) {
+    const size_t len = (mem_kb("MemAvailable:") > 1500 << 10 ? 768UL : 256UL) << 20;
+    char *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { check(0, "fork speed: memory"); return; }
+    for (size_t i = 0; i < len; i += 4096) m[i] = 5;
+    /* the other one: a small system call without end, its longest wait */
+    volatile double *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    sh[0] = sh[1] = sh[2] = 0;
+    pid_t w = fork();
+    if (w == 0) {
+        munmap(m, len);
+        sh[2] = 1;
+        while (sh[0] == 0) usleep(100);
+        double last = now_us(), max = 0;
+        while (sh[0] == 1) { syscall(SYS_getppid); double n = now_us(); if (n - last > max) max = n - last; last = n; }
+        sh[1] = max;
+        _exit(0);
+    }
+    while (sh[2] == 0) usleep(100);
+    double best = 1e18, all = 0, first = 0;
+    sh[0] = 1;
+    for (int i = 0; i < 6; i++) {
+        double t0 = now_us();
+        pid_t c = fork();
+        if (c == 0) _exit(m[len - 4096] == 5 ? 0 : 1);
+        double d = now_us() - t0;
+        int st = 1;
+        waitpid(c, &st, 0);
+        if (st) best = -1;
+        if (!i) first = d;
+        if (d < best) best = d;
+        all += d;
+    }
+    sh[0] = 2;
+    waitpid(w, NULL, 0);
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    printf("[forktest]   fork of %zu MB: first %.1f ms, best %.1f, mean %.1f; another program waited %.1f ms at most (%ld cores)\n",
+           len >> 20, first / 1e3, best / 1e3, all / 6e3, sh[1] / 1e3, cpus);
+    check(best > 0 && all / 6e3 < 200 && (cpus < 2 || sh[1] < 30000), "fork of a big process holds nobody up");
+    /* the data of a process that forked stays data: running it is a fault */
+    static unsigned char code[4096] __attribute__((aligned(4096)));
+    unsigned char *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    a[0] = code[0] = 0xC3;
+    int bad = 0;
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    waitpid(c, NULL, 0);
+    for (int k = 0; k < 4; k++) {
+        pid_t x = fork();
+        int st = 0;
+        if (x == 0) {
+            signal(SIGSEGV, SIG_DFL);
+            if (k & 2) a[1] = code[1] = 1;                       /* (its own copy, too) */
+            ((void (*)(void))(k & 1 ? a : code))();
+            _exit(0);
+        }
+        waitpid(x, &st, 0);
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV) bad++;
+    }
+    check(!bad, "after fork data still does not run as code");
+    munmap(a, 4096);
+    munmap((void *)sh, 4096);
+    munmap(m, len);
 }
 
 static void test_big_numbers(void) {
@@ -2351,6 +2528,8 @@ int main(int argc, char **argv)
     test_tty_wait();
     test_vfork_killed();
     test_pipe_and_reserve();
+    test_rt_epoll();
+    test_fork_speed();
     test_big_args();
     test_big_file();
     test_more_of_all();

@@ -142,6 +142,7 @@ typedef struct Victim {
 
 static Victim g_batch[BATCH];
 static uint32_t g_nbatch;
+static Thread *g_swapd;
 static PageTable *g_batch_pml4;
 
 /* the batch out: entries are swap entries already, every core flushed */
@@ -153,12 +154,17 @@ static uint32_t batch_write(void)
         uint64_t cr3;
         __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
     }
-    /* Written in the big lock (the entries in the batch point into page
-       tables nothing may free meanwhile), runs of consecutive slots with
+    /* The entries in the batch point into page tables nothing may free
+       meanwhile: the process's memory lock is held. The swap thread waits for
+       the disk outside the big lock (its callers' walk starts from the list's
+       head again), a fault that makes room keeps it. Runs of consecutive slots with
        one disk command each, through a staging buffer */
     static uint8_t *stage;
     if (!stage) stage = (uint8_t *)kmalloc((uint64_t)BATCH * PAGE_SIZE);
     bool okv[BATCH];
+    Thread *me = sched_current();
+    const bool out_of_bkl = me && me == g_swapd && !me->fs_unlocked;
+    if (out_of_bkl) me->fs_unlocked = true;
     for (uint32_t i = 0; i < g_nbatch; ) {
         uint32_t n = 1;
         if (stage)
@@ -175,6 +181,7 @@ static uint32_t batch_write(void)
         for (uint32_t k = 0; k < n; k++) okv[i + k] = ok;
         i += n;
     }
+    if (out_of_bkl) me->fs_unlocked = false;
     uint32_t freed = 0;
     for (uint32_t i = 0; i < g_nbatch; i++) {
         Victim *b = &g_batch[i];
@@ -223,7 +230,7 @@ static uint32_t reclaim_process(Process *p, uint32_t want)
                     VMA *v = vma_find(p, va);
                     if (!v || (v->flags & (VMA_SHARED | VMA_GUARD))) continue;
                     int64_t slot = slot_alloc();
-                    if (slot < 0) return freed;
+                    if (slot < 0) return freed + batch_write();   /* full: what is in the batch still goes out */
                     uint64_t sw = swap_pte((uint32_t)slot);
                     /* the swap entry -- exchanged, so a dirty/accessed bit the
                        CPU sets meanwhile is not lost: if it changed, it stays */
@@ -271,6 +278,7 @@ uint32_t swap_reclaim(uint32_t want)
 static void swapd(void *arg)
 {
     (void)arg;
+    g_swapd = sched_current();
     uint64_t last_log = 0;
     uint32_t nap = 100;
     for (;;) {

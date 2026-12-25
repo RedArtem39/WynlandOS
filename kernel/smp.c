@@ -26,6 +26,7 @@ volatile uint32_t g_cpu_count = 1;
 volatile int32_t g_bkl_owner = 0;        /* the boot core holds it from the start */
 volatile uint32_t g_deferred_due;
 static volatile uint32_t g_bkl_waiters;
+static volatile uint32_t g_bkl_rt;       /* of them real-time threads: the lock is theirs next */
 
 static inline uint64_t rdmsr(uint32_t msr)
 {
@@ -217,14 +218,17 @@ void bkl_lock(void)
     if (g_bkl_owner == me) return;
     if (__builtin_expect(g_lockdep, 0)) lockdep_sleep(NULL);   /* a spinning wait for whoever wants that spinlock */
     __atomic_add_fetch(&g_bkl_waiters, 1, __ATOMIC_RELAXED);
+    bool rt = c->current && c->current->rt_prio;
+    if (rt) __atomic_add_fetch(&g_bkl_rt, 1, __ATOMIC_RELAXED);
     uint32_t spins = 0;
     uint64_t w0 = __builtin_ia32_rdtsc();
-    while (!bkl_try(me)) {
+    while ((!rt && __atomic_load_n(&g_bkl_rt, __ATOMIC_RELAXED)) || !bkl_try(me)) {
         /* Interrupts on while waiting: the holder may wait for the clock
            (the boot core's PIT tick: a millisecond sleep, a timeout) or
            for this core to flush its TLB. A handler that comes in finds
            the lock busy and leaves its work (include/wynland/smp.h). */
-        while (__atomic_load_n(&g_bkl_owner, __ATOMIC_RELAXED) != -1) {
+        while (__atomic_load_n(&g_bkl_owner, __ATOMIC_RELAXED) != -1 ||
+               (!rt && __atomic_load_n(&g_bkl_rt, __ATOMIC_RELAXED))) {
             __asm__ volatile("sti; pause; cli" ::: "memory");
             tlb_poll(c);
             if (++spins >= 2000) {
@@ -234,7 +238,14 @@ void bkl_lock(void)
         }
     }
     bkl_took();
-    g_wait_cyc += __builtin_ia32_rdtsc() - w0;
+    if (rt) __atomic_sub_fetch(&g_bkl_rt, 1, __ATOMIC_RELAXED);
+    w0 = __builtin_ia32_rdtsc() - w0;
+    g_wait_cyc += w0;
+    if (c->current) {
+        Thread *t = c->current;
+        t->bkl_wait_cyc += w0;
+        if ((uint32_t)(w0 >> 10) > t->bkl_wait_top) { t->bkl_wait_top = (uint32_t)(w0 >> 10); t->bkl_wait_sys = (uint32_t)t->last_syscall; }
+    }
     __atomic_sub_fetch(&g_bkl_waiters, 1, __ATOMIC_RELAXED);
 }
 

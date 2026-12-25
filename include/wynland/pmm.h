@@ -28,6 +28,8 @@ void pmm_free_page(void *addr);
    sharing (vmm_cow_clone_user_pages()) when a physical page gets aliased
    into a second process's address space instead of copied. */
 void pmm_page_incref(void *addr);
+void pmm_incref_many(const uint64_t *phys, uint32_t n);
+void pmm_free_many(const uint64_t *phys, uint32_t n);
 
 /* Current reference count of an allocated frame (0 if not allocated). A
    freshly allocated, unshared page has refcount 1. */

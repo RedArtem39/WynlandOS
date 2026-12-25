@@ -17,8 +17,11 @@
 #include <wynland/vmm.h>
 #include <wynland/sched.h>
 #include <wynland/usercopy.h>
+#include <wynland/kmutex.h>
+#include <wynland/spinlock.h>
 
 extern void serial_write_string(const char *s);
+extern void uint_to_str(uint64_t v, char *b);
 extern void uint_to_hex(uint64_t v, char *buf);
 extern uint64_t timer_get_ms(void);
 extern void *pmm_alloc_contiguous(uint32_t count);
@@ -66,6 +69,8 @@ extern void *pmm_alloc_contiguous(uint32_t count);
 #define MAX_QUEUED   (96u * 1024)            /* ~0.5 s at 48 kHz stereo */
 #define BDL_ENTRIES  4
 #define STREAM_TAG   1
+#define RESUME_LEAD  2048u                   /* the same right after an underrun: the writer was a few ms late,
+                                                43 ms of silence on top is what one heard */
 #define WRITE_LEAD   8192u                   /* where a fresh write starts, ahead of the hardware: QEMU pulls in bursts */
 
 static volatile uint8_t *g_mmio;
@@ -80,8 +85,13 @@ static uint32_t  g_sd;                       /* our output stream descriptor */
 static uint8_t  *g_ring;                     /* in the direct map, physically contiguous */
 static uint64_t *g_bdl;
 
-/* playback state (touched by write()/ioctl() with interrupts off and by
-   the timer tick) */
+/* The sound path takes no big kernel lock. g_card: one write()/ioctl() at
+   a time (a mutex: they copy user memory and talk to the codec); a writer
+   waiting for room does so without it. g_ring_lock: the playback state
+   below, which the timer tick also moves on. g_card -> g_ring_lock. */
+static KMutex   g_card = KMUTEX_INIT("sound card");
+static Spinlock g_ring_lock = SPINLOCK_INIT("sound ring");
+
 static uint32_t g_wpos;                      /* next byte the writer fills */
 static uint32_t g_last_lpib;
 static uint32_t g_pending;                   /* queued ahead of the hardware: PCM plus the
@@ -219,9 +229,11 @@ static uint16_t fmt_word(uint32_t rate, uint32_t ch)
 
 static void stream_stop(void)
 {
+    uint64_t fl = spin_lock_irqsave(&g_ring_lock);
+    g_running = false;                                     /* the tick keeps off */
+    spin_unlock_irqrestore(&g_ring_lock, fl);
     w8(g_sd + SD_CTL0, r8(g_sd + SD_CTL0) & ~0x02);
     for (int i = 0; i < 1000 && (r8(g_sd + SD_CTL0) & 0x02); i++) delay_us(10);
-    g_running = false;
 }
 
 static void stream_start(void)
@@ -429,14 +441,93 @@ void hda_init(void)
 
 bool hda_present(void) { return g_ok; }
 
+/* ---- drop-outs: what a listener hears as the sound going away ----
+   Two kinds. The card ran dry: the writer (PipeWire) came too late -- each
+   one goes into the kernel log with its length, so a drop-out heard during
+   music can be looked up by the time. And holes: silence of 5 ms and more
+   inside sound that goes on, i.e. the writer was on time and had nothing
+   from the program. Read with SNDCTL_DSP_GETERROR (tests: soundtest). */
+#define DROP_MAX_NS  2000000000ULL          /* longer: a pause, not a drop-out */
+static uint64_t g_dry_ns;                    /* when the card ran out of data; 0: it did not */
+static uint32_t g_dry_count, g_dry_ms, g_dry_longest;
+static uint32_t g_hole_count, g_hole_ms;
+static uint64_t g_zero_run;                  /* bytes of silence up to now */
+static bool     g_heard;                     /* there was sound before that silence */
+static uint32_t g_loud_ms;                   /* sound that is no silence, so far */
+static uint64_t g_loud_bytes;
+
+/* the writer's waits as of its last write: what a drop-out was spent on */
+static uint64_t g_w_id, g_w_core, g_w_bkl, g_w_mtx;
+
+static uint32_t bytes_per_ms(void) { return g_rate * g_channels * 2 / 1000; }
+
+/* a write after the card ran dry (the silence it starts with counts too) */
+static void drop_end(uint32_t lead)
+{
+    if (!g_dry_ns) return;
+    uint64_t now = sched_clock_ns(), gap = now > g_dry_ns ? now - g_dry_ns : 0;
+    g_dry_ns = 0;
+    if (gap > DROP_MAX_NS || !g_heard) return;
+    uint32_t ms = (uint32_t)(gap / 1000000) + lead / bytes_per_ms();
+    g_dry_count++;
+    g_dry_ms += ms;
+    if (ms > g_dry_longest) g_dry_longest = ms;
+    static uint64_t last_log;
+    if (last_log && now - last_log < 200000000ULL) return;
+    last_log = now;
+    char b[24];
+    serial_write_string("HDA: sound dropped out for ");
+    uint_to_str(ms, b); serial_write_string(b);
+    serial_write_string(" ms, number ");
+    uint_to_str(g_dry_count, b); serial_write_string(b);
+    Thread *t = sched_current();
+    extern uint64_t net_tsc_ms(void);
+    uint64_t per = net_tsc_ms();
+    if (t && t->id == g_w_id && per) {
+        serial_write_string("; since its last write the player waited ");
+        uint_to_str((t->core_wait_ns - g_w_core) / 1000000, b); serial_write_string(b);
+        serial_write_string(" ms for a core, ");
+        uint_to_str((t->bkl_wait_cyc - g_w_bkl) / per, b); serial_write_string(b);
+        serial_write_string(" ms for the kernel lock (syscall ");
+        uint_to_str(t->bkl_wait_sys, b); serial_write_string(b);
+        serial_write_string(")");
+        uint64_t mtx = (t->mtx_wait_ns - g_w_mtx) / 1000000;
+        if (mtx) {
+            serial_write_string(", ");
+            uint_to_str(mtx, b); serial_write_string(b);
+            serial_write_string(" ms for the mutex ");
+            serial_write_string(t->mtx_wait_name ? t->mtx_wait_name : "?");
+        }
+    }
+    serial_write_string("\r\n");
+}
+
+/* what was just put into the ring: sound or silence */
+static void drop_scan(uint32_t at, uint32_t n)
+{
+    for (uint32_t i = 0; i + 4 <= n; i += 4) {
+        if (*(const uint32_t *)(g_ring + (at + i) % RING_BYTES) == 0) { g_zero_run += 4; continue; }
+        if (g_zero_run) {
+            uint64_t ms = g_zero_run / bytes_per_ms();
+            if (g_heard && ms >= 5 && ms < 2000) { g_hole_count++; g_hole_ms += (uint32_t)ms; }
+            g_zero_run = 0;
+        }
+        g_heard = true;
+        g_loud_bytes += 4;
+    }
+    if (g_zero_run / bytes_per_ms() >= 2000) g_heard = false;      /* it ended */
+    g_loud_ms = (uint32_t)(g_loud_bytes / bytes_per_ms());
+}
+
 /* ---- playback bookkeeping ---- */
 
 static uint32_t lpib(void) { return r32(g_sd + SD_LPIB) % RING_BYTES; }
 
 /* advance by what the hardware played since last time: count it off the
    pending data and silence it, so an underrun plays zeros */
-static void account(void)
+static void account_locked(void)
 {
+    if (!g_running) return;
     uint32_t pos = lpib();
     uint32_t played = (pos + RING_BYTES - g_last_lpib) % RING_BYTES;
     if (played) {
@@ -444,6 +535,10 @@ static void account(void)
         for (uint32_t i = 0; i < played; i++) { g_ring[p] = 0; p = (p + 1) % RING_BYTES; }
         g_last_lpib = pos;
         if (played >= g_pending) {
+            if (!g_idle) {
+                uint64_t now = sched_clock_ns(), ago = (uint64_t)(played - g_pending) * 1000000ULL / bytes_per_ms();
+                g_dry_ns = now > ago ? now - ago : 1;
+            }
             g_pending = 0;                 /* all played (or an underrun) */
             g_idle = true;
         } else {
@@ -455,6 +550,13 @@ static void account(void)
     }
 }
 
+static void account(void)
+{
+    uint64_t fl = spin_lock_irqsave(&g_ring_lock);
+    account_locked();
+    spin_unlock_irqrestore(&g_ring_lock, fl);
+}
+
 void hda_tick(void)
 {
     if (g_ok && g_running) account();
@@ -463,10 +565,7 @@ void hda_tick(void)
 void hda_dsp_open(void)
 {
     if (!g_ok) return;
-    uint64_t fl;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
     account();
-    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 /* The format belongs to the open file (*fmt: rate | channels << 20; 0 for
@@ -480,26 +579,36 @@ static uint32_t fmt_rate(const uint32_t *fmt) { return (fmt && *fmt) ? (*fmt & 0
 static uint32_t fmt_ch(const uint32_t *fmt) { return (fmt && *fmt) ? (*fmt >> 20) : 2; }
 static void fmt_set(uint32_t *fmt, uint32_t rate, uint32_t ch) { if (fmt) *fmt = rate | (ch << 20); }
 
-int64_t hda_dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
+static int64_t dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
 {
-    if (!g_ok) return -5;   /* -EIO */
     reconfigure(fmt_rate(fmt), fmt_ch(fmt));
     const uint8_t *src = (const uint8_t *)buf;
     uint32_t done = 0;
     uint64_t deadline = timer_get_ms() + 2000;
     while (done < len) {
-        account();
+        uint64_t fl = spin_lock_irqsave(&g_ring_lock);
+        account_locked();
+        bool fresh = g_idle;
+        uint32_t lead = 0;
         if (g_idle) {
             /* start just ahead of the hardware; the silence before the
                data counts as queued (GETODELAY, SYNC) */
-            g_wpos = ((lpib() + WRITE_LEAD) % RING_BYTES) & ~3u;
-            g_pending = WRITE_LEAD;
+            uint64_t now = sched_clock_ns();
+            lead = g_dry_ns && now - g_dry_ns < 300000000ULL ? RESUME_LEAD : WRITE_LEAD;
+            g_wpos = ((lpib() + lead) % RING_BYTES) & ~3u;
+            g_pending = lead;
             g_idle = false;
         }
         uint32_t space = g_pending >= MAX_QUEUED ? 0 : MAX_QUEUED - g_pending;
+        spin_unlock_irqrestore(&g_ring_lock, fl);
+        if (fresh) drop_end(lead);
         if (space == 0) {
             if (timer_get_ms() > deadline) break;           /* hardware stuck: give up */
+            kmutex_unlock(&g_card);
             sched_sleep_ms(5);
+            kmutex_lock(&g_card);
+            if (sched_dying()) break;
+            reconfigure(fmt_rate(fmt), fmt_ch(fmt));        /* (another file's writer in between) */
             continue;
         }
         uint32_t n = len - done < space ? len - done : space;
@@ -510,13 +619,30 @@ int64_t hda_dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
         if (copy_from_user(g_ring + g_wpos, src + done, first) != 0 ||
             (n > first && copy_from_user(g_ring, src + done + first, n - first) != 0))
             return done ? (int64_t)done : -14;              /* -EFAULT */
+        drop_scan(g_wpos, n);
+        /* (the ring is 5 s long and at most 0.5 s of it is queued: the card
+           cannot have caught up with the copy above, but it may have run dry) */
+        fl = spin_lock_irqsave(&g_ring_lock);
         g_wpos = (g_wpos + n) % RING_BYTES;
         g_pending += n;
+        g_idle = false;
         g_written += n;
+        spin_unlock_irqrestore(&g_ring_lock, fl);
         done += n;
         deadline = timer_get_ms() + 2000;
     }
+    Thread *t = sched_current();
+    if (t) { g_w_id = t->id; g_w_core = t->core_wait_ns; g_w_bkl = t->bkl_wait_cyc; g_w_mtx = t->mtx_wait_ns; t->bkl_wait_top = 0; }
     return done ? (int64_t)done : -5;
+}
+
+int64_t hda_dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
+{
+    if (!g_ok) return -5;   /* -EIO */
+    kmutex_lock(&g_card);
+    int64_t r = dsp_write(buf, len, fmt);
+    kmutex_unlock(&g_card);
+    return r;
 }
 
 /* ---- OSS ioctls ---- */
@@ -538,6 +664,7 @@ int64_t hda_dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
 #define SNDCTL_DSP_GETTRIGGER  0x80045010
 #define SNDCTL_DSP_SETTRIGGER  0x40045010
 #define SNDCTL_DSP_GETOPTR     0x800C5012
+#define SNDCTL_DSP_GETERROR    0x80705019                 /* OSS 4's audio_errinfo */
 #define AFMT_S16_LE            0x00000010
 #define DSP_CAP_REALTIME       0x00000200
 #define DSP_CAP_TRIGGER        0x00001000
@@ -563,12 +690,13 @@ static void reconfigure(uint32_t rate, uint32_t ch)
     stream_start();
 }
 
-int64_t hda_dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
+static int64_t dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
 {
-    if (!g_ok) return -5;
     int v = 0;
     switch (request) {
     case SNDCTL_DSP_RESET:
+        account();
+        if (!g_idle) g_dry_ns = sched_clock_ns();            /* what was queued is thrown away: heard as well */
         stream_stop();
         stream_start();
         g_written = g_consumed = g_optr_blocks = 0;
@@ -577,8 +705,10 @@ int64_t hda_dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
         uint64_t deadline = timer_get_ms() + 2000;
         for (;;) {
             account();
-            if (!g_pending || timer_get_ms() > deadline) break;
+            if (!g_pending || timer_get_ms() > deadline || sched_dying()) break;
+            kmutex_unlock(&g_card);
             sched_sleep_ms(5);
+            kmutex_lock(&g_card);
         }
         return 0;
     }
@@ -631,6 +761,23 @@ int64_t hda_dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
         if (!argp || copy_to_user((void *)argp, info, sizeof(info)) != 0) return -14;
         return 0;
     }
+    case SNDCTL_DSP_GETERROR: {
+        /* counted since boot (OSS clears them at each read: two readers
+           would take them from each other) */
+        account();
+        struct { int32_t play_underruns, rec_overruns; uint32_t play_ptradjust, rec_ptradjust;
+                 int32_t play_errorcount, rec_errorcount, play_lasterror, rec_lasterror;
+                 int64_t play_errorparm, rec_errorparm; int32_t filler[16]; } e;
+        for (uint32_t i = 0; i < sizeof(e); i++) ((uint8_t *)&e)[i] = 0;
+        e.play_underruns = (int32_t)g_dry_count;
+        e.play_errorparm = g_dry_ms;
+        e.filler[0] = (int32_t)g_hole_count;
+        e.filler[1] = (int32_t)g_hole_ms;
+        e.filler[2] = (int32_t)g_loud_ms;
+        e.filler[3] = (int32_t)g_dry_longest;
+        if (!argp || copy_to_user((void *)argp, &e, sizeof(e)) != 0) return -14;
+        return 0;
+    }
     case SNDCTL_DSP_GETODELAY:
         account();
         return put_int(argp, (int)g_pending);
@@ -643,4 +790,13 @@ int64_t hda_dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
     }
     }
     return -25;   /* -ENOTTY */
+}
+
+int64_t hda_dsp_ioctl(uint64_t request, uint64_t argp, uint32_t *fmt)
+{
+    if (!g_ok) return -5;
+    kmutex_lock(&g_card);
+    int64_t r = dsp_ioctl(request, argp, fmt);
+    kmutex_unlock(&g_card);
+    return r;
 }

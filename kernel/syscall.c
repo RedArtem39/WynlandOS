@@ -1105,13 +1105,26 @@ typedef struct {
 } EpollInstance;
 
 static EpollInstance *epoll_instances[MAX_EPOLL_INSTANCES];
+/* The instances' table, their counts and lists of watches change in the
+   big lock and under this; epoll_fast() looks at them under this alone.
+   (g_fdtab_lock -> g_epoll_lock -> the timers', the Unix sockets') */
+static Spinlock g_epoll_lock = SPINLOCK_INIT("epoll");
 
 static void epoll_unref(uint32_t i) {
-    if (i >= MAX_EPOLL_INSTANCES || !epoll_instances[i]) return;
-    if (--epoll_instances[i]->refs > 0) return;
-    if (epoll_instances[i]->watches) kfree(epoll_instances[i]->watches);
-    kfree(epoll_instances[i]);
-    epoll_instances[i] = NULL;
+    if (i >= MAX_EPOLL_INSTANCES) return;
+    uint64_t f = spin_lock_irqsave(&g_epoll_lock);
+    EpollInstance *e = epoll_instances[i];
+    bool last = e && --e->refs <= 0;
+    if (last) epoll_instances[i] = NULL;
+    spin_unlock_irqrestore(&g_epoll_lock, f);
+    if (!last) return;
+    if (e->watches) kfree(e->watches);
+    kfree(e);
+}
+static void epoll_ref(uint32_t i) {
+    uint64_t f = spin_lock_irqsave(&g_epoll_lock);
+    if (i < MAX_EPOLL_INSTANCES && epoll_instances[i]) epoll_instances[i]->refs++;
+    spin_unlock_irqrestore(&g_epoll_lock, f);
 }
 
 static EpollInstance *epoll_of(VfsFile *f) {
@@ -1146,10 +1159,12 @@ static void epoll_forget_fd(VfsFile **fd_table, int fd) {
     for (int i = 0; i < MAX_EPOLL_INSTANCES; i++) {
         EpollInstance *inst = epoll_instances[i];
         if (!inst || inst->refs <= 0) continue;
+        uint64_t fl = spin_lock_irqsave(&g_epoll_lock);
         for (int w = 0; w < inst->num_watches; ) {
             if (inst->watches[w].target_file == f) inst->watches[w] = inst->watches[--inst->num_watches];
             else w++;
         }
+        spin_unlock_irqrestore(&g_epoll_lock, fl);
     }
 }
 
@@ -1169,6 +1184,27 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
    - Watched fds are numbers in the waiter's fd table; one that is not
      open there is skipped (a forked child that closed its copy must not
      take the parent's watch away). */
+/* watch i has `rev` (poll's bits): its event into the list if it is one
+   to report now; false: the list is full */
+static bool epoll_report(EpollInstance *inst, int i, uint32_t rev, struct epoll_event *events, int max, int *count) {
+    struct EpollWatch *w = &inst->watches[i];
+    uint32_t want = w->ev.events, ev = rev & 0x2000;
+    if (rev & 0x0001) ev |= EPOLLIN;
+    if ((rev & 0x0004) && !((want & EPOLLET_) && w->out_reported)) ev |= EPOLLOUT;
+    if (rev & (0x0008 | 0x0020)) ev |= EPOLLERR;
+    if (rev & 0x0010) ev |= EPOLLHUP;
+    if (!ev) return true;
+    if (!events) { *count = 1; return false; }
+    if (*count >= max) return false;
+    /* (once: a waiter outside the big lock may be at the same watch) */
+    if ((want & EPOLLONESHOT_) && !__atomic_exchange_n(&w->armed, false, __ATOMIC_ACQ_REL)) return true;
+    events[*count].events = ev;
+    events[*count].data = w->ev.data;
+    ++*count;
+    if (ev & EPOLLOUT) w->out_reported = true;
+    return true;
+}
+
 static int epoll_depth;
 static int epoll_collect(EpollInstance *inst, VfsFile **fd_table, struct epoll_event *events, int max) {
     if (epoll_depth >= 5) return 0;            /* nested epolls, as deep as Linux allows */
@@ -1193,19 +1229,7 @@ static int epoll_collect(EpollInstance *inst, VfsFile **fd_table, struct epoll_e
             KPipe *kp = fd_table[t]->current_cluster < MAX_PIPES ? g_pipes[fd_table[t]->current_cluster] : NULL;
             if (kp && __atomic_exchange_n(&kp->found_full, false, __ATOMIC_ACQ_REL)) inst->watches[i].out_reported = false;
         }
-        uint32_t ev = one.revents & 0x2000;
-        if (one.revents & 0x0001) ev |= EPOLLIN;
-        if ((one.revents & 0x0004) && !((want & EPOLLET_) && inst->watches[i].out_reported)) ev |= EPOLLOUT;
-        if (one.revents & (0x0008 | 0x0020)) ev |= EPOLLERR;
-        if (one.revents & 0x0010) ev |= EPOLLHUP;
-        if (!ev) continue;
-        if (!events) { count = 1; break; }
-        if (count >= max) break;
-        events[count].events = ev;
-        events[count].data = inst->watches[i].ev.data;
-        count++;
-        if (ev & EPOLLOUT) inst->watches[i].out_reported = true;
-        if (want & EPOLLONESHOT_) inst->watches[i].armed = false;
+        if (!epoll_report(inst, i, (uint32_t)(uint16_t)one.revents, events, max, &count)) break;
     }
     epoll_depth--;
     return count;
@@ -2236,8 +2260,7 @@ void kfile_get(VfsFile *f) {
     else if (fc == SOCK_FD_UDP) udp_socket_ref((int)f->current_cluster);
     else if (fc == MEMFD_FD) memfd_ref((int)f->current_cluster);
     else if (fc == TIMERFD_FD) timerfd_ref((int)f->current_cluster);
-    else if (fc == EPOLL_FD && f->current_cluster < MAX_EPOLL_INSTANCES && epoll_instances[f->current_cluster])
-        epoll_instances[f->current_cluster]->refs++;
+    else if (fc == EPOLL_FD) epoll_ref(f->current_cluster);
     else if (fc == NETLINK_FD) netlink_ref((int)f->current_cluster);
     else if (fc == INOTIFY_FD) inotify_ref((int)f->current_cluster);
     else if ((f->flags & VFS_F_PINNED) && fc < 0xFFFFFF00u) {   /* an ext2 file: one more holder */
@@ -3032,6 +3055,107 @@ static bool drm_fast(uint64_t fd, uint64_t request, uint64_t argp, int64_t *out)
     return *out != I915_NEEDS_BKL;   /* (that one: again, with the big lock) */
 }
 
+/* write() and ioctl() on /dev/dsp without the big kernel lock: the sound
+   driver has its own. The file is held by the dispatcher (fd_hold()). */
+static bool dsp_fast(bool is_write, uint64_t fd, uint64_t a2, uint64_t a3, int64_t *out) {
+    Thread *t = sched_current();
+    if (!t->held_n || t->held_no[0] != fd) return false;
+    VfsFile *f = t->held_file[0];
+    if (!f || f->node.first_cluster != DEV_DSP) return false;
+    if (!is_write) *out = hda_dsp_ioctl(a2, a3, &f->current_cluster);
+    else if (a3 && !user_check_read(a2, a3)) *out = -14;   /* -EFAULT */
+    else *out = a3 ? hda_dsp_write((const void *)a2, a3 > 0x7FFFF000ull ? 0x7FFFF000u : (uint32_t)a3, &f->current_cluster) : 0;
+    return true;
+}
+
+/* read() on a timerfd without it: likewise */
+static bool timer_read_fast(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
+    Thread *t = sched_current();
+    if (!t->held_n || t->held_no[0] != fd) return false;
+    VfsFile *f = t->held_file[0];
+    if (!f || f->node.first_cluster != TIMERFD_FD) return false;
+    uint64_t count = 0;
+    if (len < 8) { *out = -22; return true; }
+    if (!user_prepare_write(ubuf, 8)) { *out = -14; return true; }
+    *out = timerfd_read((int)f->current_cluster, &count, (t->proc->fd_oflags[fd] & LINUX_O_NONBLOCK) != 0);
+    if (*out == 8 && copy_to_user((void *)ubuf, &count, 8) != 0) *out = -14;
+    return true;
+}
+
+/* epoll_wait() without the big lock, for a set of eventfds, pipes to read,
+   timers and Unix sockets only -- a sound server's loop, which has 20 ms for each
+   piece and waited here behind whoever was in the kernel. false: something
+   else is watched (what to wait for is left in *tmo), the big lock's way. */
+static bool epoll_fast(uint64_t epfd, uint64_t uev, int max, uint64_t *tmo, int64_t *out) {
+    Thread *t = sched_current();
+    Process *proc = t->proc;
+    if (!proc || !t->held_n || t->held_no[0] != epfd || max <= 0) return false;
+    VfsFile *ef = t->held_file[0];
+    if (!ef || ef->node.first_cluster != EPOLL_FD || ef->current_cluster >= MAX_EPOLL_INSTANCES) return false;
+    if (max > MAX_EPOLL_EVENTS) max = MAX_EPOLL_EVENTS;
+    int timeout = (int)(int32_t)*tmo;
+    uint64_t deadline = timeout < 0 ? SCHED_NO_DEADLINE : timer_get_ms() + (uint64_t)timeout;
+    struct epoll_event ev[MAX_EPOLL_EVENTS];
+    for (;;) {
+        uint64_t seq = waitqueue_seq(), wake = 0;
+        int count = 0;
+        bool mine = true;
+        uint64_t f = spin_lock_irqsave(&g_fdtab_lock);
+        spin_lock(&g_epoll_lock);
+        EpollInstance *in = epoll_instances[ef->current_cluster];   /* (alive: its file is held) */
+        if (!in || in->num_watches > 64) mine = false;
+        /* first whether all are ours: nothing is reported (and lost) before */
+        for (int pass = 0; mine && pass < 2; pass++)
+            for (int i = 0; i < in->num_watches; i++) {
+                struct EpollWatch *w = &in->watches[i];
+                if (!w->armed || w->target_fd < 0 || w->target_fd >= MAX_OPEN_FILES) continue;
+                VfsFile *vf = proc->fd_table[w->target_fd];
+                if (!vf) continue;
+                uint32_t fc = vf->node.first_cluster;
+                KPipe *kp = (fc == 0xFFFFFFFA || fc == 0xFFFFFFFC) && vf->current_cluster < MAX_PIPES ? g_pipes[vf->current_cluster] : NULL;
+                if (!pass) {
+                    if (!kp && fc != TIMERFD_FD && fc != USOCK_FD) { mine = false; break; }
+                    continue;
+                }
+                uint32_t rev = 0;
+                if (fc == TIMERFD_FD) {
+                    WaitQueue *wq; uint64_t at = 0;
+                    rev = timerfd_poll((int)vf->current_cluster, &wq, &at);
+                    if (at && (!wake || at < wake)) wake = at;
+                } else if (fc == USOCK_FD) {
+                    WaitQueue *wq;
+                    rev = usock_poll((int)vf->current_cluster, w->ev.events & (0x0001 | 0x0004 | 0x2000), &wq);
+                } else if (kp->is_eventfd) {
+                    uint64_t n = __atomic_load_n(&kp->evcount, __ATOMIC_ACQUIRE);
+                    if (n) rev |= 0x0001;
+                    if (n < EVENTFD_MAX) rev |= 0x0004;
+                } else {
+                    if (__atomic_load_n(&kp->count, __ATOMIC_ACQUIRE)) rev |= 0x0001;
+                    else if (kp->is_pipe && !__atomic_load_n(&kp->writers, __ATOMIC_ACQUIRE)) rev |= 0x0011;
+                }
+                if (!(w->ev.events & EPOLLIN)) rev &= ~0x0001u;
+                if (!(w->ev.events & EPOLLOUT)) rev &= ~0x0004u;
+                if (!(rev & 0x0004)) w->out_reported = false;   /* it dropped: the next rise counts */
+                if (!epoll_report(in, i, rev, ev, max, &count)) break;
+            }
+        spin_unlock(&g_epoll_lock);
+        spin_unlock_irqrestore(&g_fdtab_lock, f);
+        uint64_t now = timer_get_ms();
+        if (!mine) {
+            if (timeout > 0) *tmo = deadline > now ? deadline - now : 0;
+            return false;
+        }
+        if (count) { *out = copy_to_user((void *)uev, ev, (uint64_t)count * sizeof(ev[0])) != 0 ? -14 : count; return true; }
+        if (deadline != SCHED_NO_DEADLINE && now >= deadline) { *out = 0; return true; }
+        if (sched_dying() || sleep_interrupted()) { *out = -LNX_EINTR; return true; }
+        /* every change of these, and every epoll_ctl, wakes this queue */
+        uint64_t nap = now + 50;
+        if (deadline < nap && deadline != SCHED_NO_DEADLINE) nap = deadline;
+        if (wake && wake < nap) nap = wake;
+        waitqueue_wait_ms_seq(&g_poll_any_wq, nap, seq);
+    }
+}
+
 /* fd's Unix socket, held (usock_ref()); false: no such fd or not one */
 static bool usock_fd_take(uint64_t fd, int *idx, uint32_t *oflags) {
     Process *proc = sched_current()->proc;
@@ -3451,8 +3575,9 @@ void process_teardown(Process *proc) {
     }
     process_files_free(proc);
 
-    /* the address space goes under the big lock: /proc/PID's readers
-       (kernel/procfs.c) look at it under it */
+    /* taken out of the process under the big lock and the memory's own:
+       whoever looks at another process's (/proc/PID, the swap) finds it or
+       not. The walk that frees it needs neither: it is nobody's by then. */
     bool had_bkl = g_bkl_owner == (int32_t)this_cpu()->id;
     if (!had_bkl) bkl_lock();
     KMutex *mm = proc->mm;
@@ -3464,14 +3589,12 @@ void process_teardown(Process *proc) {
        every leaf frame and private page-table page this process owns,
        then the PML4 root itself. Never touches the kernel half every
        process's PML4 shares. */
-    if (proc->pml4 && proc->vfork_shared) {
-        proc->pml4 = NULL; /* the parent's, borrowed by a vfork child */
-    } else if (proc->pml4) {
-        vmm_destroy_process_pml4(proc->pml4);
-        proc->pml4 = NULL;
-    }
+    PageTable *gone = proc->vfork_shared ? NULL : proc->pml4;   /* (a vfork child's: its parent's) */
+    proc->pml4 = NULL;
     kmutex_unlock(mm);
-    if (!had_bkl) bkl_drop();
+    bkl_drop();
+    if (gone) vmm_destroy_process_pml4(gone);
+    if (had_bkl) bkl_lock();
 }
 
 bool g_syscall_trace = false;
@@ -3523,6 +3646,8 @@ static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, ui
     uint32_t n = 0;
     sl_s(l, &n, "[strace ");
     uint_to_str(pid, b); sl_s(l, &n, b);
+    sl_s(l, &n, "/"); uint_to_str(sched_current()->id, b); sl_s(l, &n, b);
+    sl_s(l, &n, " "); uint_to_str(sched_clock_ns() / 1000000, b); sl_s(l, &n, b);   /* when, ms */
     sl_s(l, &n, "] ");
     uint_to_str(num, b); sl_s(l, &n, b);
     sl_s(l, &n, "(");
@@ -3573,6 +3698,12 @@ static void strace_line(uint64_t pid, uint64_t num, uint64_t a1, uint64_t a2, ui
    from a file). */
 static bool g_lockfree[512];
 
+/* the real-time priority any user's program may take: what rtkit gives a
+   desktop's sound server on Linux (nobody can hold the machine with it:
+   kernel/sched.c, 95 % of a second at most) */
+#define RT_PRIO_USER 20
+#define NICE_USER    (-11)     /* and the lowest nice: what PipeWire and the PulseAudio of old ask for */
+
 static void lockfree_init(void)
 {
     static const uint16_t nrs[] = {
@@ -3592,6 +3723,10 @@ static void lockfree_init(void)
         228,  /* clock_gettime */
         229,  /* clock_getres */
         230,  /* clock_nanosleep */
+        232,  /* epoll_wait, epoll_pwait: eventfds, pipes, timers, Unix */
+        281,  /*   sockets (epoll_fast()); anything else takes the big lock there */
+        286,  /* timerfd_settime, timerfd_gettime */
+        287,
     };
     for (uint32_t i = 0; i < sizeof(nrs) / sizeof(nrs[0]); i++) g_lockfree[nrs[i]] = true;
 }
@@ -3788,6 +3923,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 int64_t pr;
                 if (pipe_fast(false, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(0, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
+                if (timer_read_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
                 bkl_lock();
                 sched_current()->prof_sub = rw_kind(proc, a1);
             }
@@ -3885,6 +4021,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (console_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (pipe_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(1, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
+                if (dsp_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
                 bkl_lock();
                 sched_current()->prof_sub = rw_kind(proc, a1);
             }
@@ -5126,10 +5263,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (nice < -20) nice = -20;
                 if (nice > 19) nice = 19;
                 /* another user's process: no; a higher priority than now
-                   (lower nice): CAP_SYS_NICE (23) */
+                   (lower nice): CAP_SYS_NICE (23), or down to what
+                   RLIMIT_NICE says */
                 if (p != proc && p->uid != proc->uid && !sandbox_capable_host(proc, 23))
                     return (uint64_t)-LNX_EPERM;
-                if (nice < was && !sandbox_capable_host(proc, 23))
+                if (nice < was && nice < NICE_USER && !sandbox_capable_host(proc, 23))
                     return (uint64_t)-13; /* -EACCES */
                 if (!a2) { sched_set_nice(me, nice); return 0; }
                 tf = tasks_lock();
@@ -5299,7 +5437,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    that stopped the whole desktop on the laptop). */
                 KMutex *parent_mm = parent->mm;
                 kmutex_lock(parent_mm);
-                if (!share_mm && !vmm_cow_clone_user_pages(parent->pml4, child_pml4)) {
+                /* the page tables under that lock alone: everybody else's
+                   system calls (the sound server's, the desktop's) waited
+                   for the whole copy of a big program */
+                bool copied = true;
+                if (!share_mm) {
+                    bool had = bkl_drop();
+                    copied = vmm_cow_clone_user_pages(parent->pml4, child_pml4);
+                    bkl_retake(had);
+                }
+                if (!copied) {
                     kmutex_unlock(parent_mm);
                     /* Unwinds whatever pages THIS call managed to
                        COW-share before hitting OOM (each was refcounted
@@ -5592,7 +5739,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     exec_proc->vfork_released = true;
                     waitqueue_wake_all(&exec_proc->vfork_wq);
                 } else {
+                    /* (alone in it, nobody else needs the big lock kept: a
+                       fork() of a big program execs with all of it) */
+                    bool had = exec_proc->thread_count <= 1 && bkl_drop();
                     vmm_free_user_mappings(pml4);
+                    bkl_retake(had);
                     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
                 }
                 /* Like Linux's exec: the clear-tid word lived in the old image */
@@ -6127,6 +6278,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {   /* a DRM node's per-frame ioctls: outside the big lock (drm_fast()) */
                 int64_t dr;
                 if (drm_fast(a1, a2, a3, &dr)) return (uint64_t)dr;
+                if (dsp_fast(false, a1, a2, a3, &dr)) return (uint64_t)dr;
                 bkl_lock();
             }
             {
@@ -6549,6 +6701,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     case 3:  out->rlim_cur = 8ULL << 20; out->rlim_max = INF; break;      /* RLIMIT_STACK */
                     case 7:  out->rlim_cur = out->rlim_max = MAX_OPEN_FILES; break;       /* RLIMIT_NOFILE */
                     case 4:  out->rlim_cur = 0; out->rlim_max = INF; break;               /* RLIMIT_CORE */
+                    case 13: out->rlim_cur = out->rlim_max = (uint64_t)(20 - (proc->uid ? NICE_USER : -20)); break;   /* RLIMIT_NICE */
+                    case 14: out->rlim_cur = out->rlim_max = proc->uid ? RT_PRIO_USER : 99; break;   /* RLIMIT_RTPRIO */
                     default: out->rlim_cur = out->rlim_max = INF; break;
                     }
                 }
@@ -7323,28 +7477,47 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 203: // SYS_sched_setaffinity: accepted, threads still run on any core
             return 0;
 
-        /* the scheduling policy calls: everything is SCHED_OTHER here
-           (abseil's mutex logged "pthread_getschedparam failed" for each) */
-        case 143: // SYS_sched_getparam(pid, param*): priority 0
+        /* the scheduling policy calls, of one thread (pid 0: the caller):
+           SCHED_FIFO and SCHED_RR as on Linux (kernel/sched.c), the others
+           are all SCHED_OTHER here */
+        case 142: // SYS_sched_setparam(pid, param*)
+        case 143: // SYS_sched_getparam(pid, param*)
+        case 144: // SYS_sched_setscheduler(pid, policy, param*)
+        case 145: // SYS_sched_getscheduler(pid)
             {
+                if ((int)a1 < 0) return (uint64_t)-22;
                 int32_t prio = 0;
-                if (!a2 || copy_to_user((void *)a2, &prio, 4) != 0) return (uint64_t)-14;
-                return 0;
-            }
-        case 145: // SYS_sched_getscheduler(pid): SCHED_OTHER
-            return 0;
-        case 142: // SYS_sched_setparam(pid, param*): priority 0 only
-        case 144: // SYS_sched_setscheduler(pid, policy, param*): SCHED_OTHER/BATCH/IDLE only
-            {
-                int32_t prio = 0;
-                uint64_t pp = num == 142 ? a2 : a3;
-                if (!pp || copy_from_user(&prio, (const void *)pp, 4) != 0) return (uint64_t)-14;
-                if (num == 144) {
-                    int pol = (int)(a2 & ~0x40000000ull);        /* (SCHED_RESET_ON_FORK) */
-                    if (pol == 1 || pol == 2 || pol == 6) return (uint64_t)-1;   /* FIFO, RR, DEADLINE: -EPERM */
-                    if (pol != 0 && pol != 3 && pol != 5) return (uint64_t)-22;
+                uint64_t pp = num == 144 ? a3 : a2;
+                if ((num == 142 || num == 144) && (!pp || copy_from_user(&prio, (const void *)pp, 4) != 0)) return (uint64_t)-14;
+                uint64_t tid = a1 ? pid_from_ns(a1, proc) : sched_current()->id;
+                bool host = sandbox_capable_host(proc, 23);          /* CAP_SYS_NICE */
+                int64_t r = -3;                                      /* -ESRCH */
+                uint64_t tf = tasks_lock();
+                Thread *t0 = sched_get_thread_list(), *tt = t0;
+                if (tt && tid) do {
+                    if (tt->id == tid && tt->proc && tt->state != THREAD_STATE_TERMINATED) { r = 0; break; }
+                    tt = tt->next;
+                } while (tt != t0);
+                if (r == 0) {
+                    int pol = !tt->rt_prio ? 0 : tt->rt_rr ? 2 : 1;
+                    bool reset = tt->rt_reset;
+                    if (num == 143) prio = tt->rt_prio;
+                    else if (num == 145) r = pol | (reset ? 0x40000000 : 0);
+                    else {
+                        if (num == 144) { pol = (int)(a2 & ~0x40000000ull); reset = (a2 & 0x40000000ull) != 0; }
+                        bool rt = pol == 1 || pol == 2;
+                        if (pol == 6) r = -1;                        /* SCHED_DEADLINE: not here */
+                        else if (!rt && pol != 0 && pol != 3 && pol != 5) r = -22;
+                        else if (rt ? prio < 1 || prio > 99 : prio != 0) r = -22;
+                        else if (!host && tt->proc != proc && tt->proc->uid != proc->uid) r = -1;
+                        /* without the right to it: up to RLIMIT_RTPRIO, or what it has */
+                        else if (rt && !host && prio > RT_PRIO_USER && prio > tt->rt_prio) r = -1;
+                        else sched_set_rt(tt, rt ? (uint8_t)prio : 0, pol == 2, reset);
+                    }
                 }
-                return prio == 0 ? 0 : (uint64_t)-22;
+                tasks_unlock(tf);
+                if (r == 0 && num == 143 && (!a2 || copy_to_user((void *)a2, &prio, 4) != 0)) return (uint64_t)-14;
+                return (uint64_t)r;
             }
         case 146: // SYS_sched_get_priority_max(policy)
         case 147: // SYS_sched_get_priority_min(policy)
@@ -7707,7 +7880,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 286: // SYS_timerfd_settime(fd, flags, new, old)
         case 287: // SYS_timerfd_gettime(fd, cur)
-            {
+            {   /* outside the big lock: the timers have their own (kernel/memfd.c) */
                 if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1) || fd_file(fd_table, a1)->node.first_cluster != TIMERFD_FD)
                     return (uint64_t)-22; /* -EINVAL */
                 int ti = (int)fd_file(fd_table, a1)->current_cluster;
@@ -8592,7 +8765,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 ni->idx = (uint32_t)slot;
                 ni->num_watches = ni->cap_watches = 0;
                 ni->watches = NULL;
-                epoll_instances[slot] = ni;
+                __atomic_store_n(&epoll_instances[slot], ni, __ATOMIC_RELEASE);
                 fd_table[fd] = efile;
                 fd_set_open_flags(fd_flags, fd_oflags, fd, (num == 291 && (a1 & 02000000)) ? 02000000 : 0);
                 return fd;
@@ -8616,6 +8789,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 int at = -1;
                 for (int i = 0; i < inst->num_watches; i++)
                     if (inst->watches[i].target_fd == fd) { at = i; break; }
+                /* (the list changes under g_epoll_lock too: epoll_fast()) */
+                uint64_t fl;
 
                 if (op == EPOLL_CTL_ADD) {
                     if (at >= 0) return (uint64_t)-17;     /* -EEXIST */
@@ -8624,26 +8799,35 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         int cap = inst->cap_watches ? inst->cap_watches * 2 : 16;
                         struct EpollWatch *nw = kmalloc((uint64_t)cap * sizeof *nw);
                         if (!nw) return (uint64_t)-12;
-                        if (inst->num_watches) memcpy(nw, inst->watches, (uint64_t)inst->num_watches * sizeof *nw);
-                        if (inst->watches) kfree(inst->watches);
+                        fl = spin_lock_irqsave(&g_epoll_lock);
+                        struct EpollWatch *ow = inst->watches;
+                        if (inst->num_watches) memcpy(nw, ow, (uint64_t)inst->num_watches * sizeof *nw);
                         inst->watches = nw;
                         inst->cap_watches = cap;
+                        spin_unlock_irqrestore(&g_epoll_lock, fl);
+                        if (ow) kfree(ow);
                     }
+                    fl = spin_lock_irqsave(&g_epoll_lock);
                     inst->watches[inst->num_watches].target_fd = fd;
                     inst->watches[inst->num_watches].target_file = fd_table[fd];
                     inst->watches[inst->num_watches].ev = event;
                     inst->watches[inst->num_watches].armed = true;
                     inst->watches[inst->num_watches].out_reported = false;
                     inst->num_watches++;
+                    spin_unlock_irqrestore(&g_epoll_lock, fl);
                 } else if (op == EPOLL_CTL_DEL) {
                     if (at < 0) return (uint64_t)-2;       /* -ENOENT */
+                    fl = spin_lock_irqsave(&g_epoll_lock);
                     inst->watches[at] = inst->watches[inst->num_watches - 1];
                     inst->num_watches--;
+                    spin_unlock_irqrestore(&g_epoll_lock, fl);
                 } else if (op == EPOLL_CTL_MOD) {
                     if (at < 0) return (uint64_t)-2;
+                    fl = spin_lock_irqsave(&g_epoll_lock);
                     inst->watches[at].ev = event;
                     inst->watches[at].armed = true;
                     inst->watches[at].out_reported = false;
+                    spin_unlock_irqrestore(&g_epoll_lock, fl);
                 } else {
                     return (uint64_t)-22;
                 }
@@ -8654,6 +8838,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 232: // SYS_epoll_wait(epfd, events, maxevents, timeout ms)
         case 281: // SYS_epoll_pwait(..., sigmask, sigsetsize)
             {
+                int64_t er;
+                if ((num == 232 || !a5) && epoll_fast(a1, a2, (int)a3, &a4, &er)) return (uint64_t)er;
+                bkl_lock();
                 int epfd = (int)a1;
                 int maxevents = (int)a3;
                 if (maxevents <= 0) return (uint64_t)-22;
@@ -8667,7 +8854,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (me < 0) return (uint64_t)me;
                 /* hold the instance while waiting: a close of its last fd
                    meanwhile must not hand the slot to a new epoll */
-                inst->refs++;
+                epoll_ref(inst->idx);
                 uint64_t deadline = timeout_ms < 0 ? SCHED_NO_DEADLINE : timer_get_ms() + (uint64_t)timeout_ms;
                 struct epoll_event out[MAX_EPOLL_EVENTS];
                 int64_t got;

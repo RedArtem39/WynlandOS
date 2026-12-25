@@ -291,13 +291,17 @@ typedef struct {
 } TimerFd;
 
 static TimerFd *g_timerfd[TIMERFD_SLOTS];
+/* the slots and what is in them: timers are set, read and waited for
+   without the big kernel lock (PipeWire's sound loop). Then g_wq_lock. */
+static Spinlock g_timer_lock = SPINLOCK_INIT("timerfd");
 
 static TimerFd *tslot(int idx) {
     if (idx < 0 || idx >= TIMERFD_SLOTS) return NULL;
     return g_timerfd[idx];
 }
 
-static void timer_update(TimerFd *t) {
+/* the _l ones: g_timer_lock held */
+static void update_l(TimerFd *t) {
     if (!t->next_ms) return;
     uint64_t now = timer_get_ms();
     if (now < t->next_ms) return;
@@ -311,53 +315,66 @@ static void timer_update(TimerFd *t) {
     }
 }
 
+static void gettime_l(TimerFd *t, uint64_t *value_ms, uint64_t *interval_ms) {
+    update_l(t);
+    uint64_t now = timer_get_ms();
+    *value_ms = !t->next_ms ? 0 : t->next_ms > now ? t->next_ms - now : 1;
+    *interval_ms = t->interval_ms;
+}
+
 int timerfd_new(int clockid) {
-    for (int i = 0; i < TIMERFD_SLOTS; i++) {
-        if (g_timerfd[i]) continue;
-        TimerFd *t = (TimerFd *)kmalloc(sizeof(TimerFd));
-        if (!t) return -ENOMEM;
-        memset(t, 0, sizeof(TimerFd));
-        t->refs = 1;
-        t->clockid = clockid;
-        g_timerfd[i] = t;
-        return i;
-    }
-    return -ENFILE;
+    TimerFd *t = (TimerFd *)kmalloc(sizeof(TimerFd));
+    if (!t) return -ENOMEM;
+    memset(t, 0, sizeof(TimerFd));
+    t->refs = 1;
+    t->clockid = clockid;
+    int got = -ENFILE;
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
+    for (int i = 0; i < TIMERFD_SLOTS; i++)
+        if (!g_timerfd[i]) { g_timerfd[i] = t; got = i; break; }
+    spin_unlock_irqrestore(&g_timer_lock, f);
+    if (got < 0) kfree(t);
+    return got;
 }
 
 void timerfd_ref(int idx) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
     if (t) t->refs++;
+    spin_unlock_irqrestore(&g_timer_lock, f);
 }
 
 void timerfd_unref(int idx) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
-    if (!t) return;
-    if (--t->refs > 0) return;
-    kfree(t);
-    g_timerfd[idx] = NULL;
+    bool last = t && --t->refs <= 0;
+    if (last) g_timerfd[idx] = NULL;
+    spin_unlock_irqrestore(&g_timer_lock, f);
+    if (last) kfree(t);
 }
 
 int timerfd_clock(int idx) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
-    return t ? t->clockid : -1;
+    int c = t ? t->clockid : -1;
+    spin_unlock_irqrestore(&g_timer_lock, f);
+    return c;
 }
 
 void timerfd_gettime(int idx, uint64_t *value_ms, uint64_t *interval_ms) {
-    TimerFd *t = tslot(idx);
     *value_ms = 0; *interval_ms = 0;
-    if (!t) return;
-    timer_update(t);
-    uint64_t now = timer_get_ms();
-    if (t->next_ms) *value_ms = t->next_ms > now ? t->next_ms - now : 1;
-    *interval_ms = t->interval_ms;
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
+    TimerFd *t = tslot(idx);
+    if (t) gettime_l(t, value_ms, interval_ms);
+    spin_unlock_irqrestore(&g_timer_lock, f);
 }
 
 int64_t timerfd_settime(int idx, uint64_t value_ms, uint64_t interval_ms, bool abs,
                         uint64_t *old_value_ms, uint64_t *old_interval_ms) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
-    if (!t) return -EINVAL;
-    if (old_value_ms) timerfd_gettime(idx, old_value_ms, old_interval_ms);
+    if (!t) { spin_unlock_irqrestore(&g_timer_lock, f); return -EINVAL; }
+    if (old_value_ms) gettime_l(t, old_value_ms, old_interval_ms);
     t->pending = 0;
     t->interval_ms = interval_ms;
     if (value_ms == 0) {
@@ -368,17 +385,19 @@ int64_t timerfd_settime(int idx, uint64_t value_ms, uint64_t interval_ms, bool a
         if (t->next_ms == 0) t->next_ms = 1; /* 0 means disarmed */
     }
     waitqueue_wake_all(&t->wq);
+    spin_unlock_irqrestore(&g_timer_lock, f);
     waitqueue_wake_all(&g_poll_any_wq);
     return 0;
 }
 
 int64_t timerfd_read(int idx, uint64_t *count, bool nonblock) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
-    if (!t) return -EINVAL;
+    if (!t) { spin_unlock_irqrestore(&g_timer_lock, f); return -EINVAL; }
     t->refs++;
     int64_t ret;
     for (;;) {
-        timer_update(t);
+        update_l(t);
         if (t->pending) {
             *count = t->pending;
             t->pending = 0;
@@ -387,18 +406,26 @@ int64_t timerfd_read(int idx, uint64_t *count, bool nonblock) {
         }
         if (nonblock) { ret = -EAGAIN; break; }
         if (sched_dying()) { ret = -4; break; }   /* -EINTR: dying */
-        /* next_ms 0 == SCHED_NO_DEADLINE: sleep until a settime() wakes us */
-        waitqueue_wait_ms(&t->wq, t->next_ms);
+        /* next_ms 0 == SCHED_NO_DEADLINE: sleep until a settime() wakes us
+           (on the queue before the lock goes: none is missed) */
+        waitqueue_wait_locked(&t->wq, t->next_ms, &g_timer_lock);
+        spin_lock(&g_timer_lock);
     }
+    spin_unlock_irqrestore(&g_timer_lock, f);
     timerfd_unref(idx);
     return ret;
 }
 
 uint32_t timerfd_poll(int idx, WaitQueue **wq, uint64_t *wake_ms) {
+    uint64_t f = spin_lock_irqsave(&g_timer_lock);
     TimerFd *t = tslot(idx);
-    if (!t) return UPOLLERR;
-    timer_update(t);
-    *wq = &t->wq;
-    *wake_ms = t->next_ms;
-    return t->pending ? UPOLLIN : 0;
+    uint32_t r = UPOLLERR;
+    if (t) {
+        update_l(t);
+        *wq = &t->wq;
+        *wake_ms = t->next_ms;
+        r = t->pending ? UPOLLIN : 0;
+    }
+    spin_unlock_irqrestore(&g_timer_lock, f);
+    return r;
 }

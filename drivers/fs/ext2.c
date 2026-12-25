@@ -3894,7 +3894,9 @@ void vfs_close(VfsFile *file) {
 
 int vfs_write(VfsFile *file, const void *buf, uint32_t size) {
     int r = vfs_write_raw(file, buf, size);
-    if (r > 0 && inotify_active()) { FS_GUARD(); in_file(file, IN_MODIFY); }
+    /* (files only: a write to the sound card waited here for whoever was
+       writing to the disk -- the sound was gone for a second) */
+    if (r > 0 && file->node.first_cluster < 0xFFFFFF00u && inotify_active()) { FS_GUARD(); in_file(file, IN_MODIFY); }
     return r;
 }
 

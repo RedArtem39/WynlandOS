@@ -195,6 +195,29 @@ uint64_t sched_clock_ns(void)
            d % g_tsc_per_ms * 1000000ULL / g_tsc_per_ms;
 }
 
+/* ---- real time: SCHED_FIFO and SCHED_RR ----
+   Before every ordinary thread, the highest priority first, equals in the
+   order they came (RR: 100 ms each in turn). Sound is what needs it:
+   PipeWire has ~20 ms to hand over the next piece, and with a queue of
+   ordinary threads it got its core 100 ms late. As on Linux they may not
+   take the machine: beyond 95 % of the cores' time in a second they are
+   ordinary threads until the second is over. */
+#define RT_PERIOD_NS  1000000000ULL
+#define RT_RR_NS      100000000U
+static uint64_t g_rt_from, g_rt_used, g_rt_seq;
+static bool g_rt_over;
+
+static inline uint8_t rt_of(const Thread *t) { return g_rt_over ? 0 : t->rt_prio; }
+
+static void rt_account(Thread *t, uint64_t delta, uint64_t now)
+{
+    if (now - g_rt_from >= RT_PERIOD_NS) { g_rt_from = now; g_rt_used = 0; g_rt_over = false; }
+    if (!t->rt_prio) return;
+    g_rt_used += delta;
+    if (g_rt_used > RT_PERIOD_NS / 100 * 95 * g_cpu_count) g_rt_over = true;
+    t->rt_slice += delta > RT_RR_NS ? RT_RR_NS : (uint32_t)delta;
+}
+
 static inline uint64_t vslice_of(const Thread *t)
 {
     return SCHED_SLICE_NS * NICE_0_WEIGHT / t->weight;
@@ -222,6 +245,7 @@ static bool account(Thread *t, uint64_t now)
     uint64_t delta = now > t->exec_start ? now - t->exec_start : 0;
     t->exec_start = now;
     t->sum_exec += delta;
+    rt_account(t, delta, now);
     t->vruntime += delta * NICE_0_WEIGHT / t->weight;
     if (!vbefore(t->vruntime, t->vdeadline)) {
         t->vdeadline = t->vruntime + vslice_of(t);
@@ -239,6 +263,7 @@ static uint64_t avg_vruntime(void)
     int64_t sum = 0;
     uint64_t w = 0;
     for (Thread *t = g_rq; t; t = t->rq_next) {
+        if (t->rt_prio) continue;
         if (!have) { base = t->vruntime; have = true; }
         int64_t d = (int64_t)(t->vruntime - base);
         if (d > (1LL << 40)) d = 1LL << 40;
@@ -248,7 +273,7 @@ static uint64_t avg_vruntime(void)
     }
     for (uint32_t i = 0; i < g_cpu_count; i++) {
         Thread *t = g_cpus[i].current;
-        if (!t || t == g_cpus[i].idle || t->state != THREAD_STATE_RUNNING || !t->weight) continue;
+        if (!t || t == g_cpus[i].idle || t->state != THREAD_STATE_RUNNING || !t->weight || t->rt_prio) continue;
         if (!have) { base = t->vruntime; have = true; }
         int64_t d = (int64_t)(t->vruntime - base);
         if (d > (1LL << 40)) d = 1LL << 40;
@@ -326,6 +351,8 @@ static void make_ready(Thread *t, bool fresh)
     timer_del(t);
     place(t, fresh);
     t->ready_ns = now_ns_for_lag();
+    t->rt_seq = ++g_rt_seq;
+    t->rt_slice = 0;
     t->state = THREAD_STATE_READY;
     rq_add(t);
 }
@@ -352,16 +379,21 @@ static void timers_expire(void)
 static Thread *pick_next(Thread *self, Thread *avoid)
 {
     uint64_t V = avg_vruntime();
-    Thread *best = NULL, *behind = NULL;
+    Thread *best = NULL, *behind = NULL, *rt = NULL;
     bool avoided = false;
     for (Thread *t = g_rq, *nx; t; t = nx) {
         nx = t->rq_next;
         if (t->state != THREAD_STATE_READY) { rq_del(t); continue; }
         if (t->on_cpu && t != self) continue;
         if (t == avoid) { avoided = true; continue; }
+        if (rt_of(t)) {
+            if (!rt || t->rt_prio > rt->rt_prio || (t->rt_prio == rt->rt_prio && t->rt_seq < rt->rt_seq)) rt = t;
+            continue;
+        }
         if (!vbefore(V, t->vruntime) && (!best || vbefore(t->vdeadline, best->vdeadline))) best = t;
         if (!behind || vbefore(t->vruntime, behind->vruntime)) behind = t;
     }
+    if (rt) return rt;
     if (best) return best;
     if (behind) return behind;
     return avoided ? avoid : NULL;
@@ -417,12 +449,34 @@ void sched_set_nice(Thread *t, int nice)
     spin_unlock_irqrestore(&g_sched_lock, f);
 }
 
+void sched_set_rt(Thread *t, uint8_t prio, bool rr, bool reset_on_fork)
+{
+    uint64_t f = spin_lock_irqsave(&g_sched_lock);
+    if (t->state == THREAD_STATE_RUNNING) account(t, sched_clock_ns());
+    if (t->rt_prio && !prio) {                /* ordinary again: from where the others are */
+        t->rt_prio = 0;
+        t->vruntime = avg_vruntime();
+        t->vdeadline = t->vruntime + vslice_of(t);
+        t->vlag = 0;
+    }
+    t->rt_prio = prio;
+    t->rt_rr = rr;
+    t->rt_reset = reset_on_fork;
+    t->rt_seq = ++g_rt_seq;
+    t->rt_slice = 0;
+    spin_unlock_irqrestore(&g_sched_lock, f);
+}
+
 /* A thread starts its scheduling life (nice from its creator) */
 static void sched_entity_init(Thread *t, const Thread *creator)
 {
     int nice = creator && !is_idle(creator) ? creator->nice : 0;
     t->nice = (int8_t)nice;
     t->weight = g_nice_weight[nice + 20];
+    if (creator && creator->rt_prio && !creator->rt_reset) {
+        t->rt_prio = creator->rt_prio;
+        t->rt_rr = creator->rt_rr;
+    }
 }
 
 /* Each core's idle thread: runs whenever no thread is ready for this core
@@ -881,7 +935,9 @@ static bool schedule_locked(bool yielding) {
     next_thread->exec_start = now;
     if (next_thread->ready_ns && next_thread != cpu->idle) {   /* (kernel/lagtrace.c) */
         extern void lag_ran(Thread *t, uint64_t waited_ns);
-        lag_ran(next_thread, now_ns_for_lag() - next_thread->ready_ns);
+        uint64_t waited = now_ns_for_lag() - next_thread->ready_ns;
+        lag_ran(next_thread, waited);
+        next_thread->core_wait_ns += waited;
         next_thread->ready_ns = 0;
     }
     if (next_thread->on_cpu) {
@@ -1021,10 +1077,16 @@ void sched_preempt_tick(void) {
     if (t->state == THREAD_STATE_TERMINATED) {
         again = true;             /* killed by another core while running here */
     } else if (t->state == THREAD_STATE_RUNNING) {
-        if (account(t, sched_clock_ns())) again = true;      /* slice used up */
+        bool used_up = account(t, sched_clock_ns());
+        uint8_t mine = rt_of(t);
+        if (mine && t->rt_rr && t->rt_slice >= RT_RR_NS) {   /* RR: behind its equals */
+            t->rt_slice = 0;
+            t->rt_seq = ++g_rt_seq;
+            again = true;
+        } else if (!mine && used_up) again = true;           /* slice used up */
         else if (g_rq) {
             Thread *n = pick_next(NULL, NULL);
-            if (n && vbefore(n->vdeadline, t->vdeadline)) again = true;
+            if (n && (rt_of(n) > mine || (!mine && vbefore(n->vdeadline, t->vdeadline)))) again = true;
         }
         if (g_timers) {
             extern uint64_t timer_get_ms(void);

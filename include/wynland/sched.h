@@ -113,6 +113,14 @@ typedef struct Thread {
                                  away keeps being "on" its core until the switch
                                  is done, and a killed one may still run there. */
     /* ---- EEVDF (kernel/sched.c) ---- */
+    uint64_t core_wait_ns, bkl_wait_cyc;   /* so far: ready without a core; waiting for the big lock (this core's TSC) */
+    uint32_t bkl_wait_top, bkl_wait_sys;   /* the longest one lately (units of 1024 cycles) and the system call it was in */
+    uint64_t mtx_wait_ns;     /* and for the kernel's mutexes (kernel/kmutex.c), the last one's name */
+    const char *mtx_wait_name;
+    uint8_t  rt_prio;         /* SCHED_FIFO/SCHED_RR: 1..99, before every ordinary thread; 0: ordinary */
+    bool     rt_rr, rt_reset; /* RR: takes turns with its equals; SCHED_RESET_ON_FORK */
+    uint32_t rt_slice;        /* RR: ns of its turn used */
+    uint64_t rt_seq;          /* its place among its equals */
     int8_t   nice;            /* -20..19 (setpriority()); its weight below */
     bool     on_rq;           /* in the run queue: READY, waiting for a core */
     bool     on_timer;        /* in the timer list: BLOCKED with a deadline */
@@ -254,6 +262,8 @@ uint64_t sched_clock_ns(void);
 void sched_clock_calibrate(void);
 /* setpriority(): t's nice value (-20..19) and so its share of the cores */
 void sched_set_nice(Thread *t, int nice);
+/* sched_setscheduler(): prio 1..99 real time (rr: SCHED_RR, else FIFO), 0 ordinary */
+void sched_set_rt(Thread *t, uint8_t prio, bool rr, bool reset_on_fork);
 
 /* Phase 22a blocking primitives. sched_block() parks the CURRENT thread on
    the opaque wait queue `wq` until sched_wake_* targets it (returns

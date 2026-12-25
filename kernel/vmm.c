@@ -202,86 +202,97 @@ bool vmm_clone_user_pages(PageTable *parent_pml4, PageTable *child_pml4)
     return true;
 }
 
+/* A long walk of page tables outside the big lock (system calls run with
+   interrupts off): a moment for this core's interrupts, between two tables
+   and with no spinlock held. Nothing while the big lock is ours. */
+static void walk_breath(void)
+{
+    if (g_bkl_owner == (int32_t)this_cpu()->id) return;
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+    if (!(rflags & 0x200)) __asm__ volatile("sti; nop; cli" ::: "memory");
+}
+
+/* the entry's table, made when it is not there; NULL: no memory */
+static PageTable *table_of(PageTableEntry *e)
+{
+    if (!(*e & PAGE_PRESENT)) {
+        PageTable *t = vmm_alloc_table();
+        if (!t) return NULL;
+        *e = V2P(t) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+    }
+    return (PageTable *)P2V(*e & PAGE_ADDR_MASK);
+}
+
+/* fork(): parent and child share every frame, read-only with PAGE_COW where
+   it was writable; the copy is made by the page fault handler when one of
+   them writes. The caller holds the parent's memory lock (Process.mm) and
+   need not hold the big one: nobody else changes these tables meanwhile.
+   The child's tables are filled a table at a time -- each page used to walk
+   all four levels of them, take the frame allocator's lock and flush its
+   own TLB entry. Threads of the parent on other cores may write through
+   their old TLB entries until the one flush at the end: the child does not
+   run yet, and no frame changes hands. */
 bool vmm_cow_clone_user_pages(PageTable *parent_pml4, PageTable *child_pml4)
 {
-    /* Same PML4/PDPT/PD/PT walk as vmm_clone_user_pages() above, but instead
-       of allocating a fresh frame + memcpy per leaf, both parent and child
-       end up pointing at the SAME frame, read-only, with PAGE_COW set. The
-       actual duplication (or outright reclaim, if this faulter turns out to
-       be the last owner) happens lazily in the page fault handler. */
-    vmm_tlb_batch_begin();   /* the parent's other threads: one flush at the end */
-    for (uint64_t i4 = 0; i4 < 512; i4++) {
+    uint64_t refs[512];
+    bool ok = true, changed = false;
+    for (uint64_t i4 = 0; ok && i4 < 256; i4++) {            /* the user half */
         if (!(parent_pml4->entries[i4] & PAGE_PRESENT)) continue;
         PageTable *pdpt = (PageTable *)P2V(parent_pml4->entries[i4] & PAGE_ADDR_MASK);
-
-        for (uint64_t i3 = 0; i3 < 512; i3++) {
-            if (!(pdpt->entries[i3] & PAGE_PRESENT)) continue;
-            if (pdpt->entries[i3] & PAGE_PS) continue;
+        for (uint64_t i3 = 0; ok && i3 < 512; i3++) {
+            if (!(pdpt->entries[i3] & PAGE_PRESENT) || (pdpt->entries[i3] & PAGE_PS)) continue;
             PageTable *pd = (PageTable *)P2V(pdpt->entries[i3] & PAGE_ADDR_MASK);
-
-            for (uint64_t i2 = 0; i2 < 512; i2++) {
-                if (!(pd->entries[i2] & PAGE_PRESENT)) continue;
-                if (pd->entries[i2] & PAGE_PS) continue;
-                PageTable *pt = (PageTable *)P2V(pd->entries[i2] & PAGE_ADDR_MASK);
-
+            for (uint64_t i2 = 0; ok && i2 < 512; i2++) {
+                if (!(pd->entries[i2] & PAGE_PRESENT) || (pd->entries[i2] & PAGE_PS)) continue;
+                PageTable *pt = (PageTable *)P2V(pd->entries[i2] & PAGE_ADDR_MASK), *ct = NULL;
+                uint32_t n = 0;
                 for (uint64_t i1 = 0; i1 < 512; i1++) {
                     uint64_t pte = pt->entries[i1];
-                    if (pte_swapped(pte)) {
-                        /* in swap (kernel/swap.c): the child gets the same
-                           slot, one more reference -- whichever side
-                           touches it first reads it into a page of its own */
-                        uint64_t sv = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
+                    const bool swapped = pte_swapped(pte);
+                    if (!swapped && (pte & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) continue;
+                    if (!ct) {                               /* (an empty table is not copied) */
+                        PageTable *a = table_of(&child_pml4->entries[i4]);
+                        PageTable *b = a ? table_of(&a->entries[i3]) : NULL;
+                        ct = b ? table_of(&b->entries[i2]) : NULL;
+                        if (!ct) { ok = false; break; }
+                    }
+                    if (swapped) {
+                        /* in swap (kernel/swap.c): the same slot, one more
+                           reference -- whichever side touches it first
+                           reads it into a page of its own */
                         swap_dup(pte_swap_slot(pte));
-                        vmm_set_pte_raw(child_pml4, sv, pte);
-                        continue;
+                    } else if (pte & PAGE_SHARED_MAP) {
+                        /* MAP_SHARED / device memory: writable as before,
+                           never COW. Its owner object (SHM segment, DRM BO)
+                           decides its lifetime; a mapping with a reference
+                           of its own (PAGE_SHARED_REF) takes one more. */
+                        if (pte & PAGE_SHARED_REF) refs[n++] = pte & PAGE_ADDR_MASK;
+                    } else {
+                        /* already read-only (mprotect(PROT_READ), code): just
+                           shared -- a write there stays an error */
+                        if (pte & PAGE_WRITE) {
+                            pte = (pte & ~(uint64_t)PAGE_WRITE) | PAGE_COW;
+                            pt->entries[i1] = pte;
+                            changed = true;
+                        }
+                        refs[n++] = pte & PAGE_ADDR_MASK;
                     }
-                    if (!(pte & PAGE_PRESENT)) continue;
-                    if (!(pte & PAGE_USER)) continue;
-
-                    uint64_t phys  = pte & PAGE_ADDR_MASK;
-                    uint64_t flags = (pte & 0xFFFULL) & ~PAGE_PRESENT;
-
-                    uint64_t virt = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
-                    if (i4 & 0x100) virt |= 0xFFFF000000000000ULL;
-
-                    if (pte & PAGE_SHARED_MAP) {
-                        /* MAP_SHARED / device memory: the child sees the
-                           same frame, writable as before, never COW. Its
-                           owner object (SHM segment, DRM BO, memfd)
-                           decides its lifetime; a mapping that holds its
-                           own pmm reference (PAGE_SHARED_REF) takes one
-                           more for the child's copy. */
-                        if (pte & PAGE_SHARED_REF) pmm_page_incref((void *)(uintptr_t)phys);
-                        vmm_map_page(child_pml4, virt, phys,
-                                     (pte & ~PAGE_ADDR_MASK) & ~PAGE_PRESENT);
-                        continue;
-                    }
-
-                    /* If this leaf was writable, it's a real COW candidate:
-                       both sides lose PAGE_WRITE and gain PAGE_COW, and a
-                       write fault from either resolves through the page
-                       fault handler. If it was ALREADY read-only (e.g. an
-                       mprotect(PROT_READ) region), just share the frame
-                       as-is with no COW tag -- a write fault there is a
-                       genuine permission violation on both sides, not
-                       something to resolve by duplicating. Either way this
-                       is exactly one new owner of the frame (the child), so
-                       exactly one incref. */
-                    uint64_t new_flags = (flags & PAGE_WRITE) ? ((flags & ~PAGE_WRITE) | PAGE_COW) : flags;
-
-                    pmm_page_incref((void *)(uintptr_t)phys);
-
-                    pt->entries[i1] = phys | new_flags | PAGE_PRESENT;
-                    __asm__ volatile("invlpg (%0)" :: "r"(virt) : "memory");
-                    tlb_remote(parent_pml4, virt);
-
-                    vmm_map_page(child_pml4, virt, phys, new_flags);
+                    ct->entries[i1] = pte;                   /* (with its NX: data stays data) */
                 }
+                if (n) pmm_incref_many(refs, n);
+                walk_breath();
             }
         }
     }
-    vmm_tlb_batch_end();
-    return true;
+    if (changed) {
+        /* the parent's old writable entries, here and on the other cores */
+        uint64_t cr3;
+        __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+        if ((cr3 & PAGE_ADDR_MASK) == V2P(parent_pml4)) __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        tlb_shootdown(parent_pml4);
+    }
+    return ok;
 }
 
 void vmm_free_user_mappings(PageTable *pml4)
@@ -311,6 +322,8 @@ void vmm_free_user_mappings(PageTable *pml4)
                 if (!(pd->entries[i2] & PAGE_PRESENT)) continue;
                 if (pd->entries[i2] & PAGE_PS) continue; /* 2MB huge page -- same as above */
                 PageTable *pt = (PageTable *)P2V(pd->entries[i2] & PAGE_ADDR_MASK);
+                uint64_t gone[513];
+                uint32_t n = 0;
 
                 for (uint64_t i1 = 0; i1 < 512; i1++) {
                     uint64_t pte = pt->entries[i1];
@@ -322,9 +335,11 @@ void vmm_free_user_mappings(PageTable *pml4)
                     /* Refcount-aware: a leaf still COW-shared with a sibling
                        process (fork()'d, never written since) just drops
                        this owner's share here instead of freeing outright. */
-                    pmm_free_page((void *)(uintptr_t)(pte & PAGE_ADDR_MASK));
+                    gone[n++] = pte & PAGE_ADDR_MASK;
                 }
-                pmm_free_page((void *)V2P(pt)); /* privately owned -- this whole branch isn't shared */
+                gone[n++] = V2P(pt); /* privately owned -- this whole branch isn't shared */
+                pmm_free_many(gone, n);
+                walk_breath();
             }
             pmm_free_page((void *)V2P(pd));
         }
@@ -512,7 +527,7 @@ uint64_t vmm_get_page_flags(PageTable *pml4, uint64_t virt)
 
     PageTable *pt = (PageTable *)P2V(*pd_entry & PAGE_ADDR_MASK);
     PageTableEntry *pt_entry = &pt->entries[pt_idx];
-    return *pt_entry & 0xFFFULL;
+    return *pt_entry & (0xFFFULL | PAGE_NX);   /* (without NX a page copied after fork() became code) */
 }
 
 bool vmm_resolve_cow_page(PageTable *pml4, uint64_t page_addr)

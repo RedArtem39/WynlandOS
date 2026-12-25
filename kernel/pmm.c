@@ -332,6 +332,33 @@ void pmm_page_incref(void *addr)
     spin_unlock_irqrestore(&g_pmm_lock, rflags);
 }
 
+/* a page table's worth of frames (physical addresses) at once: the lock
+   taken once, not once a page -- fork() and exit go over whole programs */
+void pmm_incref_many(const uint64_t *phys, uint32_t n)
+{
+    uint64_t rflags = spin_lock_irqsave(&g_pmm_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t idx = phys[i] / PAGE_SIZE;
+        if (idx < total_pages && bitmap_test(idx) && refcount[idx] != 0xFFFF) refcount[idx]++;
+    }
+    spin_unlock_irqrestore(&g_pmm_lock, rflags);
+}
+
+void pmm_free_many(const uint64_t *phys, uint32_t n)
+{
+    uint64_t rflags = spin_lock_irqsave(&g_pmm_lock);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t idx = phys[i] / PAGE_SIZE;
+        if (idx >= total_pages || !bitmap_test(idx)) continue;
+        if (refcount[idx] > 1) { refcount[idx]--; continue; }
+        bitmap_clear(idx);
+        refcount[idx] = 0;
+        free_pages++;
+        if (idx / 8 < g_alloc_hint) g_alloc_hint = idx / 8;
+    }
+    spin_unlock_irqrestore(&g_pmm_lock, rflags);
+}
+
 uint32_t pmm_page_refcount(void *addr)
 {
     uint64_t idx = frame_of(addr, __builtin_return_address(0));
