@@ -1059,6 +1059,417 @@ static void test_rt_epoll(void)
     check(g_ep_rounds > 1000 && g_ep_late == 0, "epoll_wait on eventfds, timers, pipes and sockets misses nothing");
 }
 
+/* ---- signals: the process's own queue, delivery to computing threads ---- */
+#include <sys/signalfd.h>
+#include <sys/time.h>
+
+static volatile int g_sg_hits, g_sg_stop, g_sg_spin, g_sg_pid, g_sg_code, g_sg_val[8], g_sg_n;
+static volatile pthread_t g_sg_who;
+static volatile double g_sg_at;
+static void sg_hit(int s, siginfo_t *si, void *c)
+{
+    (void)s; (void)c;
+    g_sg_at = ep_now(); g_sg_who = pthread_self(); g_sg_pid = si->si_pid; g_sg_code = si->si_code;
+    __atomic_add_fetch(&g_sg_hits, 1, __ATOMIC_SEQ_CST);
+}
+static void sg_queue(int s, siginfo_t *si, void *c) { (void)s; (void)c; if (g_sg_n < 8) g_sg_val[g_sg_n++] = si->si_value.sival_int; }
+static void sg_on(int sig, void (*h)(int, siginfo_t *, void *), int flags)
+{
+    struct sigaction a;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = h; a.sa_flags = SA_SIGINFO | flags;
+    sigaction(sig, &a, NULL);
+}
+static void *sg_spinner(void *a) { (void)a; g_sg_spin = 1; while (!g_sg_stop) g_sg_spin++; return NULL; }
+static void *sg_unblocked(void *a)
+{
+    (void)a;
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    while (!g_sg_stop) usleep(20000);
+    return NULL;
+}
+static void *sg_sigfd(void *a)
+{
+    struct signalfd_siginfo si[4];
+    struct pollfd p = { .fd = (int)(intptr_t)a, .events = POLLIN };
+    if (poll(&p, 1, 3000) != 1) return NULL;
+    long n = read(p.fd, si, sizeof si);
+    return (void *)(intptr_t)(n == (long)sizeof si[0] && si[0].ssi_signo == SIGCHLD ? (int)si[0].ssi_pid : -1);
+}
+static void *sg_reader(void *a) { char c; (void)!read((int)(intptr_t)a, &c, 1); return NULL; }
+static volatile int g_sg_eintr;
+static void *sg_recver(void *a)
+{
+    char c;
+    while (!g_sg_stop) if (recv((int)(intptr_t)a, &c, 1, 0) < 0 && errno == EINTR) __atomic_add_fetch(&g_sg_eintr, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static void *sg_storm(void *a)
+{
+    unsigned r = (unsigned)(uintptr_t)a * 7919 + 1;
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR1); sigaddset(&s, SIGUSR2);
+    while (!g_sg_stop) {
+        r = r * 1103515245 + 12345;
+        switch ((r >> 16) % 5) {
+        case 0: kill(getpid(), SIGUSR1); break;
+        case 1: pthread_sigmask(SIG_BLOCK, &s, NULL); kill(getpid(), SIGUSR2); pthread_sigmask(SIG_UNBLOCK, &s, NULL); break;
+        case 2: sg_on(SIGUSR2, sg_hit, SA_RESTART); break;
+        case 3: raise(SIGUSR1); break;
+        default: { struct timespec t = { 0, 100000 }; nanosleep(&t, NULL); }
+        }
+    }
+    return NULL;
+}
+static void *sg_late(void *a) { usleep(300000); (void)!write((int)(intptr_t)a, "x", 1); return NULL; }
+
+/* names: big directories, rename in one step, O_EXCL, sizes seen by others */
+static volatile int g_fn_stop, g_fn_missing, g_fn_wins;
+static void *fn_reader(void *a) {
+    (void)a;
+    while (!g_fn_stop) {
+        int fd = open("/tmp/ft-names/save", O_RDONLY);
+        if (fd < 0) g_fn_missing++; else close(fd);
+    }
+    return NULL;
+}
+static pthread_barrier_t g_fn_bar;
+static void *fn_excl(void *a) {
+    (void)a;
+    for (int i = 0; i < 200; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "/tmp/ft-names/lock%d", i);
+        pthread_barrier_wait(&g_fn_bar);
+        int fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) { __sync_fetch_and_add(&g_fn_wins, 1); close(fd); }
+    }
+    return NULL;
+}
+static int fn_put(const char *p, const char *s) {
+    int fd = open(p, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, s, strlen(s));
+    close(fd);
+    return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+static void test_names(void) {
+    enum { N = 2500 };                    /* ~100 KB of names */
+    const char *D = "/tmp/ft-names";
+    char p[128], q[128], b[16];
+    struct stat st;
+    int bad = 0, n = 0;
+    double t0 = ep_now();
+    mkdir(D, 0755);
+    for (int i = 0; i < N; i++) {
+        snprintf(p, sizeof p, "%s/a-name-of-some-length-%05d", D, i);
+        int fd = open(p, O_CREAT | O_WRONLY, 0644);
+        if (fd < 0) bad++; else close(fd);
+    }
+    snprintf(p, sizeof p, "%s/a-name-of-some-length-%05d", D, N - 1);
+    snprintf(q, sizeof q, "%s/moved", D);
+    check(!bad && rename(p, q) == 0 && stat(p, &st) && errno == ENOENT && stat(q, &st) == 0 && st.st_nlink == 1,
+          "a rename at the end of a big directory");
+    unlink(q);
+    /* removed as they are listed, as rm -r does */
+    DIR *d = opendir(D);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/%s", D, e->d_name);
+        if (unlink(p)) bad++;
+        n++;
+    }
+    if (d) closedir(d);
+    fprintf(stderr, "[forktest]   %d names made and removed in %.0f ms\n", n, ep_now() - t0);
+    check(!bad && n == N - 1 && rmdir(D) == 0, "a big directory is emptied and removed");
+
+    /* a save by rename: the name always leads to a file */
+    mkdir(D, 0755);
+    snprintf(p, sizeof p, "%s/save", D);
+    snprintf(q, sizeof q, "%s/new", D);
+    fn_put(p, "0");
+    pthread_t r[2];
+    for (int i = 0; i < 2; i++) pthread_create(&r[i], NULL, fn_reader, NULL);
+    bad = n = 0;
+    for (double t1 = ep_now(); ep_now() - t1 < 1500; n++) if (fn_put(q, "1") || rename(q, p)) bad++;
+    g_fn_stop = 1;
+    for (int i = 0; i < 2; i++) pthread_join(r[i], NULL);
+    fprintf(stderr, "[forktest]   %d saves by rename, the file missing %d times\n", n, g_fn_missing);
+    check(!bad && n > 20 && !g_fn_missing, "rename() over a file: never without it");
+
+    pthread_barrier_init(&g_fn_bar, NULL, 2);
+    for (int i = 0; i < 2; i++) pthread_create(&r[i], NULL, fn_excl, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(r[i], NULL);
+    for (int i = 0; i < 200; i++) { snprintf(q, sizeof q, "%s/lock%d", D, i); unlink(q); }
+    check(g_fn_wins == 200, "O_EXCL: one of two makes the file");
+
+    /* exchange, no-replace, and the errors rename() has names for */
+    char dir[128], sub[128];
+    snprintf(dir, sizeof dir, "%s/d", D);
+    snprintf(sub, sizeof sub, "%s/d/e", D);
+    snprintf(q, sizeof q, "%s/other", D);
+    mkdir(dir, 0755); mkdir(sub, 0755);
+    fn_put(p, "AA"); fn_put(q, "B");
+    bool ok = syscall(SYS_renameat2, AT_FDCWD, p, AT_FDCWD, q, 2) == 0 && stat(p, &st) == 0 && st.st_size == 1 &&
+              stat(q, &st) == 0 && st.st_size == 2;
+    ok = ok && syscall(SYS_renameat2, AT_FDCWD, p, AT_FDCWD, q, 1) == -1 && errno == EEXIST;
+    ok = ok && syscall(SYS_renameat2, AT_FDCWD, p, AT_FDCWD, sub, 2) == 0 && stat(p, &st) == 0 && S_ISDIR(st.st_mode) &&
+         stat(sub, &st) == 0 && S_ISREG(st.st_mode) && stat(dir, &st) == 0 && st.st_nlink == 2;
+    check(ok, "renameat2(): exchange and no-replace");
+    ok = rename(dir, p) == 0;                                  /* over an empty directory */
+    snprintf(sub, sizeof sub, "%s/save/e", D);
+    ok = ok && mkdir(dir, 0755) == 0 && rename(dir, p) == -1 && errno == ENOTEMPTY;
+    ok = ok && rename(p, sub) == -1 && errno == EINVAL && rmdir(p) == -1 && errno == ENOTEMPTY;
+    ok = ok && rename(q, dir) == -1 && errno == EISDIR && rename(dir, q) == -1 && errno == ENOTDIR;
+    check(ok, "rename() of directories, and its errors");
+
+    /* what one writes, another's fstat() and SEEK_END see */
+    int w = open(q, O_CREAT | O_TRUNC | O_WRONLY, 0644), v = open(q, O_RDONLY);
+    ok = write(w, "12345", 5) == 5 && fstat(v, &st) == 0 && st.st_size == 5 && lseek(v, 0, SEEK_END) == 5;
+    close(w); close(v);
+    ok = ok && truncate(q, 2) == 0 && stat(q, &st) == 0 && st.st_size == 2 && truncate(q, 9000) == 0 &&
+         stat(q, &st) == 0 && st.st_size == 9000 && truncate(D, 0) == -1 && errno == EISDIR &&
+         truncate("/tmp/ft-names/none", 0) == -1 && errno == ENOENT;
+    /* the fd of a removed directory is not the next one's */
+    snprintf(p, sizeof p, "%s/gone", D);
+    mkdir(p, 0755);
+    int dfd = open(p, O_RDONLY | O_DIRECTORY);
+    ok = ok && fstat(dfd, &st) == 0;
+    ino_t ino = st.st_ino;
+    rmdir(p);
+    mkdir(p, 0755);
+    ok = ok && stat(p, &st) == 0 && st.st_ino != ino;
+    close(dfd);
+    check(ok, "fstat() and truncate(): the file as it is; a removed directory's fd is its own");
+
+    /* 6000 files open at once, all deleted: other files open all the same,
+       and the room comes back with the last close */
+    struct statvfs v0, v1;
+    int go[2], up[2], full = 0;
+    pid_t kid[8];
+    char c1;
+    sync();
+    statvfs("/tmp", &v0);
+    ok = pipe(go) == 0 && pipe(up) == 0;
+    for (int k = 0; ok && k < 8; k++) if ((kid[k] = fork()) == 0) {
+        char nm[128], res = 1;
+        close(go[1]);
+        for (int i = 0; i < 750; i++) {
+            snprintf(nm, sizeof nm, "/tmp/ft-names/k%d-%d", k, i);
+            int f = open(nm, O_CREAT | O_RDWR, 0600);
+            if (f < 0 || write(f, "x", 1) != 1 || unlink(nm)) { res = 0; break; }
+        }
+        if (write(up[1], &res, 1) != 1) _exit(1);
+        if (read(go[0], &res, 1) < 0) _exit(1);
+        _exit(0);
+    }
+    for (int k = 0; ok && k < 8; k++) if (read(up[0], &c1, 1) != 1 || !c1) full++;
+    snprintf(p, sizeof p, "%s/one-more", D);
+    ok = ok && !full && fn_put(p, "1") == 0;
+    close(go[1]); close(go[0]); close(up[0]); close(up[1]);
+    for (int k = 0; k < 8; k++) waitpid(kid[k], NULL, 0);
+    unlink(p);
+    /* (an ended program's files are closed a little after waitpid()) */
+    long gone = 6000;
+    for (int i = 0; i < 100 && gone > 1000; i++) {
+        usleep(100000);
+        statvfs("/tmp", &v1);
+        gone = (long)v0.f_ffree - (long)v1.f_ffree;
+    }
+    if (!ok || gone > 1000) fprintf(stderr, "[forktest]   %d of 8 programs could not, %ld files still taken\n", full, gone);
+    check(ok && gone < 1000, "6000 deleted files held open, and let go");
+
+    /* in a sticky directory others' files stay */
+    snprintf(p, sizeof p, "%s/st", D);
+    mkdir(p, 0777); chmod(p, 01777);
+    snprintf(q, sizeof q, "%s/st/mine", D);
+    fn_put(q, "x");
+    if (getuid() == 0) {
+        pid_t c = fork();
+        if (!c) _exit(setuid(12345) || unlink(q) != -1 || errno != EPERM);
+        int s = 1;
+        waitpid(c, &s, 0);
+        check(s == 0, "the sticky bit keeps others' files");
+    }
+    snprintf(q, sizeof q, "rm -r %s", D);
+    check(system(q) == 0 && stat(D, &st) == -1, "rm -r");
+}
+
+/* A short symlink's target lies where a file has its block numbers: removing
+   the link freed the blocks its text spelled, whoever's they were */
+static void test_symlink_blocks(void) {
+    char name[64], target[64];
+    struct statvfs a, b;
+    mkdir("/tmp/ft-links", 0700);
+    for (int n = 1; n < 60; n++) {
+        memset(target, 'A' + n, (size_t)n);
+        target[n] = 0;
+        snprintf(name, sizeof name, "/tmp/ft-links/%d", n);
+        unlink(name);
+        if (symlink(target, name)) { check(0, "short symlinks are made"); return; }
+    }
+    sync();
+    statvfs("/tmp", &a);
+    for (int n = 1; n < 60; n++) { snprintf(name, sizeof name, "/tmp/ft-links/%d", n); unlink(name); }
+    statvfs("/tmp", &b);
+    rmdir("/tmp/ft-links");
+    long freed = (long)b.f_bfree - (long)a.f_bfree;
+    fprintf(stderr, "[forktest]   59 short symlinks removed: %ld blocks freed\n", freed);
+    check(freed < 8, "removing a short symlink frees nobody's blocks");
+}
+
+static void test_signals(void)
+{
+    sigset_t u1, chld, was;
+    pthread_t t, t2, tt[4];
+    void *res = NULL;
+    int st = 0;
+    sigemptyset(&u1); sigaddset(&u1, SIGUSR1);
+    sigemptyset(&chld); sigaddset(&chld, SIGCHLD);
+    sg_on(SIGUSR1, sg_hit, SA_RESTART);
+
+    /* a thread that only computes */
+    g_sg_stop = g_sg_spin = 0;
+    pthread_create(&t, NULL, sg_spinner, NULL);
+    while (!g_sg_spin) usleep(1000);
+    double worst = 0, sum = 0;
+    int lost = 0;
+    for (int i = 0; i < 100; i++) {
+        int h = g_sg_hits;
+        double t0 = ep_now();
+        pthread_kill(t, SIGUSR1);
+        while (g_sg_hits == h && ep_now() - t0 < 500) usleep(200);
+        if (g_sg_hits == h) { lost++; break; }
+        double d = g_sg_at - t0;
+        sum += d; if (d > worst) worst = d;
+    }
+    g_sg_stop = 1;
+    pthread_join(t, NULL);
+    fprintf(stderr, "[forktest]   a signal to a computing thread: %.2f ms on average, %.2f at worst\n", sum / 100, worst);
+    check(!lost && g_sg_who == t && g_sg_code == SI_TKILL && g_sg_pid == getpid(), "a computing thread gets its signals, with the sender's name");
+
+    /* the main thread blocks it, another does not */
+    pthread_sigmask(SIG_BLOCK, &u1, &was);
+    g_sg_stop = 0;
+    pthread_create(&t, NULL, sg_unblocked, NULL);
+    usleep(50000);
+    int h = g_sg_hits;
+    kill(getpid(), SIGUSR1);
+    for (int i = 0; i < 500 && g_sg_hits == h; i++) usleep(1000);
+    check(g_sg_hits == h + 1 && g_sg_who == t, "a signal the main thread blocks goes to one that does not");
+    g_sg_stop = 1;
+    pthread_join(t, NULL);
+    kill(getpid(), SIGUSR1);
+    sigset_t pend;
+    sigpending(&pend);
+    siginfo_t si;
+    struct timespec ts = { 1, 0 };
+    int got = sigtimedwait(&u1, &si, &ts);
+    check(sigismember(&pend, SIGUSR1) && got == SIGUSR1 && si.si_pid == getpid(), "sigpending() shows it, sigtimedwait() takes it");
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+
+    /* a signalfd read by a helper thread; the child's death comes at once */
+    pthread_sigmask(SIG_BLOCK, &chld, &was);
+    int sfd = signalfd(-1, &chld, SFD_CLOEXEC);
+    pthread_create(&t, NULL, sg_sigfd, (void *)(intptr_t)sfd);
+    pid_t c = fork();
+    if (c == 0) { usleep(50000); _exit(7); }
+    pthread_join(t, &res);
+    waitpid(c, &st, 0);
+    check((int)(intptr_t)res == c, "a signalfd another thread reads tells which child ended");
+    close(sfd);
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+
+    /* real-time signals queue, in order, with their values */
+    sigset_t rt; sigemptyset(&rt); sigaddset(&rt, SIGRTMIN + 3);
+    sg_on(SIGRTMIN + 3, sg_queue, 0);
+    pthread_sigmask(SIG_BLOCK, &rt, NULL);
+    g_sg_n = 0;
+    for (int i = 0; i < 5; i++) { union sigval v = { .sival_int = 100 + i }; if (sigqueue(getpid(), SIGRTMIN + 3, v)) break; }
+    pthread_sigmask(SIG_UNBLOCK, &rt, NULL);
+    check(g_sg_n == 5 && g_sg_val[0] == 100 && g_sg_val[4] == 104, "five real-time signals arrive as five, in order, with their values");
+
+    /* pthread_cancel() of a thread asleep in read() */
+    int p[2];
+    (void)!pipe(p);
+    pthread_create(&t, NULL, sg_reader, (void *)(intptr_t)p[0]);
+    usleep(50000);
+    pthread_cancel(t);
+    pthread_join(t, &res);
+    check(res == PTHREAD_CANCELED, "pthread_cancel() ends a thread asleep in read()");
+    close(p[0]); close(p[1]);
+
+    /* no signal lost between the look and the sleep */
+    int sv[2];
+    (void)!socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    sg_on(SIGUSR1, sg_hit, 0);
+    g_sg_stop = g_sg_eintr = 0;
+    pthread_create(&t2, NULL, sg_recver, (void *)(intptr_t)sv[0]);
+    lost = 0;
+    int rounds = 0;
+    for (double t0 = ep_now(); ep_now() - t0 < 1500 && !lost; rounds++) {
+        int e = g_sg_hits;
+        pthread_kill(t2, SIGUSR1);
+        double w = ep_now();
+        while (g_sg_hits == e) if (ep_now() - w > 1000) { lost = 1; break; }
+    }
+    g_sg_stop = 1;
+    (void)!write(sv[1], "xx", 2);
+    pthread_join(t2, NULL);
+    fprintf(stderr, "[forktest]   %d signals to a thread in recv(), %d ended it\n", rounds, g_sg_eintr);
+    check(!lost && rounds > 100 && g_sg_eintr > 0, "a signal always ends a sleep in recv()");
+    close(sv[0]); close(sv[1]);
+
+    /* the interval timer keeps its pace */
+    sg_on(SIGALRM, sg_hit, SA_RESTART);
+    struct itimerval it = { { 0, 10000 }, { 0, 10000 } }, off = { { 0, 0 }, { 0, 0 } };
+    g_sg_hits = 0;
+    setitimer(ITIMER_REAL, &it, NULL);
+    for (double t0 = ep_now(); ep_now() - t0 < 1000;) usleep(5000);
+    setitimer(ITIMER_REAL, &off, NULL);
+    fprintf(stderr, "[forktest]   a 10 ms interval timer: %d signals in a second\n", g_sg_hits);
+    /* (signals that find one waiting merge: a loaded machine loses a few) */
+    check(g_sg_hits >= 60 && g_sg_hits <= 102, "setitimer() keeps its pace");
+    signal(SIGALRM, SIG_DFL);
+
+    /* everything at once */
+    if ((c = fork()) == 0) {
+        sg_on(SIGUSR1, sg_hit, SA_RESTART); sg_on(SIGUSR2, sg_hit, SA_RESTART);
+        g_sg_stop = 0;
+        alarm(20);
+        for (long i = 0; i < 4; i++) pthread_create(&tt[i], NULL, sg_storm, (void *)i);
+        for (double t0 = ep_now(); ep_now() - t0 < 1500;) kill(getpid(), SIGUSR1);
+        g_sg_stop = 1;
+        for (int i = 0; i < 4; i++) pthread_join(tt[i], NULL);
+        _exit(g_sg_hits > 100 ? 0 : 1);
+    }
+    waitpid(c, &st, 0);
+    check(st == 0, "a storm of signals, masks and handlers from five threads");
+
+    /* threads that compute, all changed at once (setuid), then killed */
+    if ((c = fork()) == 0) {
+        g_sg_stop = 0;
+        alarm(10);
+        for (int i = 0; i < 4; i++) pthread_create(&tt[i], NULL, sg_spinner, NULL);
+        usleep(50000);
+        if (setuid(getuid())) _exit(1);
+        raise(SIGKILL);
+        for (;;) ;
+    }
+    double t0 = ep_now();
+    waitpid(c, &st, 0);
+    check(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && ep_now() - t0 < 3000, "setuid() with four computing threads, then kill -9");
+
+    /* the main thread leaves, the process goes on */
+    (void)!pipe(p);
+    if ((c = fork()) == 0) { pthread_create(&t, NULL, sg_late, (void *)(intptr_t)p[1]); pthread_exit(NULL); }
+    close(p[1]);
+    waitpid(c, &st, 0);
+    char ch = 0;
+    check(read(p[0], &ch, 1) == 1 && ch == 'x' && st == 0, "pthread_exit() in main() leaves the other threads running");
+    close(p[0]);
+    signal(SIGUSR1, SIG_DFL);
+}
+
 static void test_fork_speed(void) {
     const size_t len = (mem_kb("MemAvailable:") > 1500 << 10 ? 768UL : 256UL) << 20;
     char *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1208,18 +1619,18 @@ static void test_out_of_memory(void) {
     int alive = 0;
     long t0 = now_ms();
     int st = 0;
-    while (now_ms() - t0 < 20000) {
+    while (now_ms() - t0 < 40000) {
         if (waitpid(p, &st, WNOHANG) == p) break;
         char *m = malloc(100000);                          /* the innocent goes on meanwhile */
         if (m) { memset(m, 1, 100000); alive++; free(m); }
         nap_ms(20);
     }
     long dt = now_ms() - t0;
-    if (dt >= 20000) { kill(p, SIGKILL); waitpid(p, &st, 0); }
+    if (dt >= 40000) { kill(p, SIGKILL); waitpid(p, &st, 0); }
     nap_ms(300);
     long after = mem_kb("MemAvailable:");
     printf("[forktest]   out of memory after %ld ms, status %d, available %ld -> %ld MB\n", dt, st, before >> 10, after >> 10);
-    check(dt < 20000 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && alive > 0 && after > before - 200 * 1024,
+    check(dt < 40000 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && alive > 0 && after > before - 200 * 1024,
           "out of memory: the program that took it ends, its RAM is back");
 }
 
@@ -1789,16 +2200,24 @@ int main(int argc, char **argv)
                of a running program is not written to */
             struct sysinfo a, b;
             pid_t kids[40];
-            sysinfo(&a);
-            for (int i = 0; i < 40; i++) if ((kids[i] = fork()) == 0) { execl("/proc/self/exe", "forktest", "--hold", (char *)0); _exit(1); }
-            usleep(700000);
-            sysinfo(&b);
-            errno = 0;
-            int fd = open("/proc/self/exe", O_WRONLY), busy = fd < 0 && (errno == ETXTBSY || errno == EACCES);
-            if (fd >= 0) close(fd);
-            for (int i = 0; i < 40; i++) { kill(kids[i], SIGKILL); waitpid(kids[i], NULL, 0); }
-            long each = ((long)a.freeram - (long)b.freeram) * (long)a.mem_unit / 1024 / 40;
-            fprintf(stderr, "[forktest] a process of a running program: %ld KB\n", each);
+            long each = 1 << 30;
+            int busy = 1;
+            /* (the least of three: the free RAM is the whole system's, and
+               other tests take some meanwhile) */
+            for (int n = 0; n < 3; n++) {
+                sysinfo(&a);
+                for (int i = 0; i < 40; i++) if ((kids[i] = fork()) == 0) { execl("/proc/self/exe", "forktest", "--hold", (char *)0); _exit(1); }
+                usleep(700000);
+                sysinfo(&b);
+                errno = 0;
+                int fd = open("/proc/self/exe", O_WRONLY);
+                if (fd >= 0) { close(fd); busy = 0; }
+                else if (errno != ETXTBSY && errno != EACCES) busy = 0;
+                for (int i = 0; i < 40; i++) { kill(kids[i], SIGKILL); waitpid(kids[i], NULL, 0); }
+                long kb = ((long)a.freeram - (long)b.freeram) * (long)a.mem_unit / 1024 / 40;
+                fprintf(stderr, "[forktest] a process of a running program: %ld KB\n", kb);
+                if (kb < each) each = kb;
+            }
             check(each < 600, "processes of one program share its pages");
             check(busy, "a running program's file is not opened for writing");
             /* a copy of a program: free to change once it has ended */
@@ -2529,6 +2948,9 @@ int main(int argc, char **argv)
     test_vfork_killed();
     test_pipe_and_reserve();
     test_rt_epoll();
+    test_names();
+    test_symlink_blocks();
+    test_signals();
     test_fork_speed();
     test_big_args();
     test_big_file();

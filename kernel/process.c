@@ -68,12 +68,12 @@ void process_files_free(Process *p)
     if (block == g_no_files) return;
     p->fd_table = g_no_files;
     p->fd_flags = p->fd_oflags = g_no_flags;
-    p->sig_acts = g_no_acts;
+    signal_detach(p, g_no_acts);
     kfree(block);
 }
 
 Process *process_create(PageTable *pml4) {
-    const uint32_t files = MAX_OPEN_FILES * (sizeof(VfsFile *) + 2 * sizeof(uint32_t)) + 65 * sizeof(SigAct);
+    const uint32_t files = MAX_OPEN_FILES * (sizeof(VfsFile *) + 2 * sizeof(uint32_t)) + 65 * sizeof(SigAct) + sizeof(SigPend);
     VfsFile **block = (VfsFile **)kmalloc(files);
     if (!block) return NULL;
     memset(block, 0, files);
@@ -83,6 +83,8 @@ Process *process_create(PageTable *pml4) {
     p->fd_flags = (uint32_t *)(p->fd_table + MAX_OPEN_FILES);
     p->fd_oflags = p->fd_flags + MAX_OPEN_FILES;
     p->sig_acts = (SigAct *)(p->fd_oflags + MAX_OPEN_FILES);
+    p->sig_shared = (SigPend *)(p->sig_acts + 65);
+    spin_init(&p->siglock, "signals");
     p->pid = process_alloc_pid();
     p->pml4 = pml4;
     kmutex_init(&p->mm_own, "memory");
@@ -158,8 +160,13 @@ void process_mark_exited(Process *p, int wait_status) {
     }
     Process *parent = process_find_by_pid(p->ppid);
     /* SIGCHLD ignored on purpose, or SA_NOCLDWAIT: no zombies (POSIX) */
-    const SigAct *chld = parent && parent->pid ? &parent->sig_acts[17] : NULL;
-    if (p->orphan || (parent && parent->exited) || (chld && (chld->handler == 1 || (chld->flags & 2))))
+    bool nowait = false;
+    if (parent && parent->pid) {
+        uint64_t g = spin_lock_irqsave(&parent->siglock);
+        nowait = parent->sig_acts[17].handler == 1 || (parent->sig_acts[17].flags & 2);
+        spin_unlock_irqrestore(&parent->siglock, g);
+    }
+    if (p->orphan || (parent && parent->exited) || nowait)
         __atomic_store_n(&p->reaped, true, __ATOMIC_RELEASE);
     tasks_unlock(f);
 
@@ -169,8 +176,10 @@ void process_mark_exited(Process *p, int wait_status) {
         uint64_t tf = tasks_lock();
         /* a handler waits: a parent asleep in poll()/read() is woken
            (fish learns of its children this way) */
-        if (parent->main_thread && parent->pid != 0 && !parent->exited)
-            signal_raise_to(parent->main_thread, 17);
+        SigInfoK i = { .code = (wait_status & 0x7F) ? 2 : 1,       /* CLD_KILLED, CLD_EXITED */
+                       .status = (wait_status & 0x7F) ? (wait_status & 0x7F) : (wait_status >> 8) & 0xFF,
+                       .pid = p->pid, .uid = p->ruid };
+        signal_send_locked(parent, 17, &i);
         tasks_unlock(tf);
     }
 }

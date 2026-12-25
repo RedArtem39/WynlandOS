@@ -492,7 +492,7 @@ static bool ahci_write_hw(uint32_t lba, uint32_t count, const void *buf) {
             break;
         }
         if (port->is & (1 << 30)) { // Task File Error
-            serial_write_string("AHCI Write Error: Task File Error!\r\n");
+            ahci_recover(port, "write", lba, count, phys_buf);
             return false;
         }
         if (--timeout == 0) {
@@ -502,7 +502,7 @@ static bool ahci_write_hw(uint32_t lba, uint32_t count, const void *buf) {
     }
     
     if (port->is & (1 << 30)) {
-        serial_write_string("AHCI Write Error: Task File Error!\r\n");
+        ahci_recover(port, "write", lba, count, phys_buf);
         return false;
     }
     

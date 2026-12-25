@@ -171,6 +171,7 @@ static void usb_spin(void)
    ms) or a control transfer stopped the boot core's clock, and with it
    every key and frame (the stall watchdog caught usb_control). */
 bool g_usb_no_relax;   /* a panic's flush (kernel/sticklog.c): no scheduler */
+static bool g_usb_may_sleep;   /* the boot is past usb_init(): the waits sleep */
 void usb_relax(uint64_t *last_ns)
 {
     extern uint64_t sched_clock_ns(void);
@@ -181,9 +182,18 @@ void usb_relax(uint64_t *last_ns)
     *last_ns = now;
     extern bool bkl_drop(void);
     extern void bkl_retake(bool had);
+    /* Asleep, not just out of the way: with nothing else to run here a
+       yield came straight back, and the wait spun on. And the interrupts
+       as they were: a contended bkl_lock() comes back with them off, and
+       from then on the wait stopped the boot core's clock for as long as
+       the stick took (30+ ms, a few times a minute). */
+    uint64_t fl;
+    __asm__ volatile("pushfq; pop %0" : "=r"(fl) :: "memory");
     bool had = bkl_drop();
-    sched_yield();
+    if (g_usb_may_sleep) sched_sleep_ms(1);
+    else sched_yield();
     bkl_retake(had);
+    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 static void usb_delay_ms(uint32_t ms)
@@ -1657,6 +1667,7 @@ void usb_init(void)
 
     g_up = true;
     usb_log_hex("xHCI ready (polled), controllers running: ", running);
+    g_usb_may_sleep = true;
     thread_create(usb_poll_thread, NULL);
 }
 

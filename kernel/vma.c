@@ -428,9 +428,8 @@ static bool oom_kill(void)
     serial_write_string(", pid "); uint_to_str(best->pid, b); serial_write_string(b);
     serial_write_string(", its own "); uint_to_str(best_pages * PAGE_SIZE >> 20, b); serial_write_string(b);
     serial_write_string(" MB\r\n");
-    extern void signal_raise_to(Thread *t, int sig);
     uint64_t f = tasks_lock();
-    if (!best->exited && best->main_thread) signal_raise_to(best->main_thread, 9);
+    signal_send_locked(best, 9, NULL);
     tasks_unlock(f);
     g_oom_ms = timer_get_ms();
     return true;

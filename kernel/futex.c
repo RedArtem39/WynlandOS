@@ -274,13 +274,7 @@ static bool abs_deadline_from_timespec(uint64_t ts_ptr, bool realtime, uint64_t 
    its word and this call (a child's SIGCHLD, whose handler posts the
    semaphore it is about to wait on -- fish): sleeping now would never end,
    nothing else wakes it. Linux's futex_wait returns -EINTR then. */
-static bool wake_signal_pending(void) {
-    Thread *t = sched_current();
-    uint64_t p = t ? t->sig_pending : 0;
-    for (int sig = 1; p && sig < 65; sig++)
-        if ((p & (1ULL << sig)) && signal_wants_wake(t, sig)) return true;
-    return false;
-}
+static bool wake_signal_pending(void) { return signal_actionable(sched_current()); }
 
 /* ---- priority-inheriting mutexes (FUTEX_LOCK_PI and co.) ----------------
    The word holds its owner's thread id (as the owner sees it), FUTEX_WAITERS

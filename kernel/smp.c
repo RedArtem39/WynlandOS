@@ -574,6 +574,11 @@ void tlb_shootdown(void *pml4)
     irq_restore(f);
 }
 
+void smp_kick_cpu(uint32_t cpu)
+{
+    if (cpu < g_cpu_count) lapic_send_ipi(g_cpus[cpu].apic_id, VEC_IPI_WAKE);
+}
+
 void smp_kick_idle(void)
 {
     if (g_cpu_count <= 1) return;

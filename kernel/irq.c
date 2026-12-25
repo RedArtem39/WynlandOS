@@ -303,26 +303,6 @@ void irq_deferred_work(void)
     timer_device_work();
 }
 
-/* An interrupt from user mode on a thread whose process is dead, or that
-   has SIGKILL pending: the thread dies right here (the interrupted
-   context is simply dropped). Signals are otherwise delivered only on the
-   way out of a syscall, so a thread busy in user code would outlive a
-   kill -9 or its process's exit_group(). */
-static void kill_check(InterruptRegisters *regs)
-{
-    if ((regs->cs & 3) != 3) return;
-    Thread *t = sched_current();
-    if (t && t->proc && t->proc->pid != 0 &&
-        (t->proc->exited || (t->sig_pending & (1ULL << 9)))) {
-        extern void signal_kill_process(struct Process *p, int sig);
-        extern void thread_exit(void);
-        /* the other threads too: one asleep on a futex never woke, and the
-           process was never taken down */
-        if (!t->proc->exited) signal_kill_process(t->proc, 9);
-        thread_exit();                    /* never returns */
-    }
-}
-
 /* time accounting: whose tick, user or kernel (no lock: statistics) */
 static void tick_account(InterruptRegisters *regs)
 {
@@ -384,12 +364,11 @@ static void lapic_irq(InterruptRegisters *regs)
     if (this_cpu()->id <= 2) { extern void bkl_watch_tick(void); bkl_watch_tick(); }
     { extern void button_watch_tick(void); button_watch_tick(); }
     int took = bkl_irq_enter();
-    if (took >= 0) kill_check(regs);
     if (may_preempt(took, regs)) sched_preempt_tick();
     irq_leave(took, regs);
 }
 
-void irq_handler(InterruptRegisters *regs)
+static void irq_dispatch(InterruptRegisters *regs)
 {
     if ((regs->cs & 3) == 3) {   /* the frame must be on the running thread's kernel stack */
         Thread *ct = sched_current();
@@ -432,7 +411,6 @@ void irq_handler(InterruptRegisters *regs)
             if ((regs->cs & 3) == 3) sched_preempt_tick();
             return;
         }
-        kill_check(regs);
         __atomic_store_n(&g_deferred_due, 0, __ATOMIC_RELAXED);
         timer_device_work();
 
@@ -486,4 +464,12 @@ void irq_handler(InterruptRegisters *regs)
         outb(PIC2_COMMAND, PIC_EOI);
     }
     outb(PIC1_COMMAND, PIC_EOI);
+}
+
+void irq_handler(InterruptRegisters *regs)
+{
+    irq_dispatch(regs);
+    /* back to user code: with a signal for it, into the handler (or the end) */
+    extern void signal_irq_exit(InterruptRegisters *r);
+    signal_irq_exit(regs);
 }

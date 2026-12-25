@@ -120,7 +120,7 @@ static const struct sh_case CASES[] = {
     { "/bin/sh", "sh: pipes, subshells, exit codes, here-docs",
       "x=$(echo a | (read v; echo $v$v)); echo $x; false || echo or; cat <<E\nhere $x\nE\n( exit 3 ); echo $?",
       "aa\nor\nhere aa\n3\n" },
-    { "/bin/sh", "sh: background jobs + wait, kill, sleep", "sleep 1 & p=$!; wait $p; echo $?; sleep 9 & kill $!; wait $! ; echo $?", "0\nTerminated\n143\n" },
+    { "/bin/sh", "sh: background jobs + wait, kill, sleep", "sleep 1 & p=$!; wait $p; echo $?; { sleep 9 & kill $!; wait $!; } 2>/dev/null; echo $?", "0\n143\n" },
     /* fish */
     { "/usr/bin/fish", "fish: runs", "echo fish $version | string replace -r '[0-9.]+.*' V", "fish V\n" },
     { "/usr/bin/fish", "fish: variables, lists, math, string",

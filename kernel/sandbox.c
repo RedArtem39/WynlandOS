@@ -333,9 +333,7 @@ bool seccomp_filter_syscall(uint64_t nr, const uint64_t a[6], uint64_t ip, uint6
         t->sys_trap_nr = (int32_t)nr;
         t->sys_trap_data = data;
         t->sys_trap_ip = ip;
-        t->sig_mask &= ~(1ULL << 31);
-        if (p->sig_acts[31].handler == 1) p->sig_acts[31].handler = 0;   /* ignored: back to fatal */
-        __atomic_or_fetch(&t->sig_pending, 1ULL << 31, __ATOMIC_SEQ_CST);
+        signal_raise_sigsys();
         *ret = nr;
         return true;
     }
@@ -629,18 +627,31 @@ static PidNs *pidns_new(PidNs *parent) {
     return ns;
 }
 
+/* the ids' tables are read without the big lock (kill(), a signal's
+   sender): they change under this one (writers: in the big lock too) */
+static Spinlock g_pidmap_lock = SPINLOCK_INIT("pid tables");
+
+static bool pidns_grow(PidNs *ns) {
+    if (ns->n < ns->cap) return true;
+    uint32_t nc = ns->cap ? ns->cap * 2 : 16;
+    void *nm = kmalloc(nc * sizeof(ns->map[0])), *old = ns->map;
+    if (!nm) return false;
+    if (old) memcpy(nm, old, ns->n * sizeof(ns->map[0]));
+    uint64_t f = spin_lock_irqsave(&g_pidmap_lock);
+    ns->map = nm;
+    ns->cap = nc;
+    spin_unlock_irqrestore(&g_pidmap_lock, f);
+    if (old) kfree(old);
+    return true;
+}
+
 static bool pidns_add(PidNs *ns, uint64_t g, uint64_t l) {
-    if (ns->n == ns->cap) {
-        uint32_t nc = ns->cap ? ns->cap * 2 : 16;
-        void *nm = kmalloc(nc * sizeof(ns->map[0]));
-        if (!nm) return false;
-        if (ns->map) { memcpy(nm, ns->map, ns->n * sizeof(ns->map[0])); kfree(ns->map); }
-        ns->map = nm;
-        ns->cap = nc;
-    }
+    if (!pidns_grow(ns)) return false;
+    uint64_t f = spin_lock_irqsave(&g_pidmap_lock);
     ns->map[ns->n].g = g;
     ns->map[ns->n].l = l;
     ns->n++;
+    spin_unlock_irqrestore(&g_pidmap_lock, f);
     return true;
 }
 
@@ -651,15 +662,7 @@ uint64_t pidns_reaper(const Process *p) {
 }
 
 static bool pidns_reserve(PidNs *ns) {
-    for (; ns; ns = ns->parent) {
-        if (ns->n < ns->cap) continue;
-        uint32_t nc = ns->cap ? ns->cap * 2 : 16;
-        void *nm = kmalloc(nc * sizeof(ns->map[0]));
-        if (!nm) return false;
-        if (ns->map) { memcpy(nm, ns->map, ns->n * sizeof(ns->map[0])); kfree(ns->map); }
-        ns->map = nm;
-        ns->cap = nc;
-    }
+    for (; ns; ns = ns->parent) if (!pidns_grow(ns)) return false;
     return true;
 }
 
@@ -674,15 +677,19 @@ void pidns_register(uint64_t global, Process *p) {
 uint64_t pid_to_ns(uint64_t g, const Process *viewer) {
     const PidNs *ns = viewer ? viewer->pidns : NULL;
     if (!ns || g == 0) return g;
-    for (uint32_t k = 0; k < ns->n; k++) if (ns->map[k].g == g) return ns->map[k].l;
-    return 0;
+    uint64_t r = 0, f = spin_lock_irqsave(&g_pidmap_lock);
+    for (uint32_t k = 0; k < ns->n; k++) if (ns->map[k].g == g) { r = ns->map[k].l; break; }
+    spin_unlock_irqrestore(&g_pidmap_lock, f);
+    return r;
 }
 
 uint64_t pid_from_ns(uint64_t l, const Process *viewer) {
     const PidNs *ns = viewer ? viewer->pidns : NULL;
     if (!ns || l == 0) return l;
-    for (uint32_t k = 0; k < ns->n; k++) if (ns->map[k].l == l) return ns->map[k].g;
-    return 0;
+    uint64_t r = 0, f = spin_lock_irqsave(&g_pidmap_lock);
+    for (uint32_t k = 0; k < ns->n; k++) if (ns->map[k].l == l) { r = ns->map[k].g; break; }
+    spin_unlock_irqrestore(&g_pidmap_lock, f);
+    return r;
 }
 
 /* =====================================================================
@@ -760,16 +767,19 @@ int64_t sandbox_unshare(uint64_t flags) {
     return 0;
 }
 
-/* the namespaces the fork in progress puts its child in, made before the
-   fork so that it either gets them or fails */
-static UserNs *g_pend_user;
-static PidNs  *g_pend_pid;
-static MntNs  *g_pend_mnt;
+/* the namespaces the caller's clone() puts its child in, made before the
+   fork so that it either gets them or fails. The thread's own: fork() sleeps,
+   and another program's clone() meanwhile emptied the variables these once
+   were -- the child ran without its namespaces (one Chromium start in ten
+   failed), or a stranger's child got them. */
+#define PEND_USER (*(UserNs **)&sched_current()->pend_ns[0])
+#define PEND_PID  (*(PidNs **)&sched_current()->pend_ns[1])
+#define PEND_MNT  (*(MntNs **)&sched_current()->pend_ns[2])
 
 int64_t sandbox_clone_check(uint64_t flags) {
-    g_pend_user = NULL;
-    g_pend_pid = NULL;
-    g_pend_mnt = NULL;
+    PEND_USER = NULL;
+    PEND_PID = NULL;
+    PEND_MNT = NULL;
     if (!(flags & NS_FLAGS)) return 0;
     Process *p = cur();
     if (flags & CLONE_NEWUSER) {
@@ -781,55 +791,55 @@ int64_t sandbox_clone_check(uint64_t flags) {
         if (r) return r;
     }
     if (flags & CLONE_NEWUSER) {
-        g_pend_user = userns_new(p);
-        if (!g_pend_user) return -ENOMEM;
+        PEND_USER = userns_new(p);
+        if (!PEND_USER) return -ENOMEM;
     }
     if (flags & CLONE_NEWPID) {
-        g_pend_pid = pidns_new(p->pidns_child ? p->pidns_child : p->pidns);
-        if (!g_pend_pid) {
-            if (g_pend_user) kfree(g_pend_user);
-            g_pend_user = NULL;
+        PEND_PID = pidns_new(p->pidns_child ? p->pidns_child : p->pidns);
+        if (!PEND_PID) {
+            if (PEND_USER) kfree(PEND_USER);
+            PEND_USER = NULL;
             return -ENOMEM;
         }
     }
     if (flags & CLONE_NEWNS) {
-        g_pend_mnt = mntns_copy(mntns_of(p), g_pend_user ? g_pend_user : p->userns);
-        if (!g_pend_mnt) { sandbox_clone_abort(); return -ENOMEM; }
+        PEND_MNT = mntns_copy(mntns_of(p), PEND_USER ? PEND_USER : p->userns);
+        if (!PEND_MNT) { sandbox_clone_abort(); return -ENOMEM; }
     }
     return 0;
 }
 
 /* the fork failed: what was made for it goes */
 void sandbox_clone_abort(void) {
-    if (g_pend_user) kfree(g_pend_user);
-    if (g_pend_pid) kfree(g_pend_pid);
-    mntns_unref(g_pend_mnt);
-    g_pend_user = NULL;
-    g_pend_pid = NULL;
-    g_pend_mnt = NULL;
+    if (PEND_USER) kfree(PEND_USER);
+    if (PEND_PID) kfree(PEND_PID);
+    mntns_unref(PEND_MNT);
+    PEND_USER = NULL;
+    PEND_PID = NULL;
+    PEND_MNT = NULL;
 }
 
 void sandbox_clone_apply(Process *child, uint64_t flags) {
     if (flags & CLONE_FS) child->fs_peer = cur()->pid;
-    if (g_pend_user) {
-        child->userns = g_pend_user;
+    if (PEND_USER) {
+        child->userns = PEND_USER;
         child->caps_set = true;
         child->cap_eff = child->cap_prm = CAP_ALL;
         child->cap_inh = 0;
-        g_pend_user = NULL;
+        PEND_USER = NULL;
     }
     if (flags & CLONE_NEWNET) child->netns = g_netns_ids++;
-    if (g_pend_mnt) {
+    if (PEND_MNT) {
         mntns_unref(child->mntns);
-        child->mntns = g_pend_mnt;
-        g_pend_mnt = NULL;
+        child->mntns = PEND_MNT;
+        PEND_MNT = NULL;
     }
 }
 
 /* May a new process be made into p's children's pid namespace (its init
    alive, room in the tables)? Before fork/spawn create anything. */
 int64_t sandbox_fork_check(Process *p) {
-    PidNs *ns = g_pend_pid ? g_pend_pid : (p->pidns_child ? p->pidns_child : p->pidns);
+    PidNs *ns = PEND_PID ? PEND_PID : (p->pidns_child ? p->pidns_child : p->pidns);
     for (PidNs *n = ns; n; n = n->parent) if (n->dead) return -ENOMEM;
     return pidns_reserve(ns) ? 0 : -ENOMEM;
 }
@@ -1463,7 +1473,7 @@ void sandbox_fork(Process *child, Process *parent) {
     /* the pid namespace: the parent's for children (unshare), or a new one
        (clone(CLONE_NEWPID)) */
     PidNs *ns = parent->pidns_child ? parent->pidns_child : parent->pidns;
-    if (g_pend_pid) { ns = g_pend_pid; g_pend_pid = NULL; }   /* clone(CLONE_NEWPID) */
+    if (PEND_PID) { ns = PEND_PID; PEND_PID = NULL; }   /* clone(CLONE_NEWPID) */
     child->pidns = ns;
     child->pidns_child = ns;
     pidns_register(child->pid, child);   /* room reserved by sandbox_fork_check() */
@@ -1489,40 +1499,23 @@ void sandbox_teardown(Process *p) {
     p->mntns = NULL;
 }
 
-/* a signal to every thread of q, as kill(2) sends it: pending, sleepers woken */
-static void send_sig(Process *q, int sig) {     /* (tasks_lock() held) */
-    Thread *start = sched_get_thread_list(), *t = start;
-    if (t) do {
-        if (t->proc == q) signal_raise_to(t, sig);
-        t = t->next;
-    } while (t != start);
-}
-
 void sandbox_on_exit(Process *p) {
     /* children that asked (prctl(PR_SET_PDEATHSIG)) learn their parent died
        -- bubblewrap's --die-with-parent */
     uint64_t f = tasks_lock();
     for (Process *q = process_list_head(); q; q = q->next)
-        if (!q->exited && q->ppid == p->pid && q->pdeathsig > 0 && q->pdeathsig < 65) send_sig(q, q->pdeathsig);
+        if (!q->exited && q->ppid == p->pid && q->pdeathsig > 0 && q->pdeathsig < 65) signal_send_locked(q, q->pdeathsig, NULL);
     PidNs *ns = p->pidns;
     if (!ns || ns->init != p->pid || ns->dead) { tasks_unlock(f); return; }
     /* the init of a pid namespace died: everything in it (and below) gets
        SIGKILL -- pending, sleepers woken, as kill(2) sends it; marking the
        threads terminated outright freed ones still inside the kernel */
     ns->dead = true;
-    Thread *start = sched_get_thread_list(), *t = start;
-    if (t) do {
-        Process *q = t->proc;
-        if (q && q != p && !q->exited && t->state != THREAD_STATE_TERMINATED) {
-            for (PidNs *n = q->pidns; n; n = n->parent) {
-                if (n != ns) continue;
-                __atomic_or_fetch(&t->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
-                sched_unblock(t, -4 /* EINTR */);
-                break;
-            }
-        }
-        t = t->next;
-    } while (t != start);
+    for (Process *q = process_list_head(); q; q = q->next) {
+        if (q == p || q->exited) continue;
+        for (PidNs *n = q->pidns; n; n = n->parent)
+            if (n == ns) { signal_send_locked(q, 9, NULL); break; }
+    }
     tasks_unlock(f);
 }
 

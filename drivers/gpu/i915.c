@@ -404,7 +404,7 @@ static bool wait_seqno(Engine *e, uint32_t seq, uint32_t ms)
             flush(slot, 64);
             if ((int32_t)(*slot - seq) >= 0) return true;
             if (timer_get_ms() - t0 > ms) return false;
-            waitqueue_wait_ms_seq(q, timer_get_ms() + 10, wseq);
+            waitqueue_wait_ms_nointr(q, timer_get_ms() + 10, wseq, true);
         }
     }
     /* No interrupts (before they are set up, or no MSI): watched closely

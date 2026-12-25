@@ -640,8 +640,6 @@ Thread *thread_new(void (*entry)(void *), void *arg, struct Process *proc, uint6
     t->state = THREAD_STATE_BLOCKED;   /* READY by thread_start() */
     t->tls_base = tls_base;
     t->clear_tid = NULL;
-    t->sig_pending = 0;
-    t->sig_mask = 0;
     t->sig_frame = NULL;
     t->sig_restore_mask = false;
     t->proc = proc ? proc : current_thread->proc;
@@ -676,7 +674,11 @@ void thread_start(Thread *t) {
     uint64_t f = tasks_lock();
     t->next = thread_list->next;
     thread_list->next = t;
-    if (t->proc) t->proc->thread_count++;
+    if (t->proc) {
+        t->proc->thread_count++;
+        t->proc_next = t->proc->threads;
+        t->proc->threads = t;
+    }
     spin_lock(&g_sched_lock);
     sched_entity_init(t, current_thread);
     t->started = true;
@@ -723,20 +725,19 @@ void thread_exit(void) {
     }
 
     sched_terminate(current_thread);
-    /* Phase 18: mark the owning Process dead here -- but ONLY when the
-       process's own main thread exits. The original unconditional
-       version let ANY helper thread's death kill the whole process
-       status: musl's threaded resolver inside curl (and any other
-       pthread user) spawns a short-lived worker sharing the Process;
-       the moment it finished, Process.exited flipped true while the
-       real main thread was still running -- callers polling Process
-       (boot regression hook, future wait4) saw a live program as dead.
-       The 1:1 model this field documents is main-thread-exit == process
-       exit; helper threads are just threads. */
-    if (current_thread->proc &&
-        current_thread->proc->main_thread == current_thread) {
-        /* normal exit: wait status = exit code << 8 */
-        process_mark_exited(current_thread->proc, (current_thread->proc->exit_code & 0xFF) << 8);
+    /* The process ends with its last thread, whichever that is: the main
+       one may leave alone (pthread_exit() in main()) and the others go on,
+       and a helper's end is only its own. */
+    if (current_thread->proc) {
+        struct Process *p = current_thread->proc;
+        bool last = true;
+        uint64_t f = tasks_lock();
+        for (Thread *t = p->threads; t; t = t->proc_next)
+            if (t->state != THREAD_STATE_TERMINATED) { last = false; break; }
+        tasks_unlock(f);
+        /* normal exit: wait status = the main thread's exit code << 8 */
+        if (last) process_mark_exited(p, (p->exit_code & 0xFF) << 8);
+        else signal_thread_gone(p);
     }
 
     sched_schedule();
@@ -756,20 +757,15 @@ void thread_exit(void) {
    it had before (on SMP, the wrong core's data: another core's kernel
    stack in this one's TSS). The scheduler queues the process; the reaper
    thread tears it down where sleeping is fine. */
-#define REAP_MAX 256
-static struct Process *g_reap[REAP_MAX];
-static uint32_t g_reap_head, g_reap_tail;
+static struct Process *g_reap, **g_reap_end = &g_reap;     /* the reaper's own (it was a ring of
+                                                              256: more ending at once leaked) */
 static Thread *g_reaper;
 
 static void reap_queue(struct Process *p)
 {
-    uint32_t next = (g_reap_head + 1) % REAP_MAX;
-    if (next == g_reap_tail) {              /* full: hold on to it a while */
-        serial_write_string("Sched: reaper queue full, a process leaks\r\n");
-        return;
-    }
-    g_reap[g_reap_head] = p;
-    g_reap_head = next;
+    p->reap_next = NULL;
+    *g_reap_end = p;
+    g_reap_end = &p->reap_next;
 }
 
 /* A thread died (g_sched_lock held): the reaper frees it. Only from its
@@ -777,7 +773,7 @@ static void reap_queue(struct Process *p)
    queue, and looks again afterwards. */
 static void reaper_kick(void)
 {
-    if (g_reaper && g_reaper->state == THREAD_STATE_BLOCKED && g_reaper->wq == (void *)g_reap) {
+    if (g_reaper && g_reaper->state == THREAD_STATE_BLOCKED && g_reaper->wq == (void *)&g_reap) {
         g_reaper->wake_result = 0;
         g_reaper->wq = NULL;
         make_ready(g_reaper, false);
@@ -802,7 +798,11 @@ static void sweep_dead(void)
         }
         if (gone) {
             prev->next = curr->next;
-            if (curr->proc && curr->proc->main_thread == curr) curr->proc->main_thread = NULL;
+            if (curr->proc) {
+                if (curr->proc->main_thread == curr) curr->proc->main_thread = NULL;
+                for (Thread **pp = &curr->proc->threads; *pp; pp = &(*pp)->proc_next)
+                    if (*pp == curr) { *pp = curr->proc_next; break; }
+            }
             curr->next = dead;
             dead = curr;
         } else {
@@ -844,9 +844,10 @@ static void reaper_thread(void *arg)
     for (;;) {
         __asm__ volatile("cli");
         sweep_dead();
-        while (g_reap_tail != g_reap_head) {
-            struct Process *p = g_reap[g_reap_tail];
-            g_reap_tail = (g_reap_tail + 1) % REAP_MAX;
+        while (g_reap) {
+            struct Process *p = g_reap;
+            g_reap = p->reap_next;
+            if (!g_reap) g_reap_end = &g_reap;
             process_teardown(p);
         }
         /* a dead thread still on its core (its last moments in
@@ -1107,11 +1108,11 @@ Thread *sched_current(void) {
 /* A signal that will be delivered (unblocked, or SIGKILL) is pending */
 static inline bool signal_waiting(const Thread *t)
 {
-    return (__atomic_load_n(&t->sig_pending, __ATOMIC_RELAXED) & (~t->sig_mask | (1ULL << 9))) != 0;
+    return __atomic_load_n(&t->sig_todo, __ATOMIC_SEQ_CST) != 0;
 }
 
 /* intr: not at all when a signal is waiting -- looked at under the lock, so
-   a sender (which sets sig_pending, then looks at the state) either sees
+   a sender (which sets sig_todo, then looks at the state) either sees
    the thread BLOCKED and wakes it, or the thread sees the signal */
 /* drop: a spinlock the caller holds (with its wait queue): let go once the
    thread is BLOCKED -- a waker that takes it after that finds the thread
@@ -1352,10 +1353,10 @@ void sched_dump_user_threads(void)
             serial_write_string("kernel tid ");
             uint_to_str(t->id, buf); serial_write_string(buf);
             serial_write_string(t == g_reaper ? " (reaper, " : " (");
-            uint_to_str((g_reap_head + REAP_MAX - g_reap_tail) % REAP_MAX, buf); serial_write_string(buf);
+            uint_to_str((g_reap ? 1 : 0), buf); serial_write_string(buf);
             serial_write_string(" queued) ");
             serial_write_string(states[t->state <= THREAD_STATE_TERMINATED ? t->state : 0]);
-            serial_write_string(t->wq == (void *)g_reap ? " on its queue\r\n"
+            serial_write_string(t->wq == (void *)&g_reap ? " on its queue\r\n"
                                 : (t->wq ? " on a wait queue\r\n" : "\r\n"));
         }
         if (t->proc && t->proc->pid != 0 && t->state != THREAD_STATE_TERMINATED && t->stack_orig) {
@@ -1426,7 +1427,7 @@ bool sched_dying(void)
 {
     Thread *t = current_thread;
     return t && t->proc && t->proc->pid != 0 &&
-           ((t->sig_pending & (1ULL << 9)) || t->proc->exited ||
+           ((t->sig_own.set & SIGBIT(9)) || t->proc->exited ||
             t->state == THREAD_STATE_TERMINATED);
 }
 

@@ -43,6 +43,11 @@ int64_t waitqueue_wait_ms_seq(WaitQueue *q, uint64_t deadline_ms, uint64_t seq);
    missed. */
 struct Spinlock;
 int64_t waitqueue_wait_locked(WaitQueue *q, uint64_t deadline_ms, struct Spinlock *held);
+/* All of these end with -EINTR, or do not sleep at all, when a signal waits
+   that the thread will act on: the caller looks at signal_actionable().
+   These two are for waits that must go on whatever comes. */
+int64_t waitqueue_wait_locked_nointr(WaitQueue *q, uint64_t deadline_ms, struct Spinlock *held);
+int64_t waitqueue_wait_ms_nointr(WaitQueue *q, uint64_t deadline_ms, uint64_t seq, bool has_seq);
 
 /* The lists' lock (the reaper unlinks a killed thread under it) */
 uint64_t waitqueue_lock_irqsave(void);

@@ -92,8 +92,7 @@ syscall_entry:
     mov rsi, rax              ; syscall result
     sub rsp, 8                ; ABI alignment (the dispatcher call has its
     call signal_deliver_check ; 7th-argument push for the same purpose)
-    add rsp, 8
-    mov rax, rbx             ; syscall result back in RAX either way
+    add rsp, 8               ; RAX: the result -- or the call's number, to make it again
 
     ; Interrupts off for the way out, whatever the handler left: below,
     ; `pop rsp` switches to the USER stack while still in ring 0, and an

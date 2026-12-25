@@ -56,7 +56,7 @@ static void self_unlink(WaitQueue *q, Thread *t) {
    don't sleep at all if a wake-up happened since the caller read
    waitqueue_seq() (has_seq). */
 static int64_t wait_common(WaitQueue *q, uint64_t deadline, uint64_t deadline_ms,
-                           Spinlock *held, bool has_seq, uint64_t seq)
+                           Spinlock *held, bool has_seq, uint64_t seq, bool intr)
 {
     Thread *t = sched_current();
     uint64_t f;
@@ -69,7 +69,7 @@ static int64_t wait_common(WaitQueue *q, uint64_t deadline, uint64_t deadline_ms
         return 0;   /* something changed meanwhile: the caller looks again */
     }
     queue_push(q, t);
-    int64_t result = sched_block_unlock_ex((void *)q, deadline, deadline_ms, &g_wq_lock, false);
+    int64_t result = sched_block_unlock_ex((void *)q, deadline, deadline_ms, &g_wq_lock, intr);
     spin_lock(&g_wq_lock);
     self_unlink(q, t);
     spin_unlock(&g_wq_lock);
@@ -78,19 +78,27 @@ static int64_t wait_common(WaitQueue *q, uint64_t deadline, uint64_t deadline_ms
 }
 
 int64_t waitqueue_wait(WaitQueue *q, uint64_t deadline) {
-    return wait_common(q, deadline, SCHED_NO_DEADLINE, NULL, false, 0);
+    return wait_common(q, deadline, SCHED_NO_DEADLINE, NULL, false, 0, true);
 }
 
 int64_t waitqueue_wait_ms(WaitQueue *q, uint64_t deadline_ms) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, false, 0);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, false, 0, true);
 }
 
 int64_t waitqueue_wait_ms_seq(WaitQueue *q, uint64_t deadline_ms, uint64_t seq) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, true, seq);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, true, seq, true);
 }
 
 int64_t waitqueue_wait_locked(WaitQueue *q, uint64_t deadline_ms, Spinlock *held) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, true);
+}
+
+int64_t waitqueue_wait_locked_nointr(WaitQueue *q, uint64_t deadline_ms, Spinlock *held) {
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, false);
+}
+
+int64_t waitqueue_wait_ms_nointr(WaitQueue *q, uint64_t deadline_ms, uint64_t seq, bool has_seq) {
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, has_seq, seq, false);
 }
 
 void waitqueue_wake_all(WaitQueue *q) {

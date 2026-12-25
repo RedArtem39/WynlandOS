@@ -118,6 +118,8 @@ void tlb_shootdown(void *pml4);
 
 /* A thread became ready: wake an idle core (hlt) to run it. */
 void smp_kick_idle(void);
+/* A core made to look around: its thread has a signal to take. */
+void smp_kick_cpu(uint32_t cpu);
 
 /* Local APIC end of interrupt / vectors 0x40+ (kernel/irq.c calls it) */
 void lapic_eoi(void);

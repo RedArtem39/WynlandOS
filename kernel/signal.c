@@ -11,6 +11,8 @@
 #include <wynland/usercopy.h>
 #include <wynland/smp.h>
 #include <wynland/idt.h>
+#include <wynland/sandbox.h>
+#include <wynland/spinlock.h>
 
 /* first non-user address: canonical low half ends here */
 #define SIG_USER_LIMIT 0x0000800000000000ULL
@@ -46,64 +48,413 @@ typedef struct SignalFrame {
    past uc_sigmask; 16-aligned: the block is) */
 #define UC_FPSTATE 448
 
+#define SA_NOCLDWAIT_ 0x00000002u
 #define SA_SIGINFO_   0x00000004u
 #define SA_ONSTACK_   0x08000000u
 #define SA_RESTART_   0x10000000u
 #define SA_NODEFER_   0x40000000u
 #define SA_RESETHAND_ 0x80000000u
-#define SIG_UNBLOCKABLE ((1ULL << 9) | (1ULL << 19))
+#define KILL_BIT SIGBIT(9)
+#define SIG_UNBLOCKABLE (KILL_BIT | SIGBIT(19))
+/* raised by the thread's own instruction or system call: before any other,
+   or its handler would see another handler's registers */
+#define SIG_SYNC (SIGBIT(4) | SIGBIT(5) | SIGBIT(7) | SIGBIT(8) | SIGBIT(11) | SIGBIT(31))
+#define RT_QUEUE_MAX 32768u        /* real-time signals waiting, a process (Linux: RLIMIT_SIGPENDING) */
+
+/* ---- the signal lock ---------------------------------------------------
+   Process.siglock: its dispositions, the signals waiting for the process
+   and for each of its threads, every write to a thread's mask, the alarm.
+   Order: tasks_lock() -> this -> the wait queues' -> the scheduler's; two
+   processes' are never held at once. Under it nothing is allocated, freed,
+   printed or copied to a program.
+   Thread.sig_todo is what the rest of the kernel looks at, without a lock:
+   "a signal waits that will run a handler or kill". A sender sets it, then
+   looks whether the thread sleeps; the thread looks at it under the
+   scheduler's lock before it sleeps: one of them sees the other. */
+static uint64_t sl_lock(Process *p) { return spin_lock_irqsave(&p->siglock); }
+static void sl_unlock(Process *p, uint64_t f) { spin_unlock_irqrestore(&p->siglock, f); }
 
 /* signal numbers with default-ignore semantics (everything else with no
    handler terminates the process -- the classic Linux default set). The
    stop signals (STOP, TSTP, TTIN, TTOU) are ignored too: nothing is ever
    stopped here, and killing a shell's job for ^Z would be worse. */
-static int default_ignored(int sig) {
-    return sig == 13 /* PIPE */ || sig == 17 /* CHLD */ || sig == 23 /* URG */ ||
-           sig == 18 /* CONT */ || sig == 28 /* WINCH */ ||
-           sig == 19 || sig == 20 || sig == 21 || sig == 22;
+#define SIG_DEFAULT_IGNORED (SIGBIT(13) | SIGBIT(17) | SIGBIT(18) | SIGBIT(19) | SIGBIT(20) | \
+                             SIGBIT(21) | SIGBIT(22) | SIGBIT(23) | SIGBIT(28))
+
+static bool act_ignores(const SigAct *a, int sig)
+{
+    return sig != 9 && (a->handler == 1 || (a->handler == 0 && (SIG_DEFAULT_IGNORED & SIGBIT(sig))));
 }
 
-/* Would `sig` do anything to t right now (run a handler, or kill)? What
-   decides whether a sleeping thread is woken for it: an ignored or
-   blocked signal must not cut a read() short with -EINTR. */
-bool signal_wants_wake(Thread *t, int sig) {
-    if (!t || !t->proc || sig <= 0 || sig >= 65) return false;
-    if (sig == 9) return true;
-    if (t->sig_mask & (1ULL << sig)) return false;
-    uint64_t h = t->proc->sig_acts[sig].handler;
-    if (h == 1) return false;
-    if (h == 0 && default_ignored(sig)) return false;
+/* of set: the ones that do something (a handler, or the end) */
+static uint64_t not_ignored(Process *p, uint64_t set)
+{
+    for (uint64_t s = set; s; s &= s - 1) {
+        int sig = __builtin_ctzll(s) + 1;
+        if (act_ignores(&p->sig_acts[sig], sig)) set &= ~SIGBIT(sig);
+    }
+    return set;
+}
+
+static uint64_t shared_set(const Process *p) { return p->sig_shared ? p->sig_shared->set : 0; }
+
+/* what t would act on now */
+static uint64_t actionable(Thread *t)
+{
+    uint64_t all = t->sig_own.set | shared_set(t->proc);
+    uint64_t c = all & (~t->sig_mask | KILL_BIT);
+    return (c ? not_ignored(t->proc, c) : 0) | (all & t->sig_wait);
+}
+
+static void recalc(Thread *t)
+{
+    __atomic_store_n(&t->sig_todo, actionable(t) != 0, __ATOMIC_SEQ_CST);
+}
+
+/* one more signal in a set; q: a real-time one's own record. True: q is in
+   the queue now. A standard one that waits already stays as it is. */
+static bool pend_put(SigPend *s, int sig, const SigInfoK *i, SigQ *q)
+{
+    bool had = (s->set & SIGBIT(sig)) != 0;
+    s->set |= SIGBIT(sig);
+    if (sig < 32) { if (!had) s->std[sig] = *i; return false; }
+    if (!q) return false;
+    q->next = NULL; q->sig = sig; q->info = *i;
+    SigQ **pp = &s->rt;
+    while (*pp) pp = &(*pp)->next;
+    *pp = q;
     return true;
 }
 
-/* Is a signal waiting that will do something -- run a handler, or kill?
-   What ends a blocking call with -EINTR. */
-bool signal_actionable(Thread *t) {
-    if (!t) return false;
-    uint64_t pending = __atomic_load_n(&t->sig_pending, __ATOMIC_RELAXED) & (~t->sig_mask | (1ULL << 9));
-    for (int sig = 1; pending && sig < 65; sig++)
-        if ((pending & (1ULL << sig)) && signal_wants_wake(t, sig)) return true;
-    return false;
+/* the oldest signal `sig` out of the set; the record to free afterwards */
+static SigQ *pend_take(SigPend *s, int sig, SigInfoK *out)
+{
+    SigQ *got = NULL;
+    bool more = false;
+    if (sig < 32) *out = s->std[sig];
+    else {
+        memset(out, 0, sizeof *out);
+        for (SigQ **pp = &s->rt; *pp; ) {
+            SigQ *q = *pp;
+            if (q->sig == sig && !got) { got = q; *out = q->info; *pp = q->next; continue; }
+            if (q->sig == sig) { more = true; break; }
+            pp = &q->next;
+        }
+    }
+    if (!more) s->set &= ~SIGBIT(sig);
+    return got;
 }
 
-/* A signal that would be ignored is not even queued, as on Linux: pending,
-   it cut short sleeps and waits it had nothing to do with (SIGCHLD of
-   another child ended a nanosleep). A blocked one is queued all the same
-   (sigwait, signalfd; the action may change). */
-static bool signal_dropped(Thread *t, int sig) {
-    return t->proc && !(t->sig_mask & (1ULL << sig)) && !signal_wants_wake(t, sig);
+/* the signals of `set` thrown away; their records go on *gone */
+static void pend_discard(SigPend *s, uint64_t set, SigQ **gone)
+{
+    if (!s) return;
+    s->set &= ~set;
+    for (SigQ **pp = &s->rt; *pp; ) {
+        SigQ *q = *pp;
+        if (!(set & SIGBIT(q->sig))) { pp = &q->next; continue; }
+        *pp = q->next;
+        q->next = *gone;
+        *gone = q;
+    }
+}
+
+static void q_free(SigQ *q)
+{
+    while (q) { SigQ *n = q->next; kfree(q); q = n; }
+}
+
+/* the next signal of `set` waiting for t, its own first; 0: none */
+static int dequeue(Thread *t, uint64_t set, SigInfoK *out, SigQ **gone)
+{
+    Process *p = t->proc;
+    uint64_t own = t->sig_own.set & set, sh = shared_set(p) & set;
+    uint64_t from = (own & KILL_BIT) ? KILL_BIT : (own & SIG_SYNC) ? (own & SIG_SYNC) : own ? own : sh;
+    if (!from) return 0;
+    int sig = __builtin_ctzll(from) + 1;
+    SigQ *q = pend_take(own ? &t->sig_own : p->sig_shared, sig, out);
+    if (q) { p->sig_queued--; q->next = *gone; *gone = q; }
+    return sig;
+}
+
+/* t has something to do: awake if it sleeps, interrupted if it computes on
+   another core (it looks at sig_todo on the way back to its code) */
+static void notify(Thread *t)
+{
+    __atomic_store_n(&t->sig_todo, 1, __ATOMIC_SEQ_CST);
+    sched_unblock(t, -4 /* EINTR */);
+    uint32_t on = __atomic_load_n(&t->on_cpu, __ATOMIC_SEQ_CST);
+    if (on && on - 1 != this_cpu()->id) smp_kick_cpu(on - 1);
+}
+
+static bool takes(const Thread *t, int sig)
+{
+    return t->state != THREAD_STATE_TERMINATED && (!(t->sig_mask & SIGBIT(sig)) || (t->sig_wait & SIGBIT(sig)));
+}
+
+/* who takes a signal sent to the process: a thread in sigwait() for it, the
+   main one, any other that does not block it (tasks_lock() held) */
+static Thread *pick(Process *p, int sig)
+{
+    Thread *best = NULL;
+    for (Thread *t = p->threads; t; t = t->proc_next) {
+        if (!takes(t, sig)) continue;
+        if (t->sig_wait & SIGBIT(sig)) return t;
+        if (!best || t == p->main_thread) best = t;
+    }
+    return best;
+}
+
+bool g_signalfd_used;                      /* somebody made one: blocked signals wake poll() */
+static void tell_signalfd(void)
+{
+    extern WaitQueue g_poll_any_wq;
+    if (g_signalfd_used) waitqueue_wake_all(&g_poll_any_wq);
+}
+
+/* SIGKILL is the whole process's (tasks_lock() and the signal lock held):
+   every thread leaves the kernel its own way, giving back the mutexes and
+   references it holds. Marked TERMINATED in their sleep they never did -- a
+   dead thread kept the filesystem's or the GPU's mutex, and everyone waited
+   for it for ever. */
+static void kill_all(Process *p, Thread *but)
+{
+    for (Thread *t = p->threads; t; t = t->proc_next) {
+        if (t == but || t->state == THREAD_STATE_TERMINATED) continue;
+        t->sig_own.set |= KILL_BIT;
+        notify(t);
+    }
+}
+
+void process_kill_threads(Process *p, Thread *but)
+{
+    uint64_t f = sl_lock(p);
+    kill_all(p, but);
+    sl_unlock(p, f);
+}
+
+/* to: one thread, NULL: the process. tasks_lock() held. 1: *q was taken,
+   0: not needed, -11: too many wait. */
+static int send_locked(Process *p, Thread *to, int sig, const SigInfoK *i, SigQ *q)
+{
+    int r = 0;
+    bool quiet = false;
+    uint64_t f = sl_lock(p);
+    if (!p->sig_shared || p->exited || p->pid == 0) goto out;
+    if (sig == 9) { kill_all(p, NULL); goto out; }
+    {
+        /* An ignored signal is not even queued, as on Linux: pending, it cut
+           short sleeps and waits it had nothing to do with (SIGCHLD of
+           another child ended a nanosleep). A blocked one is queued all the
+           same (sigwait, signalfd; the action may change). */
+        bool ign = act_ignores(&p->sig_acts[sig], sig);
+        Thread *t = to ? (takes(to, sig) ? to : NULL) : pick(p, sig);
+        if (ign && t && !(t->sig_wait & SIGBIT(sig))) {
+            Thread *m = to ? to : p->main_thread;
+            if (!m || !(m->sig_mask & SIGBIT(sig))) goto out;
+            t = NULL;                      /* the main thread blocks it: for its signalfd */
+        }
+        if (sig >= 32 && q && p->sig_queued >= RT_QUEUE_MAX) { r = -11; goto out; }
+        if (pend_put(to ? &to->sig_own : p->sig_shared, sig, i, q)) { p->sig_queued++; r = 1; }
+        if (t) notify(t); else quiet = true;
+    }
+out:
+    sl_unlock(p, f);
+    if (quiet) tell_signalfd();
+    return r;
+}
+
+void signal_send_locked(Process *p, int sig, const SigInfoK *i)
+{
+    static const SigInfoK kernel = { .code = 0x80 /* SI_KERNEL */ };
+    if (p && sig > 0 && sig <= 64) send_locked(p, NULL, sig, i ? i : &kernel, NULL);
+}
+
+int signal_send(Process *p, int sig, const SigInfoK *i)
+{
+    if (sig <= 0 || sig > 64) return sig ? -22 : 0;
+    SigQ *q = sig >= 32 ? (SigQ *)kmalloc(sizeof(SigQ)) : NULL;
+    if (sig >= 32 && !q) return -11;
+    uint64_t f = tasks_lock();
+    int r = send_locked(p, NULL, sig, i, q);
+    tasks_unlock(f);
+    if (q && r != 1) kfree(q);
+    return r < 0 ? r : 0;
+}
+
+/* sig 0 only asks. -ESRCH: no such thread (or not in tgid, when given) */
+int signal_send_thread(uint64_t tid, uint64_t tgid, int sig, const SigInfoK *i)
+{
+    extern bool may_signal(Process *p);
+    if (sig < 0 || sig > 64 || tid == 0) return -22;
+    SigQ *q = sig >= 32 ? (SigQ *)kmalloc(sizeof(SigQ)) : NULL;
+    if (sig >= 32 && !q) return -11;
+    int r = -3;
+    uint64_t f = tasks_lock();
+    Thread *me = sched_current(), *t = me->id == tid ? me : NULL;
+    if (!t) {
+        Thread *start = sched_get_thread_list(), *w = start;
+        if (w) do { if (w->id == tid) { t = w; break; } w = w->next; } while (w != start);
+    }
+    if (t && t->proc && t->proc->pid != 0 && t->state != THREAD_STATE_TERMINATED && (!tgid || t->proc->pid == tgid)) {
+        if (t->proc != me->proc && !may_signal(t->proc)) r = -1;
+        else r = sig ? send_locked(t->proc, t, sig, i, q) : 0;
+    }
+    tasks_unlock(f);
+    if (q && r != 1) kfree(q);
+    return r < 0 ? r : 0;
+}
+
+/* for the calling thread itself (SIGPIPE) */
+void signal_raise_current(int sig)
+{
+    Thread *t = sched_current();
+    Process *p = t ? t->proc : NULL;
+    if (!p || sig <= 0 || sig >= 32) return;
+    SigInfoK i = { .code = 0, .pid = p->pid, .uid = p->ruid };
+    uint64_t f = sl_lock(p);
+    if ((t->sig_mask & SIGBIT(sig)) || !act_ignores(&p->sig_acts[sig], sig)) {
+        pend_put(&t->sig_own, sig, &i, NULL);
+        recalc(t);
+    }
+    sl_unlock(p, f);
+}
+
+/* a seccomp filter's trap: SIGSYS now -- blocked or ignored, it kills */
+void signal_raise_sigsys(void)
+{
+    Thread *t = sched_current();
+    Process *p = t->proc;
+    SigInfoK i = { .code = 1 };
+    uint64_t f = sl_lock(p);
+    t->sig_mask &= ~SIGBIT(31);
+    if (p->sig_acts[31].handler == 1) p->sig_acts[31].handler = 0;
+    pend_put(&t->sig_own, 31, &i, NULL);
+    recalc(t);
+    sl_unlock(p, f);
+}
+
+bool signal_actionable(Thread *t)
+{
+    return t && __atomic_load_n(&t->sig_todo, __ATOMIC_SEQ_CST);
+}
+
+/* Signals sent to the process that wait while the thread meant to take them
+   no longer does (it blocked them, or ended): to one that will. */
+static void retarget(Process *p)
+{
+    uint64_t f = tasks_lock(), g = sl_lock(p);
+    for (uint64_t s = not_ignored(p, shared_set(p)); s; s &= s - 1) {
+        Thread *t = pick(p, __builtin_ctzll(s) + 1);
+        if (t) notify(t);
+    }
+    sl_unlock(p, g);
+    tasks_unlock(f);
+}
+
+void signal_thread_gone(Process *p)
+{
+    if (p && p->pid != 0 && shared_set(p)) retarget(p);
+}
+
+/* the calling thread's blocked set */
+void signal_set_mask(uint64_t mask)
+{
+    Thread *t = sched_current();
+    Process *p = t->proc;
+    mask &= ~SIG_UNBLOCKABLE;
+    if (mask == t->sig_mask) return;
+    uint64_t f = sl_lock(p);
+    uint64_t more = mask & ~t->sig_mask & shared_set(p);
+    t->sig_mask = mask;
+    recalc(t);
+    sl_unlock(p, f);
+    if (more) retarget(p);
+}
+
+/* signalfd's look, and read: signals of `set` waiting for the caller */
+uint64_t signal_pending(uint64_t set)
+{
+    Thread *t = sched_current();
+    return t && t->proc ? (t->sig_own.set | shared_set(t->proc)) & set : 0;
+}
+int signal_take(uint64_t set, SigInfoK *out)
+{
+    Thread *t = sched_current();
+    SigQ *gone = NULL;
+    uint64_t f = sl_lock(t->proc);
+    int sig = dequeue(t, set & ~SIG_UNBLOCKABLE, out, &gone);
+    if (sig) recalc(t);
+    sl_unlock(t->proc, f);
+    q_free(gone);
+    return sig;
+}
+
+/* sigwait() and co.: a signal of `set`, blocked or not. until: ms, 0 for
+   ever. Its number, -EAGAIN or -EINTR. */
+int signal_timedwait(uint64_t set, SigInfoK *out, bool once, uint64_t until)
+{
+    extern uint64_t timer_get_ms(void);
+    Thread *t = sched_current();
+    Process *p = t->proc;
+    int r = 0;
+    set &= ~SIG_UNBLOCKABLE;
+    while (!r) {
+        SigQ *gone = NULL;
+        uint64_t f = sl_lock(p);
+        r = dequeue(t, set, out, &gone);
+        t->sig_wait = r ? 0 : set;         /* a sender takes us for one that does not block them */
+        recalc(t);
+        sl_unlock(p, f);
+        q_free(gone);
+        if (r) break;
+        if (sched_dying() || (signal_actionable(t) && !signal_pending(set))) r = -4;
+        else if (once || (until && timer_get_ms() >= until)) r = -11;
+        else waitqueue_wait_ms(&p->child_wq, until);
+    }
+    if (r < 0) {
+        uint64_t f = sl_lock(p);
+        t->sig_wait = 0;
+        recalc(t);
+        bool left = (shared_set(p) & set) != 0;
+        sl_unlock(p, f);
+        if (left) retarget(p);
+    }
+    return r;
+}
+
+/* siginfo_t as the program sees it: the kernel's record, the sender's ids
+   in its own namespaces */
+void signal_fill_info(int32_t si[32], int sig, const SigInfoK *i)
+{
+    Process *p = sched_current()->proc;
+    memset(si, 0, 128);
+    si[0] = sig;
+    si[2] = i->code;
+    if (i->code == 0x80) return;                               /* the kernel's own */
+    if (i->code == -2) { si[4] = (int32_t)i->pid; si[5] = i->status; }   /* a timer: its id, overrun */
+    else {
+        si[4] = (int32_t)pid_to_ns(i->pid, p);
+        si[5] = (int32_t)uid_to_ns(p, i->uid);
+    }
+    if (sig == 17 && i->code > 0) si[6] = i->status;
+    else memcpy(&si[6], &i->value, 8);
 }
 
 /* syscalls SA_RESTART restarts after the handler (Linux restarts these;
-   poll/select/epoll/nanosleep/sigsuspend always end with -EINTR) */
-static bool restartable(uint64_t nr) {
+   poll/select/epoll/nanosleep/sigsuspend always end with -EINTR). A futex
+   wait with a time limit would begin the whole of it again: not that one. */
+static bool restartable(uint64_t nr, const void *regs_v) {
     switch (nr) {
         case 0: case 1: case 17: case 18: case 19: case 20:       /* read write pread pwrite readv writev */
+        case 295: case 296: case 299: case 307:                    /* preadv pwritev recvmmsg sendmmsg */
         case 16: case 72: case 73:                                 /* ioctl fcntl flock */
         case 61: case 247:                                         /* wait4 waitid */
         case 43: case 288: case 42: case 44: case 45: case 46: case 47:  /* accept connect send/recv */
-        case 2: case 257: case 202:                                /* open openat futex */
+        case 2: case 257:                                          /* open openat */
             return true;
+        case 202:
+            return ((const uint64_t *)regs_v)[5] == 0;             /* futex: R10, the timeout */
     }
     return false;
 }
@@ -112,30 +463,15 @@ static bool restartable(uint64_t nr) {
    for was dealt with without a handler frame to carry it */
 static void restore_suspend_mask(Thread *t) {
     if (t->sig_restore_mask) {
-        t->sig_mask = t->sig_saved_mask;
         t->sig_restore_mask = false;
+        signal_set_mask(t->sig_saved_mask);
     }
 }
 
-/* Kill a whole process with `sig` (its wait status says so). The current
-   thread, if it belongs to it, is marked TERMINATED: the caller schedules
-   away afterwards. The others get SIGKILL and are woken, as by
-   exit_group(): each leaves the kernel its own way, giving back the
-   mutexes and references it holds. Marked TERMINATED in their sleep they
-   never did -- a dead thread kept the filesystem's or the GPU's mutex, and
-   everyone waited for it for ever. */
-void process_kill_threads(Process *p, Thread *but) {
-    extern Thread *sched_get_thread_list(void);
-    Thread *start = sched_get_thread_list(), *t = start;
-    if (t) do {
-        if (t->proc == p && t != but && t->state != THREAD_STATE_TERMINATED) {
-            __atomic_or_fetch(&t->sig_pending, 1ULL << 9, __ATOMIC_SEQ_CST);
-            sched_unblock(t, -4 /* EINTR */);
-        }
-        t = t->next;
-    } while (t != start);
-}
-
+/* Kill a whole process with `sig` (its wait status says so); in the big
+   lock (a process's end is still its business). The current thread, if it
+   belongs to it, is marked TERMINATED: the caller schedules away
+   afterwards. The others get SIGKILL and are woken, as by exit_group(). */
 void signal_kill_process(Process *p, int sig) {
     if (!p) return;
     process_mark_exited(p, sig & 0x7F);
@@ -145,14 +481,30 @@ void signal_kill_process(Process *p, int sig) {
     if (sched_current() && sched_current()->proc == p) sched_terminate(sched_current());
 }
 
+/* the calling thread's process ends here */
+static __attribute__((noreturn)) void die(int sig)
+{
+    bkl_lock();
+    signal_kill_process(sched_current()->proc, sig);
+    sched_schedule();
+    while (1) __asm__ volatile("cli; hlt");
+}
+
 static void frames_free(SignalFrame *f) {
     while (f) { SignalFrame *p = f->prev; kfree(f); f = p; }
 }
 
-/* a dead thread's frames (kernel/sched.c) */
+/* a dead thread's frames and signals (kernel/sched.c) */
 void signal_thread_free(Thread *t) {
     frames_free((SignalFrame *)t->sig_frame);
     t->sig_frame = NULL;
+    if (!t->sig_own.rt) return;
+    SigQ *gone = NULL;
+    uint64_t f = sl_lock(t->proc);
+    pend_discard(&t->sig_own, ~0ULL, &gone);
+    for (SigQ *q = gone; q; q = q->next) t->proc->sig_queued--;
+    sl_unlock(t->proc, f);
+    q_free(gone);
 }
 
 /* fork(), clone(): the child's signal state is the parent's -- the mask;
@@ -173,19 +525,41 @@ void signal_inherit(Thread *child, bool new_process) {
     }
 }
 
+/* fork(): the dispositions (the child does not run yet) */
+void signal_copy_acts(Process *child, Process *parent)
+{
+    uint64_t f = sl_lock(parent);
+    memcpy(child->sig_acts, parent->sig_acts, 65 * sizeof(SigAct));
+    sl_unlock(parent, f);
+}
+
+/* the process's tables go (process_files_free()): what a late sender finds
+   from now on is `empty`, and nowhere to put a signal */
+void signal_detach(Process *p, SigAct *empty)
+{
+    SigQ *gone = NULL;
+    uint64_t f = sl_lock(p);
+    pend_discard(p->sig_shared, ~0ULL, &gone);
+    p->sig_shared = NULL;
+    p->sig_acts = empty;
+    p->alarm_at_ns = 0;
+    sl_unlock(p, f);
+    q_free(gone);
+}
+
 /* execve(): handlers were addresses in the old image -- back to the
    default action (an ignored signal stays ignored, as on Linux); frames of
    handlers that were running are gone with it. The mask is kept. */
 void signal_exec_reset(Thread *t, Process *p) {
+    uint64_t f = sl_lock(p);
     for (int sig = 1; sig < 65; sig++) {
         SigAct *sa = &p->sig_acts[sig];
         if (sa->handler != 1) memset(sa, 0, sizeof(*sa));
     }
-    while (t->sig_frame) {
-        SignalFrame *f = (SignalFrame *)t->sig_frame;
-        t->sig_frame = f->prev;
-        kfree(f);
-    }
+    recalc(t);
+    sl_unlock(p, f);
+    frames_free((SignalFrame *)t->sig_frame);
+    t->sig_frame = NULL;
     t->sig_restore_mask = false;
     t->alt_sp = t->alt_size = 0;     /* a new image has no signal stack */
 }
@@ -201,85 +575,133 @@ typedef struct {
 } Regs;
 _Static_assert(sizeof(Regs) == 16 * 8, "SyscallRegs layout drift");
 
-/* what a CPU exception adds to a signal (signal_deliver_fault) */
+/* the program was not in a system call: an exception's or an interrupt's
+   registers, and what an exception adds to its signal */
 typedef struct {
     uint64_t rcx, rax, trapno, err, cr2, addr;
-    int code;
+    bool fault;
 } FaultCtx;
 
-static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
-                              uint64_t sysret, const FaultCtx *fc);
+static int deliver_to_handler(Thread *t, int sig, const SigAct *act, const SigInfoK *info, uint64_t back,
+                              Regs *regs, uint64_t sysret, const FaultCtx *fc);
 
-int signal_deliver_check(void *regs_v, uint64_t sysret) {
+/* A signal's action for the calling thread, taken under the lock whole --
+   another thread's sigaction() may change it next: the handler's mask in
+   place, SA_RESETHAND done. *back: the mask the handler returns to
+   (sigsuspend's caller's, not its temporary one). */
+static void enter_action(Thread *t, int sig, SigAct *act, uint64_t *back)
+{
+    SigAct *slot = &t->proc->sig_acts[sig];
+    *act = *slot;
+    if (act->handler <= 1) return;
+    *back = t->sig_restore_mask ? t->sig_saved_mask : t->sig_mask;
+    t->sig_restore_mask = false;
+    t->sig_mask |= act->mask | ((act->flags & SA_NODEFER_) ? 0 : SIGBIT(sig));
+    t->sig_mask &= ~SIG_UNBLOCKABLE;
+    if (act->flags & SA_RESETHAND_) { slot->handler = 0; slot->flags &= ~(uint64_t)SA_SIGINFO_; }
+}
+
+/* the next signal the calling thread acts on, its action entered; 0: none */
+static int next_signal(Thread *t, SigAct *act, SigInfoK *info, uint64_t *back)
+{
+    Process *p = t->proc;
+    SigQ *gone = NULL;
+    uint64_t f = sl_lock(p);
+    int sig = dequeue(t, actionable(t), info, &gone);
+    if (sig) enter_action(t, sig, act, back);
+    recalc(t);
+    bool left = sig && shared_set(p) & t->sig_mask;
+    sl_unlock(p, f);
+    q_free(gone);
+    if (left) retarget(p);           /* (the handler's mask blocks what we were to take) */
+    return sig;
+}
+
+/* fatal by default: the whole process ends */
+static __attribute__((noreturn)) void die_of(Thread *t, int sig, uint64_t rip, uint64_t rsp)
+{
+    if (sig == 9) die(9);            /* on purpose: nothing to tell, and every thread comes here */
+    bkl_lock();
+    signal_kill_process(t->proc, sig);
+    char m[] = "[signal] fatal sig=00, terminating process, rip=0x0000000000000000\r\n";
+    m[19] = (char)('0' + sig / 10);
+    m[20] = (char)('0' + sig % 10);
+    for (int k = 0; k < 16; k++)
+        m[50 + k] = "0123456789abcdef"[(rip >> (60 - 4 * k)) & 0xF];
+    serial_write_string(m);
+    /* who, and where: the file under RIP and the probable callers */
+    serial_write_string("  in ");
+    serial_write_string(t->proc->exe_path);
+    serial_write_string("\r\n  rip: ");
+    if (!vma_print_addr(t->proc, rip)) serial_write_string("?");
+    serial_write_string("\r\n");
+    vma_print_stack(t->proc, rsp);
+    sched_schedule();
+    while (1) __asm__ volatile("cli; hlt");
+}
+
+/* its process is over (another thread's exit_group(), a fatal signal), or
+   it was marked dead while it ran here: it ends, not in user mode */
+static void end_if_over(Thread *t)
+{
+    if (t->state != THREAD_STATE_TERMINATED && !__atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE)) return;
+    extern void thread_exit(void);
+    bkl_lock();
+    thread_exit();
+}
+
+/* every system call's way out, without the big lock. What RAX gets. */
+uint64_t signal_deliver_check(void *regs_v, uint64_t sysret) {
     Regs *regs = (Regs *)regs_v;
-
     Thread *t = sched_current();
-    if (!t || !t->proc) return 0;
-    /* after a syscall outside the big kernel lock: into it only when there
-       is something to do here */
-    if (g_bkl_owner != (int32_t)this_cpu()->id) {
-        if (t->state != THREAD_STATE_TERMINATED && !t->sig_restore_mask &&
-            !(__atomic_load_n(&t->sig_pending, __ATOMIC_RELAXED) & ~t->sig_mask)) return 0;
-        bkl_lock();
-    }
-    /* killed (signal_kill_process()) while it ran on another core: it was
-       in the middle of this syscall then -- it ends here, not in user mode */
-    if (t->state == THREAD_STATE_TERMINATED && t->proc->pid != 0) {
-        extern void thread_exit(void);
-        thread_exit();
-    }
+    if (!t || !t->proc || t->proc->pid == 0) return sysret;
+    bool todo = __atomic_load_n(&t->sig_todo, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(!todo && !t->sig_restore_mask && t->state != THREAD_STATE_TERMINATED &&
+                         !__atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE), 1)) return sysret;
+    end_if_over(t);
 
-    int sig;
-    SigAct *act;
-    for (;;) {
-        uint64_t pending = t->sig_pending & ~t->sig_mask;
-        if (!pending) { restore_suspend_mask(t); return 0; }
-        sig = 1;
-        while (sig < 65 && !(pending & (1ULL << sig))) sig++;
-        if (sig >= 65) { __atomic_and_fetch(&t->sig_pending, ~pending, __ATOMIC_SEQ_CST); restore_suspend_mask(t); return 0; }
-        __atomic_and_fetch(&t->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
-        act = &t->proc->sig_acts[sig];
-        if (act->handler == 1) continue;                            /* SIG_IGN */
-        if (act->handler == 0 && default_ignored(sig)) continue;
-        break;
-    }
-
-    if (act->handler == 0) {
-        /* fatal by default: terminate the whole process. Mark every thread
-           of this process TERMINATED; the current one schedules away and
-           never returns to userspace.
-           Known v1 leak, documented: fd table and other Process resources
-           are not reaped here yet (Phase 23's wait4/reaping lands that);
-           non-current victims' clear-tid words are not written either,
-           since their address spaces are not loaded in this context. */
-        signal_kill_process(t->proc, sig);
-        {
-            char m[] = "[signal] fatal sig=00, terminating process, rip=0x0000000000000000\r\n";
-            m[19] = (char)('0' + sig / 10);
-            m[20] = (char)('0' + sig % 10);
-            for (int k = 0; k < 16; k++)
-                m[50 + k] = "0123456789abcdef"[(regs->rip >> (60 - 4 * k)) & 0xF];
-            serial_write_string(m);
-            /* who, and where: the file under RIP and the probable callers */
-            serial_write_string("  in ");
-            serial_write_string(t->proc->exe_path);
-            serial_write_string("\r\n  rip: ");
-            if (!vma_print_addr(t->proc, regs->rip)) serial_write_string("?");
-            serial_write_string("\r\n");
-            vma_print_stack(t->proc, regs->rsp);
+    SigAct act;
+    SigInfoK info;
+    uint64_t back = 0;
+    int sig = next_signal(t, &act, &info, &back);
+    if (!sig) {
+        restore_suspend_mask(t);
+        /* it was interrupted for a signal another thread took meanwhile:
+           the call goes on, the program saw none */
+        if (todo && (int64_t)sysret == -4 && restartable(t->last_syscall, regs)) {
+            regs->rip -= 2;
+            return t->last_syscall;
         }
-        sched_schedule();
-        while (1) __asm__ volatile("cli; hlt");
+        return sysret;
     }
+    if (act.handler == 0) die_of(t, sig, regs->rip, regs->rsp);
+    deliver_to_handler(t, sig, &act, &info, back, regs, sysret, 0);
+    return sysret;
+}
 
-    /* never sysret to a non-user RIP (sigaction checks it too) */
-    if (act->handler >= SIG_USER_LIMIT || act->restorer >= SIG_USER_LIMIT) {
-        signal_kill_process(t->proc, 11);
-        sched_schedule();
-        while (1) __asm__ volatile("cli; hlt");
-    }
-
-    return deliver_to_handler(t, sig, act, regs, sysret, 0);
+/* An interrupt's way back to user code (kernel/irq.c): a thread that
+   computes and makes no system calls gets its signals here -- ^C, a garbage
+   collector's stop, Wine's SuspendThread(), kill -9. */
+void signal_irq_exit(InterruptRegisters *r)
+{
+    if ((r->cs & 3) != 3) return;
+    Thread *t = sched_current();
+    if (!t || !t->proc || t->proc->pid == 0) return;
+    if (__builtin_expect(!__atomic_load_n(&t->sig_todo, __ATOMIC_SEQ_CST) && t->state != THREAD_STATE_TERMINATED &&
+                         !__atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE), 1)) return;
+    end_if_over(t);
+    SigAct act;
+    SigInfoK info;
+    uint64_t back = 0;
+    int sig = next_signal(t, &act, &info, &back);
+    if (!sig) return;
+    if (act.handler == 0) die_of(t, sig, r->rip, r->rsp);
+    Regs g = { r->r15, r->r14, r->r13, r->r12, r->r11, r->r10, r->r9, r->r8,
+               r->rdx, r->rsi, r->rdi, r->rbx, r->rbp, r->rip, r->rflags, r->rsp };
+    FaultCtx fc = { .rcx = r->rcx, .rax = r->rax };
+    deliver_to_handler(t, sig, &act, &info, back, &g, r->rax, &fc);
+    r->rip = g.rip; r->rsp = g.rsp; r->rflags = g.rflags;
+    r->rdi = g.rdi; r->rsi = g.rsi; r->rdx = g.rdx;
 }
 
 /* A CPU exception in user code (kernel/idt.c): the signal it means goes to
@@ -317,14 +739,21 @@ bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2) {
         case 17: sig = 7; code = 1; break;                           /* #AC: SIGBUS, BUS_ADRALN */
         default: return false;
     }
-    if (t->sig_mask & (1ULL << sig)) return false;
-    SigAct *act = &t->proc->sig_acts[sig];
-    if (act->handler <= 1) return false;                             /* default, or ignored: dies */
-    if (act->handler >= SIG_USER_LIMIT || act->restorer >= SIG_USER_LIMIT) return false;
+    SigAct act;
+    uint64_t back = 0, f = sl_lock(t->proc);
+    act.handler = t->proc->sig_acts[sig].handler;
+    if ((t->sig_mask & SIGBIT(sig)) || act.handler <= 1) {           /* blocked, default, or ignored: dies */
+        sl_unlock(t->proc, f);
+        return false;
+    }
+    enter_action(t, sig, &act, &back);
+    recalc(t);
+    sl_unlock(t->proc, f);
     Regs g = { r->r15, r->r14, r->r13, r->r12, r->r11, r->r10, r->r9, r->r8,
                r->rdx, r->rsi, r->rdi, r->rbx, r->rbp, r->rip, r->rflags, r->rsp };
-    FaultCtx fc = { r->rcx, r->rax, r->int_no, r->err_code, r->int_no == 14 ? cr2 : 0, addr, code };
-    if (!deliver_to_handler(t, sig, act, &g, r->rax, &fc)) return false;   /* no memory for the frame: it dies (the fault would only repeat) */
+    FaultCtx fc = { r->rcx, r->rax, r->int_no, r->err_code, r->int_no == 14 ? cr2 : 0, addr, true };
+    SigInfoK info = { .code = code };
+    deliver_to_handler(t, sig, &act, &info, back, &g, r->rax, &fc);
     r->rip = g.rip; r->rsp = g.rsp; r->rflags = g.rflags;
     r->rdi = g.rdi; r->rsi = g.rsi; r->rdx = g.rdx;
     return true;
@@ -343,10 +772,12 @@ IretExit signal_take_iret(void) {
 }
 
 /* the handler's frame on the user stack, the registers to enter it with */
-static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
-                              uint64_t sysret, const FaultCtx *fc) {
+static int deliver_to_handler(Thread *t, int sig, const SigAct *act, const SigInfoK *info, uint64_t back,
+                              Regs *regs, uint64_t sysret, const FaultCtx *fc) {
     SignalFrame *kf = (SignalFrame *)kmalloc(sizeof(SignalFrame));
-    if (!kf) { restore_suspend_mask(t); return 0; } /* out of memory: drop the signal */
+    /* never to a non-user RIP (sigaction checks it too); no memory for the
+       frame: it dies of SIGSEGV, as on Linux */
+    if (!kf || act->handler >= SIG_USER_LIMIT || act->restorer >= SIG_USER_LIMIT) die(11);
     memcpy(&kf->r15, regs, 16 * 8);
     kf->sig = sig;
     kf->rax = sysret;
@@ -359,15 +790,12 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
     t->sig_iret = false;
     /* SA_RESTART: back to the syscall instruction with its number in RAX
        -- the interrupted call runs again after the handler */
-    if (!fc && (int64_t)sysret == -4 /* EINTR */ && (act->flags & SA_RESTART_) && restartable(t->last_syscall)) {
+    if (!fc && (int64_t)sysret == -4 /* EINTR */ && (act->flags & SA_RESTART_) && restartable(t->last_syscall, regs)) {
         kf->rip -= 2;
         kf->rax = t->last_syscall;
     }
     memcpy(kf->fx, thread_fx_user(t), FPU_AREA_MAX);
-    /* the mask the handler returns to: sigsuspend's caller's, not its
-       temporary one */
-    kf->mask = t->sig_restore_mask ? t->sig_saved_mask : t->sig_mask;
-    t->sig_restore_mask = false;
+    kf->mask = back;
     kf->prev = (SignalFrame *)t->sig_frame;
     t->sig_frame = (void *)kf;
     /* handlers left by a jump (siglongjmp) leave their frames here: past
@@ -377,11 +805,7 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
         for (int n = 0; f && n < 256; n++) f = f->prev;
         if (f) { frames_free(f->prev); f->prev = NULL; }
     }
-    /* while it runs: sa_mask, and the signal itself unless SA_NODEFER */
-    t->sig_mask |= (act->mask << 1) | ((act->flags & SA_NODEFER_) ? 0 : (1ULL << sig));
-    t->sig_mask &= ~SIG_UNBLOCKABLE;
-    uint64_t handler = act->handler, restorer = act->restorer, flags = act->flags;
-    if (flags & SA_RESETHAND_) { act->handler = 0; act->flags &= ~SA_SIGINFO_; }
+    uint64_t handler = act->handler, restorer = act->restorer;
 
     /* Skip the 128-byte red zone below the interrupted RSP first (SysV
        x86-64 ABI: leaf code keeps live locals there without moving RSP).
@@ -410,7 +834,6 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
        was installed with (signal(): no SA_SIGINFO; pthread_exit() in such
        a handler unwound through garbage and the thread never ended). */
     uint64_t uc = 0, si = 0;
-    (void)flags;
     {
         sp -= 128;  si = sp;
         sp -= 1024; uc = sp;
@@ -427,11 +850,11 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
     kf->usp = sp + 8;
     {
         int32_t *sif = (int32_t *)U(si);
-        sif[0] = sig;                                   /* si_signo; si_code 0 = SI_USER */
-        if (fc) {
-            sif[2] = fc->code;                          /* si_code */
+        if (fc && fc->fault) {
+            sif[0] = sig;
+            sif[2] = info->code;
             *(uint64_t *)U(si + 16) = fc->addr;   /* si_addr */
-        }
+        } else signal_fill_info(sif, sig, info);
         if (sig == 31 && t->sys_trap) {                 /* SIGSYS from a seccomp filter */
             sif[1] = (int32_t)t->sys_trap_data;         /* si_errno: SECCOMP_RET_DATA */
             sif[2] = 1;                                 /* si_code: SYS_SECCOMP */
@@ -449,13 +872,13 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
         g[12] = kf->rdx; g[13] = kf->rax; g[14] = kf->rcx;
         g[15] = kf->rsp; g[16] = kf->rip; g[17] = kf->rflags;
         g[18] = 0x23 | (0x1BULL << 48);                 /* CSGSFS: CS, and SS (UC_SIGCONTEXT_SS) */
-        if (fc) {
+        if (fc && fc->fault) {
             g[19] = fc->err;                            /* ERR: a page fault's write/exec bits */
             g[20] = fc->trapno;                         /* TRAPNO: Wine tells the exceptions apart by it */
             g[22] = fc->cr2;                            /* CR2 */
         }
         uint64_t *ucq = (uint64_t *)U(uc);
-        ucq[37] = kf->mask >> 1;                        /* uc_sigmask (offset 296) */
+        ucq[37] = kf->mask;                             /* uc_sigmask (offset 296) */
         /* uc_mcontext.fpregs (offset 224): the interrupted code's x87/SSE
            state, FXSAVE's 512 bytes (XSAVE's legacy area is the same),
            inside this ucontext block. It was left NULL: a handler could not
@@ -470,9 +893,7 @@ static int deliver_to_handler(Thread *t, int sig, SigAct *act, Regs *regs,
            dies of SIGSEGV */
         t->sig_frame = kf->prev;
         kfree(kf);
-        signal_kill_process(t->proc, 11);
-        sched_schedule();
-        while (1) __asm__ volatile("cli; hlt");
+        die(11);
     }
 
     regs->rip = handler;
@@ -489,9 +910,6 @@ uint64_t signal_do_sigaction(int sig, uint64_t act_ptr, uint64_t oldact_ptr) {
     /* KILL/STOP cannot be handled, matching POSIX */
     if (sig == 9 || sig == 19) return (uint64_t)-22;
 
-    Thread *t = sched_current();
-    SigAct *slot = &t->proc->sig_acts[sig];
-
     typedef struct {
         uint64_t handler;
         uint64_t flags;
@@ -506,21 +924,42 @@ uint64_t signal_do_sigaction(int sig, uint64_t act_ptr, uint64_t oldact_ptr) {
     KSigAction na;
     if (act_ptr && copy_from_user(&na, (const void *)act_ptr, sizeof(na)) != 0)
         return (uint64_t)-14; /* -EFAULT */
-    if (oldact_ptr) {
-        KSigAction o = { slot->handler, slot->flags, slot->restorer, slot->mask };
-        if (copy_to_user((void *)oldact_ptr, &o, sizeof(o)) != 0) return (uint64_t)-14;
-    }
     /* handler and restorer end up in RIP via sysret: a non-canonical
        address there faults in ring 0 with the user stack already loaded
        (the CVE-2012-0217 shape). 0/1 are SIG_DFL/SIG_IGN. */
-    if (act_ptr && ((na.handler > 1 && na.handler >= SIG_USER_LIMIT) ||
-                    (na.restorer && na.restorer >= SIG_USER_LIMIT)))
+    if (act_ptr && (na.handler >= SIG_USER_LIMIT || na.restorer >= SIG_USER_LIMIT))
         return (uint64_t)-22; /* -EINVAL */
+
+    Process *p = sched_current()->proc;
+    uint64_t f = sl_lock(p);
+    SigAct *slot = &p->sig_acts[sig], old = *slot;
+    bool drop = false;
     if (act_ptr) {
         slot->handler = na.handler;
         slot->flags = na.flags;
         slot->restorer = na.restorer;
-        slot->mask = na.mask;
+        slot->mask = na.mask & ~SIG_UNBLOCKABLE;
+        drop = act_ignores(slot, sig);
+    }
+    sl_unlock(p, f);
+    if (drop) {
+        /* ignored from now on: one that waits already goes too (POSIX) */
+        SigQ *gone = NULL;
+        f = tasks_lock();
+        uint64_t g = sl_lock(p);
+        pend_discard(p->sig_shared, SIGBIT(sig), &gone);
+        for (Thread *t = p->threads; t; t = t->proc_next) {
+            pend_discard(&t->sig_own, SIGBIT(sig), &gone);
+            recalc(t);
+        }
+        for (SigQ *q = gone; q; q = q->next) p->sig_queued--;
+        sl_unlock(p, g);
+        tasks_unlock(f);
+        q_free(gone);
+    }
+    if (oldact_ptr) {
+        KSigAction o = { old.handler, old.flags, old.restorer, old.mask };
+        if (copy_to_user((void *)oldact_ptr, &o, sizeof(o)) != 0) return (uint64_t)-14;
     }
     return 0;
 }
@@ -534,34 +973,23 @@ uint64_t signal_do_procmask(int how, uint64_t set_ptr, uint64_t oldset_ptr) {
        silently becomes a no-op (hit live by this phase's own regression
        test; real Linux has the same ordering requirement via its
        copy_from_user-before-copy_to_user discipline). */
-    /* BIT-NUMBERING CONVERSION -- real off-by-one class bug caught live:
-       userspace sigset_t is ZERO-based (bit S-1 = signal S), while this
-       kernel's pending/mask words are ONE-based (1<<sig). musl asking to
-       block SIGUSR2(12) sends bit 11; without the shift below the kernel
-       blocks SIGSEGV instead and every masked-delivery test fails while
-       looking like a scheduler bug. Signals >= 64 have no kernel bit
-       (uint64 mask) and are dropped on the floor, documented. */
     /* copy_from_user/copy_to_user: both pointers used to be dereferenced
        raw (arbitrary kernel read/write from user space). */
     uint64_t uset = 0;
     if (set_ptr && copy_from_user(&uset, (const void *)set_ptr, sizeof(uset)) != 0)
         return (uint64_t)-14; /* -EFAULT */
-    uint64_t newbits = uset << 1;
-
+    uint64_t was = t->sig_mask;
     if (oldset_ptr) {
-        uint64_t old = t->sig_mask >> 1;
-        if (copy_to_user((void *)oldset_ptr, &old, sizeof(old)) != 0) return (uint64_t)-14;
+        if (copy_to_user((void *)oldset_ptr, &was, sizeof(was)) != 0) return (uint64_t)-14;
     }
     if (!set_ptr) return 0;
 
     switch (how) {
-        case 0: t->sig_mask |= newbits; break;          /* SIG_BLOCK */
-        case 1: t->sig_mask &= ~newbits; break;         /* SIG_UNBLOCK */
-        case 2: t->sig_mask = newbits; break;           /* SIG_SETMASK */
+        case 0: signal_set_mask(was | uset); break;        /* SIG_BLOCK */
+        case 1: signal_set_mask(was & ~uset); break;        /* SIG_UNBLOCK */
+        case 2: signal_set_mask(uset); break;           /* SIG_SETMASK */
         default: return (uint64_t)-22;                   /* -EINVAL */
     }
-    /* these two can never be blocked, matching POSIX */
-    t->sig_mask &= ~((1ULL << 9) | (1ULL << 19));
     return 0;
 }
 
@@ -589,14 +1017,12 @@ uint64_t signal_rt_return(void *regs_v) {
     if (!f) {
         /* rt_sigreturn with no frame: the program jumped somewhere hostile.
            Treat like a fatal signal -- terminate rather than corrupt. */
-        signal_kill_process(t->proc, 11 /* as if SIGSEGV */);
         serial_write_string("[signal] rt_sigreturn without frame\r\n");
-        sched_schedule();
-        while (1) __asm__ volatile("cli; hlt");
+        die(11 /* as if SIGSEGV */);
     }
     memcpy(regs, &f->r15, 16 * 8);
     t->sig_frame = f->prev;
-    t->sig_mask = f->mask & ~SIG_UNBLOCKABLE;
+    uint64_t mask = f->mask;
     /* a fault's context goes back whole, RCX and R11 too (sysret would
        leave RIP and RFLAGS in them): out by iretq */
     t->sig_iret = f->full;
@@ -609,10 +1035,8 @@ uint64_t signal_rt_return(void *regs_v) {
             copy_from_user(&umask, (const void *)(uintptr_t)(f->uc + 296), sizeof(umask)) != 0 ||
             g[16] >= SIG_USER_LIMIT || g[15] >= SIG_USER_LIMIT) {
             kfree(f);
-            signal_kill_process(t->proc, 11);
             serial_write_string("[signal] rt_sigreturn: bad ucontext\r\n");
-            sched_schedule();
-            while (1) __asm__ volatile("cli; hlt");
+            die(11);
         }
         regs->r8 = g[0];  regs->r9 = g[1];  regs->r10 = g[2]; regs->r11 = g[3];
         regs->r12 = g[4]; regs->r13 = g[5]; regs->r14 = g[6]; regs->r15 = g[7];
@@ -626,7 +1050,7 @@ uint64_t signal_rt_return(void *regs_v) {
         t->sig_rcx = g[14];
         const uint64_t FIX = 0x00254DD5ULL;   /* CF PF AF ZF SF TF DF OF NT RF AC ID */
         regs->rflags = (regs->rflags & ~FIX) | (g[17] & FIX);
-        t->sig_mask = (umask << 1) & ~SIG_UNBLOCKABLE;
+        mask = umask;
         /* and the FPU state the handler left at uc_mcontext.fpregs, as on
            Linux: its 512 legacy bytes over the frame's copy (the rest --
            AVX's upper halves -- stays the frame's). MXCSR's reserved bits
@@ -637,12 +1061,12 @@ uint64_t signal_rt_return(void *regs_v) {
         uint8_t ufx[512];
         if (copy_from_user(&fp, (const void *)(uintptr_t)(f->uc + 224), 8) == 0 && fp &&
             fp < SIG_USER_LIMIT && copy_from_user(ufx, (const void *)(uintptr_t)fp, sizeof ufx) == 0) {
-            uint32_t mask = *(uint32_t *)(f->fx + 28);
-            if (!mask) mask = 0xFFBF;
-            uint32_t mxcsr = *(uint32_t *)(ufx + 24) & mask;
+            uint32_t mxm = *(uint32_t *)(f->fx + 28);
+            if (!mxm) mxm = 0xFFBF;
+            uint32_t mxcsr = *(uint32_t *)(ufx + 24) & mxm;
             memcpy(f->fx, ufx, 512);
             *(uint32_t *)(f->fx + 24) = mxcsr;
-            *(uint32_t *)(f->fx + 28) = mask;
+            *(uint32_t *)(f->fx + 28) = mxm;
             extern uint8_t g_fpu_xsave;
             if (g_fpu_xsave) f->fx[512] |= 3;      /* XSTATE_BV: x87, SSE */
         }
@@ -655,41 +1079,6 @@ uint64_t signal_rt_return(void *regs_v) {
     uint64_t rax = f->rax;
     memcpy(thread_fx_user(t), f->fx, FPU_AREA_MAX); /* restored by the syscall exit path */
     kfree(f);
+    signal_set_mask(mask);
     return rax;
-}
-
-void signal_raise_current(int sig) {
-    if (sig <= 0 || sig >= 65) return;
-    Thread *t = sched_current();
-    if (signal_dropped(t, sig)) return;
-    __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
-}
-
-void signal_raise_to(Thread *t, int sig) {
-    if (!t || sig <= 0 || sig >= 65 || t->state == THREAD_STATE_TERMINATED || signal_dropped(t, sig)) return;
-    /* a full barrier: the state is looked at next, and a thread going to
-       sleep outside the big lock looks at sig_pending (kernel/sched.c
-       sched_sleep_ms_intr()) */
-    __atomic_or_fetch(&t->sig_pending, 1ULL << sig, __ATOMIC_SEQ_CST);
-    /* asleep (nanosleep, a futex, a read): the signal ends the wait now */
-    if (signal_wants_wake(t, sig)) sched_unblock(t, -4 /* EINTR */);
-}
-
-/* false: no such thread (or not in tgid, when given). sig 0 only asks. */
-bool signal_raise_thread(uint64_t tid, uint64_t tgid, int sig) {
-    if (sig < 0 || sig >= 65 || tid == 0) return false;
-    extern Thread *sched_get_thread_list(void);
-    bool found = false;
-    uint64_t f = tasks_lock();
-    Thread *start = sched_get_thread_list(), *t = start;
-    if (t) do {
-        if (t->id == tid && t->proc && t->proc->pid != 0) {
-            found = (!tgid || t->proc->pid == tgid) && t->state != THREAD_STATE_TERMINATED;
-            if (found) signal_raise_to(t, sig);
-            break;
-        }
-        t = t->next;
-    } while (t != start);
-    tasks_unlock(f);
-    return found;
 }

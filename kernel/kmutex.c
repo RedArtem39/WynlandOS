@@ -37,7 +37,7 @@ void kmutex_lock(KMutex *m)
         /* long waited for: who holds it, and where both stand, on the log
            (and so on the boot stick) -- a deadlock names itself */
         me->want_mtx = m;
-        waitqueue_wait_locked(&m->wq, timer_get_ms() + 3000, &m->lock);
+        waitqueue_wait_locked_nointr(&m->wq, timer_get_ms() + 3000, &m->lock);
         me->want_mtx = NULL;
         if (!told && timer_get_ms() - t0 >= 3000) { told = true; stuck_mutex(m, me); }
         spin_lock(&m->lock);

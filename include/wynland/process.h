@@ -17,6 +17,8 @@
 #include <wynland/vfs.h>
 #include <wynland/vma.h>
 #include <wynland/kmutex.h>
+#include <wynland/signal.h>
+#include <wynland/spinlock.h>
 
 /* Linux's default soft limit: a desktop shell (Wayland, dmabufs, threads'
    eventfds) with Qt Multimedia (sound streams, their memfds) passes 128 */
@@ -79,7 +81,8 @@ typedef struct Process {
     uint32_t   rgid, sgid;       /* real and saved gid */
     uint32_t   groups[32];       /* supplementary groups (setgroups) */
     uint32_t   ngroups;
-    struct Thread  *main_thread; /* entry thread -- lets callers poll for exit */
+    struct Thread  *main_thread; /* entry thread; NULL once it ended (the others may go on) */
+    struct Thread  *threads;     /* all of them, by proc_next (tasks_lock()) */
     bool       exited;           /* Phase 18: set by thread_exit() itself (see
                                      sched.c) rather than read via main_thread,
                                      since a terminated Thread struct can be
@@ -90,6 +93,9 @@ typedef struct Process {
     /* Phase 22b: signal dispositions are PER-PROCESS (threads share them);
        masks/pending live on Thread. Zeroed by process_create()'s memset. */
     SigAct    *sig_acts;     /* [65]: in the same block as fd_table */
+    Spinlock   siglock;      /* the signals: kernel/signal.c */
+    SigPend   *sig_shared;   /* waiting for the process, any thread's to take; NULL once torn down */
+    uint32_t   sig_queued;   /* real-time ones waiting, its threads' too */
     /* Phase 22c: real VMAs -- every mapped range (ELF segments, stack, mmap
        regions) is registered here so mprotect/munmap/the page fault
        handler's COW path have something to look up. Zeroed by
@@ -180,9 +186,10 @@ typedef struct Process {
                                         on it; LTP's library checks it took) */
     uint8_t    std_closed;           /* bit i: fd i (0-2) closed by the process -- free for the
                                         next open/dup, not the console an unopened 0-2 is */
-    uint64_t   alarm_at_ms;          /* ITIMER_REAL (alarm, setitimer): when SIGALRM is due, 0 off */
-    uint64_t   alarm_every_ms;       /* and then every this often, 0 once */
+    uint64_t   alarm_at_ns;          /* ITIMER_REAL (alarm, setitimer): when SIGALRM is due, 0 off (siglock) */
+    uint64_t   alarm_every_ns;       /* and then every this often, 0 once */
     struct Process *next;
+    struct Process *reap_next;   /* dead, waiting for the reaper (kernel/sched.c) */
 } Process;
 
 /* Sentinel for process_spawn()'s uid parameter: inherit the calling

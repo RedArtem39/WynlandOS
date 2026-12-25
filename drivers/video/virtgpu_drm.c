@@ -1808,7 +1808,7 @@ int64_t drm_read(uint32_t slot, uint64_t ubuf, uint64_t len, bool nonblock)
         for (uint32_t i = 0; i < DRM_MAX_EVENTS; i++) any |= c->events[i].used;
         if (nonblock || !any) return -EAGAIN;
         if (sched_dying()) return -4;   /* -EINTR */
-        waitqueue_wait_ms(&c->ev_wq, timer_get_ms() + 5);
+        waitqueue_wait_ms_nointr(&c->ev_wq, timer_get_ms() + 5, 0, false);
     }
     uint64_t done = 0;
     kmutex_lock(&g_drm_mtx);

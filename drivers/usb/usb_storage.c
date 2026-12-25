@@ -54,9 +54,12 @@ static void put_be32(uint8_t *p, uint32_t v)
 
 static void st_delay_ms(uint32_t ms)
 {
-    uint64_t start = usb_tsc();
-    while (!usb_past(start, (uint64_t)ms * 5000000ULL))
+    extern void usb_relax(uint64_t *last_ns);
+    uint64_t start = usb_tsc(), relaxed = 0;
+    while (!usb_past(start, (uint64_t)ms * 5000000ULL)) {
         __asm__ volatile("pause");
+        usb_relax(&relaxed);
+    }
 }
 
 static bool bot_once(UsbDev *d, const uint8_t *cb, uint8_t cblen,
@@ -171,14 +174,8 @@ static bool storage_lock(uint32_t timeout_ms)
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     uint64_t limit = (uint64_t)timeout_ms * 5000000ULL;
     for (;;) {
-        uint64_t fl;
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
-        if (!g_busy) {
-            g_busy = true;
-            if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
-            return true;
-        }
-        if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
+        /* (atomic: the stick log's thread comes without the big lock) */
+        if (!__atomic_exchange_n(&g_busy, true, __ATOMIC_ACQUIRE)) return true;
         usb_drain();
         if (usb_past(start, limit)) return false;
         __asm__ volatile("pause");
@@ -188,10 +185,7 @@ static bool storage_lock(uint32_t timeout_ms)
 
 static void storage_unlock(void)
 {
-    uint64_t fl;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
-    g_busy = false;
-    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
+    __atomic_store_n(&g_busy, false, __ATOMIC_RELEASE);
 }
 
 int usb_storage_read_bytes(uint64_t off, void *buf, uint32_t len)

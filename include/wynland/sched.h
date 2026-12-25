@@ -5,6 +5,7 @@
 
 #include <wynland/types.h>
 #include <wynland/boot_info.h>
+#include <wynland/signal.h>
 
 
 /* Kernel stack per thread. syscall_dispatcher's frame alone is ~7 KB and
@@ -73,8 +74,11 @@ typedef struct Thread {
                                  as ctid for every pthread and relies on the
                                  kernel to release it if the holder dies). */
     /* ---- Phase 22b: signal state (per-thread; dispositions per-Process) */
-    uint64_t sig_pending;     /* bitmask, bit N = signal N pending */
-    uint64_t sig_mask;        /* blocked-set (9 KILL / 19 STOP unblockable) */
+    SigPend  sig_own;         /* signals waiting for this thread (Process.siglock) */
+    uint64_t sig_mask;        /* the blocked ones: its own to change, in the lock */
+    uint64_t sig_wait;        /* sigwait() is after these */
+    volatile uint32_t sig_todo;   /* one waits that it will act on (kernel/signal.c): read without a lock */
+    struct Thread *proc_next; /* Process.threads (tasks_lock()) */
     void *sig_frame;          /* kernel-side frame copy for SYS_rt_sigreturn (a stack) */
     uint64_t alt_sp, alt_size; /* sigaltstack(): the signal stack (size 0: none) */
     uint64_t sig_saved_mask;  /* rt_sigsuspend(): the mask to go back to ... */
@@ -161,6 +165,7 @@ typedef struct Thread {
     bool     fork_hold;       /* fork(): leave the child for clone() to start */
     bool     started;         /* thread_start() has it: on the list, may be woken */
     void           *fork_child;    /* Process * */
+    void           *pend_ns[3];    /* clone(): the namespaces for the child (kernel/sandbox.c) */
     /* mmap() of a GPU buffer: its frames, a reference on each already
        (kernel/syscall.c gpu_pin()); 0: none, or not there */
     uint64_t        mmap_phys;

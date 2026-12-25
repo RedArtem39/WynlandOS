@@ -302,15 +302,15 @@ static int64_t wait_mask_begin(uint64_t uset, uint64_t size) {
     Thread *t = sched_current();
     t->sig_saved_mask = t->sig_mask;
     t->sig_restore_mask = true;
-    t->sig_mask = (m << 1) & ~((1ULL << 9) | (1ULL << 19));
+    signal_set_mask(m);
     return 1;
 }
 
 static void wait_mask_end(int64_t result) {
     Thread *t = sched_current();
     if (result == -4 || !t->sig_restore_mask) return;
-    t->sig_mask = t->sig_saved_mask;
     t->sig_restore_mask = false;
+    signal_set_mask(t->sig_saved_mask);
 }
 
 /* -EINTR for an interrupted sleep; the remaining time goes to the user's
@@ -591,7 +591,7 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
 }
 
 /* May the caller signal `p`? root, or same uid (the real-uid rule). */
-static bool may_signal(Process *p)
+bool may_signal(Process *p)
 {
     Process *me = sched_current()->proc;
     /* as Linux: our real or effective id is its real or saved one -- so a
@@ -600,47 +600,95 @@ static bool may_signal(Process *p)
            me->ruid == p->ruid || me->ruid == p->suid;
 }
 
-static void signal_process_locked(Process *p, int sig)
+/* what kill() says of its sender */
+static SigInfoK sender_info(int code)
 {
-    uint64_t f = tasks_lock();
-    if (!p->exited) signal_raise_to(p->main_thread, sig);
-    tasks_unlock(f);
+    Process *me = sched_current()->proc;
+    SigInfoK i = { .code = code, .pid = me->pid, .uid = me->ruid };
+    return i;
 }
 
-/* Deliver `sig` to process `p` (its main thread); sig 0 = existence
-   check only. A sleeping target is woken so the signal is seen promptly. */
-static int64_t signal_process(Process *p, int sig)
+/* Deliver `sig` to process `p`; sig 0 = existence check only. */
+static int64_t signal_process(Process *p, int sig, const SigInfoK *i)
 {
     if (p->pid == 0) return -LNX_EPERM;
     if (!may_signal(p)) return -LNX_EPERM;
-    signal_process_locked(p, sig);   /* zombies exist until reaped; sig 0 only asks */
-    return 0;
+    return signal_send(p, sig, i);   /* zombies exist until reaped; sig 0 only asks */
 }
 
 extern uint64_t timer_get_ms(void);
 
-/* ITIMER_REAL: this thread sends the SIGALRMs that are due (10 ms grain) */
-void itimer_thread(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        sched_sleep_ms(10);
-        uint64_t now = timer_get_ms();
-        for (Process *p = process_list_head(); p; p = p->next) {
-            if (!p->alarm_at_ms || p->exited || now < p->alarm_at_ms) continue;
-            p->alarm_at_ms = p->alarm_every_ms ? now + p->alarm_every_ms : 0;
-            signal_process_locked(p, 14 /* SIGALRM */);
-        }
-    }
-}
-
 /* the ITIMER_REAL left as {interval, value} timevals */
 static void itimer_get(Process *p, int64_t out[4])
 {
-    uint64_t now = timer_get_ms();
-    uint64_t left = p->alarm_at_ms > now ? p->alarm_at_ms - now : (p->alarm_at_ms ? 1 : 0);
-    out[0] = (int64_t)(p->alarm_every_ms / 1000); out[1] = (int64_t)(p->alarm_every_ms % 1000) * 1000;
-    out[2] = (int64_t)(left / 1000);              out[3] = (int64_t)(left % 1000) * 1000;
+    uint64_t now = sched_clock_ns(), at = p->alarm_at_ns, every = p->alarm_every_ns;
+    uint64_t left = at > now ? (at - now + 999) / 1000 : at ? 1 : 0;
+    out[0] = (int64_t)(every / 1000000000); out[1] = (int64_t)(every % 1000000000 / 1000);
+    out[2] = (int64_t)(left / 1000000);     out[3] = (int64_t)(left % 1000000);
+}
+
+/* ---- ITIMER_REAL ------------------------------------------------------
+   One thread sends the SIGALRMs, asleep until the next is due; out of the
+   big lock (a process's alarm is under its signal lock). */
+static Spinlock g_itimer_lock = SPINLOCK_INIT("itimer");
+static WaitQueue g_itimer_wq;
+static bool g_itimer_kick;
+
+void itimer_thread(void *arg)
+{
+    (void)arg;
+    bkl_drop();
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&g_itimer_lock);
+        g_itimer_kick = false;
+        spin_unlock_irqrestore(&g_itimer_lock, f);
+
+        uint64_t next = 0, now = sched_clock_ns();
+        for (Process *p = process_list_head(); p; p = p->next) {
+            uint64_t at = __atomic_load_n(&p->alarm_at_ns, __ATOMIC_RELAXED);
+            if (!at || p->exited) continue;
+            if (at <= now) {
+                f = spin_lock_irqsave(&p->siglock);
+                at = p->alarm_at_ns;
+                bool due = at && at <= now;
+                if (due) {
+                    uint64_t every = p->alarm_every_ns;     /* from when it was due: it does not drift */
+                    p->alarm_at_ns = at = every ? at + every * ((now - at) / every + 1) : 0;
+                }
+                spin_unlock_irqrestore(&p->siglock, f);
+                if (due) {
+                    f = tasks_lock();
+                    signal_send_locked(p, 14 /* SIGALRM */, NULL);
+                    tasks_unlock(f);
+                }
+            }
+            if (at && (!next || at < next)) next = at;
+        }
+
+        uint64_t until = SCHED_NO_DEADLINE;
+        if (next) {
+            now = sched_clock_ns();
+            until = timer_get_ms() + (next > now ? (next - now + 999999) / 1000000 : 0);
+        }
+        f = spin_lock_irqsave(&g_itimer_lock);
+        if (g_itimer_kick) spin_unlock_irqrestore(&g_itimer_lock, f);
+        else waitqueue_wait_locked(&g_itimer_wq, until, &g_itimer_lock);
+        if (f & 0x200) __asm__ volatile("sti");
+    }
+}
+
+static void itimer_set(Process *p, uint64_t in_ns, uint64_t every_ns, int64_t was[4])
+{
+    uint64_t now = sched_clock_ns(), f = spin_lock_irqsave(&p->siglock);
+    itimer_get(p, was);
+    p->alarm_every_ns = every_ns;
+    p->alarm_at_ns = in_ns ? now + in_ns : 0;
+    spin_unlock_irqrestore(&p->siglock, f);
+    if (!in_ns) return;
+    f = spin_lock_irqsave(&g_itimer_lock);
+    g_itimer_kick = true;
+    spin_unlock_irqrestore(&g_itimer_lock, f);
+    waitqueue_wake_all(&g_itimer_wq);
 }
 
 /* Unmap one user page and drop what the mapping owned: a private frame is
@@ -924,6 +972,13 @@ static void stat_fill_owner(struct linux_stat *st, const VfsStat *vst) {
     st->st_ctime_sec = vst->ctime;
 }
 
+/* an open file's size now (its own copy is as old as its last write) */
+static int64_t file_size_now(VfsFile *f) {
+    VfsStat now;
+    if (vfs_fstat(f, &now) && !now.is_dir) f->node.size = now.size;
+    return (int64_t)f->node.size;
+}
+
 /* Helper: fill a linux_stat structure from a VFS file descriptor */
 static void fill_stat_from_fd(struct linux_stat *st, VfsFile *file) {
     memset(st, 0, sizeof(*st));
@@ -948,6 +1003,19 @@ static void fill_stat_from_fd(struct linux_stat *st, VfsFile *file) {
         st->st_uid = file->node.uid;
         st->st_gid = file->node.gid;
         st->st_mtime_sec = st->st_ctime_sec = st->st_atime_sec = file->node.mtime;
+    }
+    /* as the inode is now: another program may have written to the file, or
+       this one through another fd (SQLite took an old size for the truth) */
+    VfsStat now;
+    if (vfs_fstat(file, &now)) {
+        st->st_mode = (now.is_dir ? S_IFDIR : S_IFREG) | now.mode;
+        st->st_size = (int64_t)now.size;
+        st->st_nlink = now.nlink;
+        st->st_uid = now.uid;
+        st->st_gid = now.gid;
+        st->st_atime_sec = now.atime;
+        st->st_mtime_sec = now.mtime;
+        st->st_ctime_sec = now.ctime;
     }
     st->st_blocks = (st->st_size + 511) / 512;
 
@@ -1241,8 +1309,7 @@ static uint64_t sigfd_mask(const VfsFile *f) {
     return (uint64_t)f->current_cluster | ((uint64_t)f->current_cluster_offset << 32);
 }
 static uint64_t sigfd_pending(const VfsFile *f) {
-    Thread *t = sched_current();
-    return t ? (t->sig_pending & sigfd_mask(f)) : 0;
+    return signal_pending(sigfd_mask(f));
 }
 
 /* poll() on an epoll fd: readable when one of its watches is ready (the
@@ -1811,6 +1878,11 @@ static int64_t open_tty_path(const char *path, int linux_flags, VfsFile **fd_tab
         return 1;   /* no PTY: the console device, as before */
     }
     return 1;
+}
+
+static bool path_begins(const char *path, const char *with) {
+    while (*with) if (*path++ != *with++) return false;
+    return true;
 }
 
 /* Why creating `path` failed: its directory is missing (-ENOENT), not a
@@ -2406,7 +2478,7 @@ static int64_t plock_fcntl(VfsFile *f, int cmd, uint64_t arg) {
         return 0;
     }
     if (fk.l_type < 0 || fk.l_type > 2) return -22;
-    int64_t base = fk.l_whence == 0 ? 0 : fk.l_whence == 1 ? (int64_t)f->offset : fk.l_whence == 2 ? (int64_t)f->node.size : -1;
+    int64_t base = fk.l_whence == 0 ? 0 : fk.l_whence == 1 ? (int64_t)f->offset : fk.l_whence == 2 ? file_size_now(f) : -1;
     if (base < 0) return -22;
     int64_t s = base + fk.l_start, e = fk.l_len == 0 ? PL_EOF : s + fk.l_len;
     if (fk.l_len < 0) { e = s; s += fk.l_len; }
@@ -3727,6 +3799,12 @@ static void lockfree_init(void)
         281,  /*   sockets (epoll_fast()); anything else takes the big lock there */
         286,  /* timerfd_settime, timerfd_gettime */
         287,
+        13, 14, 15,      /* signals, their own lock (kernel/signal.c): rt_sigaction, rt_sigprocmask, rt_sigreturn */
+        34, 127, 128, 130,   /*   pause, rt_sigpending, rt_sigtimedwait, rt_sigsuspend */
+        129, 297,        /*   rt_sigqueueinfo, rt_tgsigqueueinfo */
+        131,             /*   sigaltstack */
+        62, 200, 234,    /*   kill, tkill, tgkill */
+        36, 37, 38,      /*   getitimer, alarm, setitimer */
     };
     for (uint32_t i = 0; i < sizeof(nrs) / sizeof(nrs[0]); i++) g_lockfree[nrs[i]] = true;
 }
@@ -3881,7 +3959,8 @@ static __attribute__((noinline)) uint64_t do_select(uint64_t num, uint64_t a1, u
 
 static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, SyscallRegs *regs) {
     g_last_syscall = num;
-    sched_current()->last_syscall = num;
+    /* the one the program made, not a part of it: a restart makes it again */
+    if (sched_current()->in_syscall <= 1) sched_current()->last_syscall = num;
     /* Per-process fd namespace -- shadows the identifiers every case below
        already uses, so this is the only change needed to make fd_table/
        fd_flags/fd_oflags per-process instead of one shared global table. */
@@ -3934,24 +4013,26 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* one struct signalfd_siginfo (128 bytes) per signal taken */
                 if (a3 < 128) return (uint64_t)-22;
                 const uint64_t smask = sigfd_mask(fd_file(fd_table, a1));   /* not the file: it may be closed meanwhile */
-                Thread *me = sched_current();
-                uint64_t deadline = SCHED_NO_DEADLINE;
                 for (;;) {
-                    uint64_t pend = me->sig_pending & smask;
-                    if (pend) {
-                        int sig = 1;
-                        while (!(pend & (1ULL << sig))) sig++;
-                        __atomic_and_fetch(&me->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
-                        uint8_t si[128];
-                        memset(si, 0, sizeof(si));
-                        *(uint32_t *)si = (uint32_t)sig;              /* ssi_signo */
-                        if (copy_to_user((void *)a2, si, 128) != 0) return (uint64_t)-14;
-                        return 128;
+                    uint64_t seq = waitqueue_seq(), done = 0;
+                    SigInfoK in;
+                    int sig;
+                    while (done + 128 <= a3 && (sig = signal_take(smask, &in)) != 0) {
+                        int32_t si[32], ss[32];
+                        signal_fill_info(si, sig, &in);
+                        memset(ss, 0, sizeof ss);
+                        ss[0] = sig;                                  /* ssi_signo */
+                        ss[2] = si[2];                                /* ssi_code */
+                        ss[3] = si[4]; ss[4] = si[5];                 /* ssi_pid, ssi_uid */
+                        if (sig == 17) ss[10] = si[6];                /* ssi_status */
+                        else { ss[11] = si[6]; memcpy(&ss[12], &si[6], 8); }   /* ssi_int, ssi_ptr */
+                        if (copy_to_user((void *)(a2 + done), ss, 128) != 0) return done ? done : (uint64_t)-14;
+                        done += 128;
                     }
+                    if (done) return done;
                     if (fd_oflags[a1] & LINUX_O_NONBLOCK) return (uint64_t)-11;   /* -EAGAIN */
                     if (sched_dying() || sleep_interrupted()) return (uint64_t)-LNX_EINTR;
-                    (void)deadline;
-                    waitqueue_wait_ms(&g_poll_any_wq, timer_get_ms() + 50);
+                    waitqueue_wait_ms_seq(&g_poll_any_wq, timer_get_ms() + 50, seq);
                 }
             }
             if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == PROCNS_FD) {
@@ -4203,14 +4284,18 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (!vfs_may_access(path_kbuf, ((vfs_flags & 0x01) ? 4u : 0u) |
                                                ((vfs_flags & 0x1A) ? 2u : 0u)))
                     return (uint64_t)-13; /* -EACCES */
-                VfsStat pre;
-                bool existed = (vfs_flags & 0x04) && vfs_stat(path_kbuf, &pre);
+                if ((linux_flags & 0300) == 0300) vfs_flags |= VFS_O_EXCL;
                 VfsFile *file = vfs_open_flags(path_kbuf, vfs_flags);
-                if (file && (vfs_flags & 0x04) && !existed) {
-                    uint32_t m = ((uint32_t)a3 & 07777) & ~proc_umask(proc);
-                    vfs_fchmod_new(file, m);
+                const bool created = file && (file->flags & VFS_F_CREATED);
+                if (created) {
+                    file->flags &= ~VFS_F_CREATED;
+                    vfs_fchmod_new(file, ((uint32_t)a3 & 07777) & ~proc_umask(proc));
                 }
-                if (!file) return (uint64_t)((vfs_flags & 0x04) ? create_errno(path_kbuf) : -2);
+                if (!file) {
+                    VfsStat there;             /* somebody was quicker: -EEXIST */
+                    if ((vfs_flags & VFS_O_EXCL) && vfs_lstat(path_kbuf, &there)) return (uint64_t)-17;
+                    return (uint64_t)((vfs_flags & 0x04) ? create_errno(path_kbuf) : -2);
+                }
 
                 /* Real permission enforcement backed by the ext2 inode's
                    own owner + mode bits: owner, group (the process's
@@ -4221,7 +4306,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                                   0x08 /* VFS_O_APPEND */))) {
                     uint32_t puid = sched_current()->proc->uid;
                     /* a file this very call created may be written whatever its mode */
-                    if (puid != 0 && !((vfs_flags & 0x04) && !existed)) {
+                    if (puid != 0 && !created) {
                         uint32_t want = 0;
                         if (vfs_flags & 0x01) want |= 04;
                         if (vfs_flags & (0x02 | 0x10 | 0x08)) want |= 02;
@@ -4359,7 +4444,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    not): programs check lseek(fd, off, SEEK_SET) == off */
                 VfsFile *f = fd_file(fd_table, a1);
                 pos_load(f);
-                int64_t size = (int64_t)f->node.size, cur = (int64_t)f->offset, off = (int64_t)a2, pos;
+                int64_t size = a3 >= 2 ? file_size_now(f) : 0, cur = (int64_t)f->offset, off = (int64_t)a2, pos;
                 switch (a3) {
                     case 0: pos = off; break;                       /* SEEK_SET */
                     case 1: pos = cur + off; break;                 /* SEEK_CUR */
@@ -4897,8 +4982,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (!vfs_lstat(path, &ust)) return (uint64_t)-2;         /* -ENOENT */
                 if (ust.is_dir && !want_dir) return (uint64_t)-21;      /* -EISDIR */
                 if (!ust.is_dir && want_dir) return (uint64_t)-20;      /* -ENOTDIR */
-                if (vfs_delete(path)) return 0;
-                return ust.is_dir ? (uint64_t)-39 : (uint64_t)-13;       /* -ENOTEMPTY / -EACCES */
+                return (uint64_t)(int64_t)vfs_delete(path);
             }
 
         case 82:  // SYS_rename(old, new)
@@ -4912,46 +4996,15 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (pe < 0) return (uint64_t)pe;
                 pe = user_path_at(num == 82 ? AT_FDCWD_ : (int)a3, un, np);
                 if (pe < 0) return (uint64_t)pe;
-                VfsStat rst, nst;
+                VfsStat rst;
                 /* (flags is an unsigned int: the register's upper half is not the
-                   caller's -- all 64 bits were checked, and an EINVAL here may
-                   have looped a program that renames to save) */
-                const uint64_t rflags = (num == 316) ? (a5 & 0xFFFFFFFFull) : 0;
-                if ((rflags & 2) && (rflags & 1)) return (uint64_t)-22;   /* EXCHANGE with NOREPLACE: -EINVAL */
-                if (rflags & ~(uint64_t)7) return (uint64_t)-22;
+                   caller's) NOREPLACE 1, EXCHANGE 2; WHITEOUT 4 as a plain rename */
+                const uint32_t rflags = (num == 316) ? (uint32_t)a5 : 0;
+                if ((rflags & 3) == 3 || (rflags & ~7u)) return (uint64_t)-22;   /* -EINVAL */
+                strip_trailing_slashes(op);
                 if (!vfs_lstat(op, &rst)) return (uint64_t)-2;
-                if (str_compare(op, np) == 0) return 0;
-                /* RENAME_EXCHANGE: the two swap places -- it was taken for a
-                   plain rename, which deleted the other one (Claude Code's
-                   "task output swap refused (tasks dir moved or linked)").
-                   Through a third name: not atomic, but both stay. */
-                if (rflags & 2) {
-                    if (!vfs_lstat(np, &nst)) return (uint64_t)-2;
-                    char tp[MAX_PATH];
-                    int tl = 0;
-                    while (np[tl] && tl < MAX_PATH - 16) { tp[tl] = np[tl]; tl++; }
-                    const char *suf = ".~xchg";
-                    for (int i = 0; suf[i]; i++) tp[tl++] = suf[i];
-                    tp[tl] = 0;
-                    VfsStat tst;
-                    for (char c = 'a'; vfs_lstat(tp, &tst); c++) {
-                        if (c > 'z') return (uint64_t)-17;
-                        tp[tl - 1] = c;
-                    }
-                    if (!vfs_rename(np, tp)) return (uint64_t)-13;
-                    if (!vfs_rename(op, np)) { vfs_rename(tp, np); return (uint64_t)-13; }
-                    if (!vfs_rename(tp, op)) return (uint64_t)-13;
-                    return 0;
-                }
-                if (vfs_lstat(np, &nst)) {
-                    if (nst.first_cluster == rst.first_cluster) return 0;  /* hard links of one file */
-                    if (nst.is_dir && !rst.is_dir) return (uint64_t)-21;   /* -EISDIR */
-                    if (!nst.is_dir && rst.is_dir) return (uint64_t)-20;   /* -ENOTDIR */
-                    /* POSIX: the target is replaced */
-                    if (num == 316 && (a5 & 1)) return (uint64_t)-17;   /* RENAME_NOREPLACE */
-                    if (!vfs_delete(np)) return (uint64_t)-13;
-                }
-                return vfs_rename(op, np) ? 0 : (uint64_t)-13;
+                if (rst.is_dir) strip_trailing_slashes(np);
+                return (uint64_t)(int64_t)vfs_rename(op, np, rflags & 3);
             }
 
         case 258: // SYS_mkdirat(dirfd, path, mode)
@@ -5335,7 +5388,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (vfork_mode && cp) {
                     extern uint64_t timer_get_ms(void);
                     while (!cp->vfork_released)
-                        waitqueue_wait_ms(&cp->vfork_wq, timer_get_ms() + 20);
+                        waitqueue_wait_ms_nointr(&cp->vfork_wq, timer_get_ms() + 20, 0, false);
                 }
                 return cpid;
             }
@@ -5482,7 +5535,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 child->vfork_shared = share_mm;
                 child->vfork_released = !share_mm;
                 /* signal dispositions are inherited across fork() */
-                memcpy(child->sig_acts, parent->sig_acts, 65 * sizeof(SigAct));
+                signal_copy_acts(child, parent);
                 /* seccomp, capabilities, chroot, namespaces (kernel/sandbox.c) */
                 sandbox_fork(child, parent);
                 sched_current()->fork_child = child;
@@ -6886,7 +6939,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     uint64_t gp = pid_from_ns((uint64_t)pid, proc);
                     Process *p = gp ? process_find_by_pid(gp) : NULL;
                     if (!p || p->reaped) return (uint64_t)-LNX_ESRCH;
-                    return (uint64_t)signal_process(p, sig);
+                    SigInfoK si = sender_info(0 /* SI_USER */);
+                    return (uint64_t)signal_process(p, sig, &si);
                 }
                 /* groups (0: ours, < -1: -pid) and -1 (everyone we may
                    signal except init-ish pid 0/1 and ourselves) -- of what
@@ -6902,7 +6956,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         continue;
                     }
                     any = true;
-                    if (signal_process(p, sig) == 0) perm = true;
+                    SigInfoK si = sender_info(0 /* SI_USER */);
+                    if (signal_process(p, sig, &si) == 0) perm = true;
                 }
                 if (!any) return (uint64_t)-LNX_ESRCH;
                 return perm ? 0 : (uint64_t)-LNX_EPERM;
@@ -7086,7 +7141,16 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     }
                     return used;
                 }
-                return (uint64_t)vfs_getdents(fd_file(fd_table, (uint64_t)fd), (void *)a2, (uint32_t)a3);
+                /* into a buffer of ours first: a page of the caller's may have
+                   to be fetched, and that waits for locks not to be waited for
+                   with the filesystem's held */
+                uint32_t cap = a3 < 32768 ? (uint32_t)a3 : 32768;
+                uint8_t *out = (uint8_t *)kmalloc(cap ? cap : 1);
+                if (!out) return (uint64_t)-12;
+                int64_t got = vfs_getdents(fd_file(fd_table, (uint64_t)fd), out, cap);
+                if (got > 0 && copy_to_user((void *)a2, out, (uint64_t)got) != 0) got = -14;
+                kfree(out);
+                return (uint64_t)got;
             }
 
         case 257: // SYS_openat (Linux standard) — open relative to dirfd
@@ -7309,14 +7373,19 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (vfs_flags & (0x02 | 0x10 | 0x08)) want |= 2;
                     if (!vfs_may_access(path, want)) return (uint64_t)-13; /* -EACCES */
                 }
-                VfsStat pre;
-                bool existed = (vfs_flags & 0x04) && vfs_stat(path, &pre);
+                if ((linux_flags & 0300) == 0300) vfs_flags |= VFS_O_EXCL;
                 VfsFile *file = vfs_open_flags(path, vfs_flags);
-                if (file && (vfs_flags & 0x04) && !existed) {
-                    uint32_t m = ((uint32_t)a4 & 07777) & ~proc_umask(proc);
-                    vfs_fchmod_new(file, m);
+                const bool created = file && (file->flags & VFS_F_CREATED);
+                if (created) {
+                    file->flags &= ~VFS_F_CREATED;
+                    vfs_fchmod_new(file, ((uint32_t)a4 & 07777) & ~proc_umask(proc));
                 }
-                if (!file) return (uint64_t)((vfs_flags & 0x04) ? create_errno(path) : -2);
+                if (!file) {
+                    VfsStat there;             /* somebody was quicker: -EEXIST */
+                    if ((vfs_flags & VFS_O_EXCL) && vfs_lstat(path, &there)) return (uint64_t)-17;
+                    return (uint64_t)((vfs_flags & 0x04) ? create_errno(path) : -2);
+                }
+                (void)created;
                 fd = fd_claim(fd_table, fd);   /* (opening may have slept: the number re-checked) */
                 if (fd < 0) { vfs_close(file); return (uint64_t)-24; }   /* -EMFILE */
                 fd_table[fd] = file;
@@ -7449,22 +7518,35 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 tid = pid_from_ns(tid, proc);
                 if (tgid) tgid = pid_from_ns(tgid, proc);
                 if (!tid || (num == 234 && !tgid)) return (uint64_t)-3; /* -ESRCH */
-                {
-                    Process *tp = NULL;               /* whose thread: may we? (any user could end root's) */
-                    uint64_t tf = tasks_lock();
-                    Thread *t0 = sched_get_thread_list(), *tt = t0;
-                    if (tt) do {
-                        if (tt->id == tid) { tp = tt->proc; break; }
-                        tt = tt->next;
-                    } while (tt != t0);
-                    bool ok = !tp || tp == proc || may_signal(tp);
-                    tasks_unlock(tf);
-                    if (!ok) return (uint64_t)-1;     /* -EPERM */
-                }
-                if (!signal_raise_thread(tid, tgid, sig)) {
-                    return (uint64_t)-3; /* -ESRCH */
-                }
-                return 0;
+                SigInfoK si = sender_info(-6 /* SI_TKILL */);
+                return (uint64_t)(int64_t)signal_send_thread(tid, tgid, sig, &si);
+            }
+
+        case 129: // SYS_rt_sigqueueinfo(pid, sig, siginfo)
+        case 297: // SYS_rt_tgsigqueueinfo(tgid, tid, sig, siginfo)
+            {
+                int32_t u[32];
+                int sig = (int)(num == 129 ? a2 : a3);
+                if (copy_from_user(u, (const void *)(num == 129 ? a3 : a4), sizeof u) != 0) return (uint64_t)-14;
+                if (sig < 0 || sig > 64) return (uint64_t)-22;
+                uint64_t gp = pid_from_ns(a1, proc);
+                Process *p = gp ? process_find_by_pid(gp) : NULL;
+                if (!p || p->reaped) return (uint64_t)-LNX_ESRCH;
+                /* only the kernel's own signals say they are (Linux) */
+                if ((u[2] >= 0 || u[2] == -6) && p != proc) return (uint64_t)-LNX_EPERM;
+                SigInfoK si = sender_info(u[2]);
+                memcpy(&si.value, &u[6], 8);
+                if (num == 129) return (uint64_t)signal_process(p, sig, &si);
+                uint64_t tid = pid_from_ns(a2, proc);
+                if (!tid) return (uint64_t)-LNX_ESRCH;
+                return (uint64_t)(int64_t)signal_send_thread(tid, gp, sig, &si);
+            }
+
+        case 127: // SYS_rt_sigpending(set, sigsetsize)
+            {
+                uint64_t s = signal_pending(sched_current()->sig_mask);
+                if (a2 > 8) return (uint64_t)-22;
+                return copy_to_user((void *)a1, &s, a2) != 0 ? (uint64_t)-14 : 0;
             }
 
         case 204: // SYS_sched_getaffinity(pid, size, mask): every core
@@ -7585,6 +7667,25 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 324: // SYS_membarrier -- not implemented: callers (liburcu, runtimes) fall back to their own fences
             return (uint64_t)-38; /* -ENOSYS */
+
+        case 76: // SYS_truncate(path, length)
+            {
+                char tp[MAX_PATH] = { 0 };
+                int64_t pe = user_path_at(AT_FDCWD_, a1, tp);
+                if (pe < 0) return (uint64_t)pe;
+                if ((int64_t)a2 < 0) return (uint64_t)-22;
+                if (a2 > VFS_MAX_FILE) return (uint64_t)-27;                  /* -EFBIG */
+                VfsStat ts;
+                if (!vfs_stat(tp, &ts)) return (uint64_t)-2;
+                if (ts.is_dir) return (uint64_t)-21;                          /* -EISDIR */
+                if (path_begins(tp, "/dev/") && !path_begins(tp, "/dev/shm/")) return (uint64_t)-22;
+                if (!vfs_may_access(tp, 2)) return (uint64_t)-13;             /* -EACCES */
+                VfsFile *tf = vfs_open_flags(tp, VFS_O_WRITE);
+                if (!tf) return (uint64_t)-13;
+                int tr = vfs_ftruncate(tf, a2);
+                vfs_close(tf);
+                return tr == 0 ? 0 : tr == -1 ? (uint64_t)-22 : (uint64_t)(int64_t)tr;
+            }
 
         case 77: // SYS_ftruncate(fd, length)
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
@@ -7770,9 +7871,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 37: // SYS_alarm(seconds): the seconds left of the one before
             {
                 int64_t was[4];
-                itimer_get(proc, was);
-                proc->alarm_every_ms = 0;
-                proc->alarm_at_ms = a1 ? timer_get_ms() + (uint64_t)(uint32_t)a1 * 1000 : 0;
+                itimer_set(proc, (uint64_t)(uint32_t)a1 * 1000000000, 0, was);
                 return (uint64_t)(was[2] + (was[3] ? 1 : 0));
             }
 
@@ -7790,9 +7889,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (nv[1] < 0 || nv[1] >= 1000000 || nv[3] < 0 || nv[3] >= 1000000 || nv[0] < 0 || nv[2] < 0)
                         return (uint64_t)-22;
                     if (a1 == 0) {
-                        uint64_t val = (uint64_t)nv[2] * 1000 + ((uint64_t)nv[3] + 999) / 1000;
-                        proc->alarm_every_ms = (uint64_t)nv[0] * 1000 + ((uint64_t)nv[1] + 999) / 1000;
-                        proc->alarm_at_ms = val ? timer_get_ms() + val : 0;
+                        const int64_t top = 9000000000ll;      /* 285 years, in ns, fit */
+                        if (nv[0] > top) nv[0] = top;
+                        if (nv[2] > top) nv[2] = top;
+                        itimer_set(proc, (uint64_t)nv[2] * 1000000000 + (uint64_t)nv[3] * 1000,
+                                   (uint64_t)nv[0] * 1000000000 + (uint64_t)nv[1] * 1000, cur);
                     }
                 }
                 if (outp && copy_to_user((void *)outp, cur, sizeof(cur)) != 0) return (uint64_t)-14;
@@ -7961,7 +8062,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (a3 != 8) return (uint64_t)-22;
                 uint64_t umask;
                 if (copy_from_user(&umask, (const void *)a2, 8) != 0) return (uint64_t)-14;
-                uint64_t kmask = (umask << 1) & ~((1ULL << 9) | (1ULL << 19));   /* KILL and STOP: never */
+                uint64_t kmask = umask & ~(SIGBIT(9) | SIGBIT(19));   /* KILL and STOP: never */
+                g_signalfd_used = true;
                 VfsFile *f;
                 int fd;
                 if ((int64_t)(int32_t)a1 != -1) {
@@ -9186,14 +9288,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    It was missing: glibc's sigwait() failed at once, and VLC,
                    whose main thread sigwait()s for SIGINT/SIGTERM, took that
                    for being told to quit -- its windows closed as they
-                   opened. A process's signals are its main thread's
-                   (signal_process()), taken from there by any thread. */
+                   opened. */
                 uint64_t m;
                 if (a4 != 8) return (uint64_t)-22;
                 if (copy_from_user(&m, (const void *)a1, 8) != 0) return (uint64_t)-14;
-                uint64_t want = (m << 1) & ~((1ULL << 9) | (1ULL << 19));
-                Thread *st = sched_current();
-                uint64_t deadline = ~0ULL;
+                uint64_t deadline = SCHED_NO_DEADLINE;
                 bool once = false;
                 if (a3) {
                     int64_t ts[2];
@@ -9202,35 +9301,20 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (ts[0] == 0 && ts[1] == 0) once = true;
                     else deadline = timer_get_ms() + (uint64_t)ts[0] * 1000 + ((uint64_t)ts[1] + 999999) / 1000000;
                 }
-                for (;;) {
-                    Thread *from = st;
-                    uint64_t pend = __atomic_load_n(&st->sig_pending, __ATOMIC_SEQ_CST) & want;
-                    /* (the main thread's too -- it may exit while we sleep) */
-                    uint64_t tf = tasks_lock();
-                    Thread *mt = proc->main_thread;
-                    if (!pend && mt && mt != st && mt->state != THREAD_STATE_TERMINATED) {
-                        pend = __atomic_load_n(&mt->sig_pending, __ATOMIC_SEQ_CST) & want;
-                        from = mt;
-                    }
-                    int sig = pend ? __builtin_ctzll(pend) : 0;
-                    if (pend) __atomic_and_fetch(&from->sig_pending, ~(1ULL << sig), __ATOMIC_SEQ_CST);
-                    tasks_unlock(tf);
-                    if (pend) {
-                        if (a2) {
-                            int32_t si[32];
-                            memset(si, 0, sizeof si);
-                            si[0] = sig;                      /* si_signo; si_code 0: SI_USER */
-                            if (copy_to_user((void *)a2, si, sizeof si) != 0) return (uint64_t)-14;
-                        }
-                        return (uint64_t)sig;
-                    }
-                    uint64_t now = timer_get_ms();
-                    if (once || now >= deadline) return (uint64_t)-11;   /* -EAGAIN */
-                    if (sleep_interrupted() || sched_dying()) return (uint64_t)-4;
-                    /* (a blocked signal wakes no one: looked at again in slices) */
-                    waitqueue_wait_ms(&proc->child_wq, deadline - now < 50 ? deadline : now + 50);
+                SigInfoK in;
+                int sig = signal_timedwait(m, &in, once, deadline);
+                if (sig > 0 && a2) {
+                    int32_t si[32];
+                    signal_fill_info(si, sig, &in);
+                    if (copy_to_user((void *)a2, si, sizeof si) != 0) return (uint64_t)-14;
                 }
+                return (uint64_t)(int64_t)sig;
             }
+
+        case 34: // SYS_pause(): until a signal
+            while (!sleep_interrupted() && !sched_dying())
+                waitqueue_wait_ms(&proc->child_wq, SCHED_NO_DEADLINE);
+            return (uint64_t)-4; /* -EINTR */
 
         case 130: // SYS_rt_sigsuspend(mask, sigsetsize): wait for a signal with mask in place
             {
@@ -9240,12 +9324,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 Thread *st = sched_current();
                 st->sig_saved_mask = st->sig_mask;
                 st->sig_restore_mask = true;      /* signal_deliver_check() puts it back */
-                st->sig_mask = (m << 1) & ~((1ULL << 9) | (1ULL << 19));
-                /* a child's death wakes child_wq; signal_process() unblocks
-                   us for anything else; the slices cover a raise that
-                   neither path sees */
+                signal_set_mask(m);
                 while (!sleep_interrupted() && !sched_dying())
-                    waitqueue_wait_ms(&proc->child_wq, timer_get_ms() + 100);
+                    waitqueue_wait_ms(&proc->child_wq, SCHED_NO_DEADLINE);
                 return (uint64_t)-4; /* -EINTR */
             }
 

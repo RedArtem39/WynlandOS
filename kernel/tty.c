@@ -90,8 +90,7 @@ static void wake(Pty *p) {
 
 /* a deliverable signal is waiting: a blocked read/write ends with -EINTR */
 static bool interrupted(void) {
-    Thread *t = sched_current();
-    return sched_dying() || (t && (t->sig_pending & ~t->sig_mask));
+    return sched_dying() || signal_actionable(sched_current());
 }
 
 int pty_alloc(void) {
@@ -126,7 +125,7 @@ static void signal_pgrp(uint64_t pgrp, int sig) {
     if (!pgrp) return;
     uint64_t f = tasks_lock();
     for (Process *q = process_list_head(); q; q = q->next)
-        if (q->pgid == pgrp && !q->exited && q->pid != 0) signal_raise_to(q->main_thread, sig);
+        if (q->pgid == pgrp && !q->exited && q->pid != 0) signal_send_locked(q, sig, NULL);
     tasks_unlock(f);
 }
 

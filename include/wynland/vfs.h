@@ -20,10 +20,12 @@
 #define VFS_O_CREATE  0x04
 #define VFS_O_APPEND  0x08
 #define VFS_O_TRUNC   0x10
+#define VFS_O_EXCL    0x20   /* with CREATE: only a file made now */
 /* set by vfs_open_flags(): the file's inode is pinned while this VfsFile
    (and every copy kfile_get() made of it) is open, so an unlinked file
    stays readable and writable through its fds, as on Linux */
 #define VFS_F_PINNED  0x80000000u
+#define VFS_F_CREATED 0x02000000u  /* vfs_open_flags() made the file (for its caller, who clears it) */
 #define VFS_F_REUSE   0x01000000u  /* a UDP socket: SO_REUSEADDR (its port may be shared) */
 #define VFS_F_ROMNT   0x40000000u  /* opened on a read-only mount: no changes through it */
 #define VFS_F_NBFLIGHT 0x20000000u /* an SCM_RIGHTS copy whose sender had O_NONBLOCK (cleared once installed) */
@@ -132,8 +134,9 @@ int  vfs_getdents(VfsFile *file, void *dirp, uint32_t count); /* linux_dirent64 
 
 /* File management */
 bool vfs_create(const char *path);
-bool vfs_delete(const char *path);
-bool vfs_rename(const char *oldpath, const char *newpath);
+int vfs_delete(const char *path);        /* 0 or -errno */
+int vfs_rename(const char *oldpath, const char *newpath, uint32_t flags);   /* 0 or -errno; flags: renameat2()'s */
+bool vfs_fstat(const VfsFile *file, VfsStat *out);
 bool vfs_stat(const char *path, VfsStat *out);
 /* the last component not followed (lstat): is_link tells a symlink */
 bool vfs_lstat(const char *path, VfsStat *out);

@@ -405,7 +405,7 @@ int64_t timerfd_read(int idx, uint64_t *count, bool nonblock) {
             break;
         }
         if (nonblock) { ret = -EAGAIN; break; }
-        if (sched_dying()) { ret = -4; break; }   /* -EINTR: dying */
+        if (sched_dying() || signal_actionable(sched_current())) { ret = -4; break; }   /* -EINTR */
         /* next_ms 0 == SCHED_NO_DEADLINE: sleep until a settime() wakes us
            (on the queue before the lock goes: none is missed) */
         waitqueue_wait_locked(&t->wq, t->next_ms, &g_timer_lock);

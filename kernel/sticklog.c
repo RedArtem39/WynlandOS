@@ -90,6 +90,9 @@ static void sticklog_thread(void *arg)
     g_sl_cap = (uint64_t)(count - 1) * 512;
     g_sl_area = (uint64_t)start * 512;
     sl_say("the log goes to the stick, LBA ", start);
+    extern bool bkl_drop(void);
+    bkl_drop();                  /* nothing of the big lock's from here on */
+    __asm__ volatile("sti");
     for (;;) {
         sl_flush();
         sched_sleep_ms(1000);

@@ -171,7 +171,7 @@ static void mtx_wait(WaitQueue *wq, uint64_t until, uint64_t seq)
        after it instead -- an engine's end in between is then caught by
        `until`, a few ms at most at every caller. */
     if (d) seq = waitqueue_seq();
-    waitqueue_wait_ms_seq(wq, until, seq);
+    waitqueue_wait_ms_nointr(wq, until, seq, true);
     mtx_take(d);
 }
 
