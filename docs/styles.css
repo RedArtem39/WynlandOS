@@ -122,9 +122,10 @@ h3, .title-l { font-size: 22px; line-height: 28px; font-weight: 650; margin: 0 0
 .chip { display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px 0 4px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--md-on-primary-container) 14%, transparent); font-size: 14px; font-weight: 600; margin-bottom: 22px; }
 .loader { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; background: var(--md-on-primary-container); flex: none; }
 .loader i { width: 24px; height: 24px; background: var(--md-primary-container); display: block; }
-.mascot { position: relative; justify-self: center; width: min(100%, 440px); aspect-ratio: 1; cursor: pointer; z-index: 1; background: var(--md-tertiary-container); }
-.mascot img { width: 100%; height: 100%; object-fit: contain; transform: scale(.88) translateY(3%); transition: transform var(--spatial-slow-dur) var(--spatial-slow); }
-@media (hover: hover) { .mascot:hover img { transform: scale(.94) translateY(2%); } }
+.mascot { position: relative; justify-self: center; width: min(100%, 440px); aspect-ratio: 1; cursor: pointer; z-index: 1; background: var(--md-tertiary-container); display: grid; place-items: center; }
+/* 64x64 pixel art. --px is one art pixel; site.js makes it a whole number of screen pixels. No transforms here: they would blur it.
+   The cat sits low in its square, so it is lifted by whole art pixels. */
+.mascot img { --px: 5px; position: relative; top: calc(var(--px) * -7); width: calc(var(--px) * 64); height: calc(var(--px) * 64); max-width: none; image-rendering: pixelated; }
 .deco { position: absolute; z-index: -1; pointer-events: none; animation: turn 40s linear infinite; }
 .deco.a { width: 96px; height: 96px; left: 52%; top: 9%; background: var(--md-secondary-container); }
 .deco.b { width: 132px; height: 132px; right: 5%; bottom: 7%; background: var(--md-tertiary-container); animation-duration: 60s; animation-direction: reverse; }
@@ -256,6 +257,7 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .hero, .pagehero { grid-template-columns: minmax(0, 1fr); border-radius: var(--r-xli); }
   ::view-transition-group(hero) { border-radius: var(--r-xli); }
   .mascot { width: min(78%, 320px); }
+  .mascot img { --px: 2px; }
   .cards, .links { grid-template-columns: minmax(0, 1fr); }
   .spec { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .pagehero .mark { display: none; }

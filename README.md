@@ -133,7 +133,10 @@ of its own (an X window manager in Zerp), a lock screen, and real hardware:
 USB, NVMe, Realtek 2.5GbE.
 
 <p align="center">
-  <img src="docs/brand/mascot.png" alt="the WynlandOS snail" width="200">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/brand/mascot.png">
+    <img src="docs/brand/mascot.gif" alt="the WynlandOS manul" width="192">
+  </picture>
 </p>
 
 ## License

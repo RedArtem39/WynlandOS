@@ -32,7 +32,7 @@ def cut(src, dst, thr=24, inset=3, pad=6):
     x0, x1 = max(xs.min() - pad, 0), min(xs.max() + pad + 1, a.shape[1])
     Image.fromarray(out[y0:y1, x0:x1], 'RGBA').save(dst, optimize=True)
 
-for n in ['mascot', 'icon', 'logo']:
+for n in ['icon', 'logo']:
     cut(f'docs/brand/{n}.jpg', f'docs/brand/{n}.png')
 
 # for dark backgrounds (GitHub's dark theme): the logo's dark grey

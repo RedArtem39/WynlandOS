@@ -204,6 +204,17 @@
     if (el.dataset.press) el.addEventListener('click', function () { over = false; next(); if (!still) wait(); });
   });
 
+  /* ================= pixel-art mascot =================
+     One art pixel must cover a whole number of screen pixels, also at 125% zoom or on a 2.625x phone. */
+  document.querySelectorAll('.mascot').forEach(function (box) {
+    var img = box.querySelector('img');
+    function fit() {
+      var dpr = window.devicePixelRatio || 1;
+      img.style.setProperty('--px', Math.max(1, Math.floor(box.clientWidth * .8 * dpr / 64)) / dpr + 'px');
+    }
+    fit(); addEventListener('resize', fit);
+  });
+
   /* ================= loading indicator (M3 Expressive) ================= */
   if (!still) document.querySelectorAll('.loader i').forEach(function (el) {
     var seq = ['softburst', 'cookie9', 'pentagon', 'verysunny', 'cookie4', 'circle', 'clover4'], i = 0, on = false;
