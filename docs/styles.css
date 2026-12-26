@@ -141,9 +141,16 @@ main { padding-bottom: 24px; }
 .sec > .lede { color: var(--md-on-surface-variant); font-size: 18px; line-height: 28px; margin-bottom: 28px; }
 
 /* feature cards */
-.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.card { position: relative; padding: 28px; border-radius: var(--r-xl); min-width: 0; transition: border-radius var(--spatial-dur) var(--spatial), box-shadow var(--effects-dur) var(--effects); }
-@media (hover: hover) { .card:hover { border-radius: 40px; } }
+/* a connected group (M3 Expressive): large corners only on the outline of the group, small ones where cards meet.
+   Under the pointer a card comes away from the group: all of its corners turn large. */
+.cards, .links { --out: var(--r-xl); --in: var(--r-sm); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.card, .linkcard { border-radius: var(--tl, var(--in)) var(--tr, var(--in)) var(--br, var(--in)) var(--bl, var(--in)); }
+.cards > :first-child, .links > :first-child { --tl: var(--out); }
+.cards > :nth-child(2), .links > :nth-child(2) { --tr: var(--out); }
+.cards > :nth-last-child(2), .links > :nth-last-child(2) { --bl: var(--out); }
+.cards > :last-child, .links > :last-child { --br: var(--out); }
+.card { position: relative; padding: 28px; min-width: 0; transition: border-radius var(--spatial-dur) var(--spatial), box-shadow var(--effects-dur) var(--effects); }
+@media (hover: hover) { .card:hover { border-radius: var(--out); } }
 .card p { margin: 0; opacity: .9; }
 .card.c1 { background: var(--md-primary); color: var(--md-on-primary); }
 .card.c2 { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
@@ -171,10 +178,9 @@ main { padding-bottom: 24px; }
 .dots i.on { width: 28px; background: var(--md-primary); }
 
 /* link cards to the other pages */
-.links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.linkcard { display: flex; align-items: flex-start; gap: 20px; padding: 28px; border-radius: var(--r-xl); background: var(--md-surface-container); color: var(--md-on-surface); text-decoration: none; transition: border-radius var(--spatial-dur) var(--spatial); }
-@media (hover: hover) { .linkcard:hover { border-radius: 40px; } }
-.linkcard:active { border-radius: var(--r-lgi); }
+.linkcard { display: flex; align-items: flex-start; gap: 20px; padding: 28px; background: var(--md-surface-container); color: var(--md-on-surface); text-decoration: none; transition: border-radius var(--spatial-dur) var(--spatial); }
+@media (hover: hover) { .linkcard:hover { border-radius: var(--out); } }
+.linkcard:active { border-radius: var(--r-lg); }
 .linkcard p { color: var(--md-on-surface-variant); margin: 0; }
 .linkcard .go { margin-left: auto; width: 56px; height: 56px; display: grid; place-items: center; flex: none; }
 .linkcard .go > span:first-child { grid-area: 1 / 1; width: 100%; height: 100%; background: var(--md-primary); }
@@ -259,6 +265,9 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .mascot { width: min(78%, 320px); }
   .mascot img { --px: 2px; }
   .cards, .links { grid-template-columns: minmax(0, 1fr); }
+  .cards > :nth-child(n), .links > :nth-child(n) { --tl: var(--in); --tr: var(--in); --bl: var(--in); --br: var(--in); }
+  .cards > :first-child, .links > :first-child { --tl: var(--out); --tr: var(--out); }
+  .cards > :last-child, .links > :last-child { --bl: var(--out); --br: var(--out); }
   .spec { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .pagehero .mark { display: none; }
   footer { padding-bottom: 104px; }
