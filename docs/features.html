@@ -15,8 +15,8 @@
   if (t === 'light' || t === 'dark') d.dataset.theme = t;
 })();
 </script>
-<link rel="stylesheet" href="theme.css?v=14">
-<link rel="stylesheet" href="styles.css?v=14">
+<link rel="stylesheet" href="theme.css?v=15">
+<link rel="stylesheet" href="styles.css?v=15">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -111,7 +111,7 @@
     <p class="lede reveal"><span data-l="ru">Написано с нуля. Это не Linux, но ядро понимает его системные вызовы.</span><span data-l="en">Written from scratch. It is not Linux, but it understands the Linux system calls.</span></p>
     <div class="list reveal">
     <div class="spec"><div><span data-l="ru">Процессор</span><span data-l="en">Processor</span></div><div><span data-l="ru">работает на всех ядрах процессора, планировщик EEVDF, приоритеты реального времени</span><span data-l="en">runs on every CPU core, EEVDF scheduler, real-time priorities</span></div></div>
-    <div class="spec"><div><span data-l="ru">Параллельность</span><span data-l="en">Parallelism</span></div><div><span data-l="ru">файлы, сигналы, сеть, звук и запуск процессов уже работают параллельно на разных ядрах. Остальное ядро переводится на это сейчас</span><span data-l="en">files, signals, networking, sound and process start already run in parallel on different cores. The rest of the kernel is being moved to this now</span></div></div>
+    <div class="spec"><div><span data-l="ru">Параллельность</span><span data-l="en">Parallelism</span></div><div><span data-l="ru">большой блокировки ядра (BKL) больше нет с 26 декабря 2026: разные ядра процессора работают в Canopy параллельно</span><span data-l="en">the big kernel lock (BKL) is gone since 26 December 2026: CPU cores run in Canopy in parallel</span></div></div>
     <div class="spec"><div><span data-l="ru">Память</span><span data-l="en">Memory</span></div><div><span data-l="ru">виртуальные адресные пространства, подкачка, экономный <code>fork()</code> (copy-on-write), файловые <code>mmap</code>, W^X с исключением для JIT</span><span data-l="en">virtual address spaces, swap, copy-on-write <code>fork()</code>, file-backed <code>mmap</code>, W^X with an opt-in for JITs</span></div></div>
     <div class="spec"><div><span data-l="ru">Процессы</span><span data-l="en">Processes</span></div><div><span data-l="ru">потоки, futex с наследованием приоритета, сигналы POSIX, группы и сессии, PTY, <code>/proc</code></span><span data-l="en">threads, futexes with priority inheritance, POSIX signals, process groups and sessions, PTYs, <code>/proc</code></span></div></div>
     <div class="spec"><div><span data-l="ru">Песочницы</span><span data-l="en">Sandboxes</span></div><div><span data-l="ru">как у браузеров: seccomp, пространства имён, bubblewrap</span><span data-l="en">the kind browsers use: seccomp, namespaces, bubblewrap</span></div></div>
@@ -143,6 +143,6 @@
     <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-<script src="site.js?v=14"></script>
+<script src="site.js?v=15"></script>
 </body>
 </html>

@@ -206,11 +206,11 @@
 
   /* ================= pixel-art mascot =================
      One art pixel must cover a whole number of screen pixels, also at 125% zoom or on a 2.625x phone. */
-  document.querySelectorAll('.mascot').forEach(function (box) {
-    var img = box.querySelector('img');
+  document.querySelectorAll('.mascot, .sleeper').forEach(function (box) {
+    var img = box.querySelector('img'), part = box.classList.contains('mascot') ? .8 : 1; /* the mascot stays inside its shape */
     function fit() {
       var dpr = window.devicePixelRatio || 1;
-      img.style.setProperty('--px', Math.max(1, Math.floor(box.clientWidth * .8 * dpr / 64)) / dpr + 'px');
+      img.style.setProperty('--px', Math.max(1, Math.floor(box.clientWidth * part * dpr / 64)) / dpr + 'px');
     }
     fit(); addEventListener('resize', fit);
   });
@@ -318,6 +318,25 @@
     });
   });
   markSeed();
+
+  /* ================= time without the big kernel lock ================= */
+  document.querySelectorAll('[data-since]').forEach(function (box) {
+    var since = Date.parse(box.dataset.since), shown = -1;
+    var RU = { d: { one: 'день', few: 'дня', many: 'дней' }, h: { one: 'час', few: 'часа', many: 'часов' } };
+    var EN = { d: ['day', 'days'], h: ['hour', 'hours'] };
+    function ru(n) { var a = n % 10, b = n % 100; return a === 1 && b !== 11 ? 'one' : a > 1 && a < 5 && (b < 12 || b > 14) ? 'few' : 'many'; }
+    function put(k, n) {
+      box.querySelector('[data-count="' + k + '"]').textContent = n;
+      var u = box.querySelector('[data-unit="' + k + '"]');
+      u.querySelector('[data-l="ru"]').textContent = RU[k][ru(n)];
+      u.querySelector('[data-l="en"]').textContent = EN[k][n === 1 ? 0 : 1];
+    }
+    function count() {
+      var h = Math.max(0, Math.floor((Date.now() - since) / 36e5)); if (h === shown) return;
+      shown = h; put('d', Math.floor(h / 24)); put('h', h % 24);
+    }
+    count(); setInterval(count, 10000);
+  });
 
   /* ================= app bar, FAB, wavy progress ================= */
   var bar = document.querySelector('.top'), fab = document.querySelector('.fab');

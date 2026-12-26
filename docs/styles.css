@@ -161,6 +161,20 @@ main { padding-bottom: 24px; }
 .badge .ms { grid-area: 1 / 1; font-size: 32px; transition: transform var(--spatial-dur) var(--spatial); }
 @media (hover: hover) { .card:hover .badge .ms { transform: scale(1.12); } }
 
+/* time without the big kernel lock: one connected group, the numbers beside the sleeping manul */
+.bkl { display: grid; grid-template-columns: minmax(0, 1fr) 200px 200px; gap: 4px; }
+.bkl > * { border-radius: var(--r-sm); }
+.bkl-main { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 28px; background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.bkl > :first-child { border-radius: var(--r-xl) var(--r-sm) var(--r-sm) var(--r-xl); }
+.bkl > :last-child { border-radius: var(--r-sm) var(--r-xl) var(--r-xl) var(--r-sm); }
+.bkl p { margin: 0; }
+.bkl time { font-weight: 650; }
+.bkl-num { display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 28px 12px; background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+.bkl-num b { font-size: 80px; line-height: 1; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.bkl-num > span { margin-top: 8px; font-size: 18px; font-weight: 600; }
+.sleeper { flex: none; width: 256px; }
+.sleeper img { --px: 4px; width: calc(var(--px) * 64); height: calc(var(--px) * 64); max-width: none; margin: 0 auto; image-rendering: pixelated; }
+
 /* carousel */
 .carousel { outline: none; }
 .track { display: flex; height: clamp(260px, 44vw, 520px); overflow: hidden; touch-action: pan-y; user-select: none; cursor: grab; }
@@ -279,6 +293,14 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .cards > :first-child, .links > :first-child { --tl: var(--out); --tr: var(--out); }
   .cards > :last-child, .links > :last-child { --bl: var(--out); --br: var(--out); }
   .spec { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .bkl { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .bkl-main { grid-column: 1 / -1; flex-direction: column; align-items: flex-start; }
+  .bkl > :first-child { border-radius: var(--r-xl) var(--r-xl) var(--r-sm) var(--r-sm); }
+  .bkl > :nth-child(2) { border-radius: var(--r-sm) var(--r-sm) var(--r-sm) var(--r-xl); }
+  .bkl > :last-child { border-radius: var(--r-sm) var(--r-sm) var(--r-xl) var(--r-sm); }
+  .bkl-num b { font-size: 64px; }
+  .sleeper { align-self: center; width: 192px; }
+  .sleeper img { --px: 3px; }
   .pagehero .mark { display: none; }
   /* the hardware table: a block per part, a line per machine */
   table { min-width: 0; }
