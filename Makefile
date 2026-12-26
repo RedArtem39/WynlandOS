@@ -539,6 +539,10 @@ $(XVLET_MANIFEST): tools/stage_xvlet.sh $(shell find $(XVLET_DIR) -path '*/.git'
 else
 XVLET_MANIFEST =
 endif
+# Iskra, the terminal on Super+T (a repository of its own beside this one,
+# built there for Linux); without it Super+T is the terminal we have
+ISKRA_DIR ?= $(CURDIR)/../Iskra
+ISKRA = $(wildcard $(ISKRA_DIR)/target/linux/iskra)
 # Boot choices, read by the kernel from /etc/wynland/boot.cfg:
 #   ZERP=2      desktop: Zerp 2.0 (Qt Quick on the GPU; needs virgl) or 1 (classic)
 #   AUTOTEST=1  run the test programs at boot (gltest, forktest, kmstest)
@@ -608,9 +612,13 @@ TIMEZONE ?= UTC
 WITH_BROWSERS ?= 1
 
 EXT2_MANIFEST_FULL = $(BUILD)/ext2_manifest_full.txt
-$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py tools/stage_browsers.sh apps/persist/persistd rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(BOOT_CFG)
+$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py tools/stage_browsers.sh apps/persist/persistd rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(ISKRA) $(BOOT_CFG)
 	@mkdir -p $(BUILD)
 	@cat $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) > $@
+	$(if $(ISKRA),@{ for f in iskra icat; do echo "F /usr/bin/$$f $(ISKRA_DIR)/target/linux/$$f"; echo "P /usr/bin/$$f 0 100755"; done; \
+	  echo "F /usr/share/applications/iskra.desktop $(ISKRA_DIR)/assets/linux/iskra.desktop"; \
+	  for d in /usr/share/icons /usr/share/icons/hicolor /usr/share/icons/hicolor/256x256 /usr/share/icons/hicolor/256x256/apps; do echo "D $$d"; done; \
+	  echo "F /usr/share/icons/hicolor/256x256/apps/iskra.png $(ISKRA_DIR)/assets/linux/iskra.png"; } >> $@,@echo "S /usr/bin/iskra /usr/bin/term" >> $@)
 	@python3 tools/multiarch_links.py $@ >> $@
 	@# /var/lib/leaf/base (base_manifest names it): what leaf counts as the
 	@# system's own -- from the whole image, not just what the stages
@@ -727,7 +735,7 @@ $(BUILD)/livepack: tools/livepack.c
 	@gcc -O2 -Wall -o $@ $<
 
 live: $(BUILD)/livepack
-	@$(MAKE) --no-print-directory LIVE=1 SWAP_SIZE_MB=0 TOTAL_IMG_MB=$(LIVE_SIZE_MB) RESOLUTION=$(LIVE_RESOLUTION) BOOT_EXTRA='$(if $(filter 1,$(LIVE_CONSOLE)),console=1\n,)$(if $(NETLOG),netlog=$(NETLOG)\n,)$(if $(filter 1,$(LIVE_GPU)),gpu=1\n,)$(if $(LIVE_DESKTOP),desktop=$(LIVE_DESKTOP)\n,)$(if $(filter 1,$(LIVE_USER)),liveuser=1\n,)$(if $(WIFI_SSID),wifi_ssid=$(WIFI_SSID)\n,)$(if $(WIFI_PSK),wifi_psk=$(WIFI_PSK)\n,)$(if $(LIVE_EXTRA),$(LIVE_EXTRA)\n,)live=1' \
+	@$(MAKE) --no-print-directory LIVE=1 SWAP_SIZE_MB=0 TOTAL_IMG_MB=$(LIVE_SIZE_MB) RESOLUTION=$(LIVE_RESOLUTION) BOOT_EXTRA='$(if $(filter 1,$(LIVE_CONSOLE)),console=1\n,)$(if $(NETLOG),netlog=$(NETLOG)\n,)$(if $(filter 1,$(LIVE_GPU)),gpu=1\n,)$(if $(LIVE_DESKTOP),desktop=$(LIVE_DESKTOP)\n,)$(if $(filter 1,$(LIVE_USER)),liveuser=1\n,)$(if $(WIFI_SSID),wifi_ssid=$(WIFI_SSID)\n,)$(if $(WIFI_PSK),wifi_psk=$(WIFI_PSK)\n,)$(if $(LIVE_EXTRA),$(LIVE_EXTRA)\n,)built=$(shell date +%s)\nlive=1' \
 	    DISK_IMAGE=$(IMG_DIR)/wynland-live.img ESP_PART_IMG=$(IMG_DIR)/esp_live.img \
 	    EXT2_PART_IMG=$(IMG_DIR)/ext2_live.img BOOT_CFG=$(BUILD)/boot-live.cfg \
 	    EXT2_MANIFEST_FULL=$(BUILD)/ext2_manifest_live.txt image

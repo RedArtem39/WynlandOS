@@ -612,16 +612,17 @@ Window {
         }
     }
 
-    // ---- frosted glass: what is under the windows (the backdrop: the
-    // shell's wallpaper and desk, or ours) through ONE blur for the whole
-    // screen, live, re-rendered only when the backdrop changes. The bar, the dock
-    // and see-through windows (ZERP_MSG_ALPHA) each show their slice of it
-    // (Glass.qml); blurring in each of them redid the blur per item.
+    // ---- frosted glass without a GPU: what is under the windows (the
+    // backdrop: the shell's wallpaper and desk, or ours) through ONE blur for
+    // the whole screen, re-rendered only when the backdrop changes; our own
+    // see-through windows show their slice of it (Glass.qml). With a GPU the
+    // blur is Zerp's own, of all that is behind a window (zblur.h, Tile.qml).
     MultiEffect {
         id: blurredWall
         anchors.fill: parent
-        source: backdrop
-        blurEnabled: true
+        visible: !gpuEffects
+        source: gpuEffects ? null : backdrop
+        blurEnabled: !gpuEffects
         blur: 1.0
         blurMax: 64
         saturation: 0.25

@@ -28,6 +28,7 @@
 #include <QtQml/QQmlContext>
 #include <QtQuick/QQuickWindow>
 #include "nightlight.h"
+#include "zblur.h"
 #include <QtGui/QScreen>
 #include <QtQml/qqml.h>
 #include <QtWaylandCompositor/QWaylandCompositor>
@@ -349,6 +350,7 @@ private:
         if (d == QLatin1String("exit")) { QCoreApplication::quit(); return; }
         if (d == QLatin1String("togglecanvas")) { m_srv->toggleCanvas(); return; }
         if (d == QLatin1String("canvaszoom")) { m_srv->canvasZoom(a.trimmed()); return; }
+        if (d == QLatin1String("blur")) { m_srv->setBlur(a.trimmed()); return; }
         if (d == QLatin1String("canvas")) { m_srv->canvasAction(a.trimmed()); return; }
         if (d == QLatin1String("cyclewindows")) { m_srv->cycleWindows(a.trimmed().startsWith('p') ? -1 : 1); return; }
         if (d == QLatin1String("movefocus")) {
@@ -750,6 +752,8 @@ int main(int argc, char **argv)
 
     QGuiApplication app(argc, argv);
     qmlRegisterType<ZSurface>("Zerp", 1, 0, "ZSurface");
+    qmlRegisterType<ZBackdrop>("Zerp", 1, 0, "Backdrop");
+    qmlRegisterType<ZFrost>("Zerp", 1, 0, "Frost");
     qmlRegisterUncreatableType<ZClient>("Zerp", 1, 0, "ZClient", QStringLiteral("made by the server"));
     qmlRegisterType<ZLayerShellQuickExtension>("Zerp", 1, 0, "LayerShell");
     qmlRegisterType<ZGlobalShortcutsQuickExtension>("Zerp", 1, 0, "GlobalShortcuts");

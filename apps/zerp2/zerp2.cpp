@@ -927,6 +927,19 @@ static bool hyprColor(const QString &t, QColor *c)
     return true;
 }
 
+bool ZServer::setBlur(const QString &what)
+{
+    if (what == QLatin1String("on")) m_blurOn = true;
+    else if (what == QLatin1String("off")) m_blurOn = false;
+    else if (what == QLatin1String("toggle")) m_blurOn = !m_blurOn;
+    else if (what == QLatin1String("weak")) m_blurLevel = 1;      // (how strong: on or off stays)
+    else if (what == QLatin1String("normal")) m_blurLevel = 2;
+    else if (what == QLatin1String("strong")) m_blurLevel = 3;
+    else return false;
+    emit styleChanged();
+    return true;
+}
+
 bool ZServer::keyword(const QString &name, const QString &value)
 {
     const QString n = name.trimmed().toLower();

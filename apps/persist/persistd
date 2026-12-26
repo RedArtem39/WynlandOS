@@ -430,6 +430,35 @@ def put(t, m):
         raise
 
 
+def built():
+    """when this image was made (boot.cfg "built=", seconds)"""
+    try:
+        for l in open("/etc/wynland/boot.cfg"):
+            if l.startswith("built="):
+                return int(l[6:])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def stale_update():
+    """the files of a `test-wyn up` (tools/devupdate.py) older than this
+    image, which has newer ones: its record goes, they are not restored"""
+    db = "/var/lib/leaf/installed.json"
+    try:
+        d = json.load(open(db))
+        if int(d["wynland-update"]["version"]) >= built():
+            return set()
+        rec = d.pop("wynland-update")
+        with open(db + ".new", "w") as f:
+            json.dump(d, f)
+        os.replace(db + ".new", db)
+        log("the update of %s is older than this image: left out" % rec["version"])
+        return {x.lstrip("/") for x in rec["files"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
 def _restore(stick):
     stick.grow()
     cur = stick.header()
@@ -440,6 +469,7 @@ def _restore(stick):
     t0 = time.monotonic()
     r = AreaReader(stick, stick.start + off, ln)
     saved, n, merged = {}, 0, False
+    skip = set()
     try:
         with tarfile.open(fileobj=io.BufferedReader(r, CHUNK), mode="r|") as t:
             for m in t:
@@ -456,9 +486,13 @@ def _restore(stick):
                     # restore that breaks off later still has the people
                     merge_accounts(saved)
                     merged = True
+                if name in skip:
+                    continue
                 try:
                     put(t, m)
                     n += 1
+                    if name == "var/lib/leaf/installed.json":     # (before the packages' files)
+                        skip = stale_update()
                 except (OSError, tarfile.TarError) as e:
                     log("not restored: %s (%s)" % (name, e))
     except Exception as e:

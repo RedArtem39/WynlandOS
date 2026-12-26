@@ -111,10 +111,28 @@ Item {
                                              (client.xrgb || (client.shellSurface && client.shellSurface.surface &&
                                                               client.shellSurface.surface.isOpaque)))
 
+    // Something behind shows through it: its own buffer has alpha (and no
+    // word from the client that all of it is opaque). Frosted then: what is
+    // behind -- the wallpaper, other windows -- blurred by Zerp (zblur.h),
+    // and no plate of the border's colour or dark ground under it. A
+    // full-screen Wayland window (a game, a film) covers all: no blur.
+    // Closing, it stays what it was: its surface is gone, its last frame fades.
+    readonly property bool alive: !!client && !closing && (!client.wayland || !!(client.shellSurface && client.shellSurface.surface))
+    readonly property bool throughNow: fx && alive && (client.alpha || (client.wayland && !opaqueBuffer && !flat))
+    property bool seeThrough: false
+    onThroughNowChanged: if (alive) seeThrough = throughNow
+    Loader {        // first of all: the picture as it is without this window
+        id: backdropOf
+        anchors.fill: surface
+        active: tile.seeThrough && zerp.blur > 0
+        sourceComponent: Component { Backdrop { strength: zerp.blur } }
+    }
+
     // ---- the shadow (an SDF shader: cheap, no pass of its own)
     RectangularShadow {
         anchors.fill: parent
-        visible: tile.fx && !tile.flat
+        // (it is dark under the window too: seen through one with no blur)
+        visible: tile.fx && !tile.flat && !(tile.seeThrough && zerp.blur === 0)
         radius: tile.outerRadius
         offset.y: tile.active ? 10 : 6
         blur: tile.active ? 36 : 22
@@ -149,14 +167,26 @@ Item {
                 GradientStop { position: 1.0; color: tile.active ? tile.accentA : tile.idle; Behavior on color { ColorAnimation { duration: 250 } } }
             }
             PathRectangle { x: 0; y: 0; width: tile.width; height: tile.height; radius: tile.outerRadius }
+            // (a see-through window: only the ring)
+            PathRectangle {
+                readonly property int b: tile.borderWidth
+                x: b; y: b
+                width: tile.seeThrough ? tile.width - 2 * b : 0; height: tile.seeThrough ? tile.height - 2 * b : 0
+                radius: tile.seeThrough ? tile.cornerRadius : 0
+            }
         }
     }
 
-    // a see-through client (ZERP_MSG_ALPHA): live frosted glass under it,
-    // over the border plate
+    // the frost under a see-through window
+    Loader {
+        anchors.fill: surface
+        active: tile.seeThrough && zerp.blur > 0
+        sourceComponent: Component { Frost { source: backdropOf.item; radius: tile.flat ? 0 : tile.cornerRadius } }
+    }
+    // (no GPU: a slice of the wallpaper, blurred once -- our own clients)
     Glass {
         anchors.fill: surface
-        visible: tile.client && tile.client.alpha
+        visible: !tile.fx && zerp.blur > 0 && !!tile.client && tile.client.alpha
         gx: tile.x + surface.x
         gy: tile.y + surface.y
     }
@@ -194,7 +224,7 @@ Item {
         id: waylandSurface
         Item {
             clip: true
-            Rectangle { anchors.fill: parent; color: "#0b0d11" }   // until the first frame
+            Rectangle { anchors.fill: parent; color: "#0b0d11"; visible: !tile.seeThrough }   // until the first frame
             ShellSurfaceItem {
                 shellSurface: tile.client.shellSurface
                 autoCreatePopupItems: true    // menus, tooltips

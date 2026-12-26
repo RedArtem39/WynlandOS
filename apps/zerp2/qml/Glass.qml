@@ -1,4 +1,5 @@
-// Frosted glass: this item's slice of the live blurred backdrop (Shell's
+// Frosted glass without a GPU (with one: Backdrop and Frost, zblur.h): this
+// item's slice of the live blurred backdrop (Shell's
 // `blurredWall`: the wallpaper through one GPU blur). Live -- a moving
 // wallpaper (a video, an animation) shows through as it changes -- but
 // re-rendered only when the backdrop changes, not every frame.

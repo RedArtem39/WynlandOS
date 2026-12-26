@@ -176,6 +176,9 @@ class ZServer : public QObject
     // gradient (one colour or more), the others' colour
     Q_PROPERTY(QVariantList activeBorder READ activeBorder NOTIFY styleChanged)
     Q_PROPERTY(QColor inactiveBorder READ inactiveBorder NOTIFY styleChanged)
+    // the blur behind see-through windows: 0 off, 1 weak, 2 normal, 3 strong
+    // (hyprctl dispatch blur off|on|weak|normal|strong|toggle; the shell's settings)
+    Q_PROPERTY(int blur READ blur NOTIFY styleChanged)
     // where the pointer is (the canvas pans when it is pushed at an edge)
     Q_PROPERTY(QPoint cursor READ cursor NOTIFY cursorChanged)
     // the keyboard layout: "EN", "RU" (the bar's indicator)
@@ -248,6 +251,8 @@ public:
     void setShowFps(bool s) { if (s != m_showFps) { m_showFps = s; emit showFpsChanged(); } }
     QVariantList activeBorder() const { return m_activeBorder; }
     QColor inactiveBorder() const { return m_inactiveBorder; }
+    int blur() const { return m_blurOn ? m_blurLevel : 0; }
+    bool setBlur(const QString &what);
     // `hyprctl keyword NAME VALUE`: false for a keyword Zerp has no use for
     bool keyword(const QString &name, const QString &value);
 
@@ -282,6 +287,8 @@ private:
     bool m_showFps = false;
     QVariantList m_activeBorder{ QColor(0x6f, 0xb3, 0xff), QColor(0xb3, 0x8b, 0xff) };
     QColor m_inactiveBorder{ 0x2a, 0x2f, 0x3a };
+    bool m_blurOn = true;
+    int m_blurLevel = 2;
     QPoint m_cursor;
     QVector<ZClient *> m_clients;
     ZClientModel m_model;
