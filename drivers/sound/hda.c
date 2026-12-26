@@ -85,7 +85,7 @@ static uint32_t  g_sd;                       /* our output stream descriptor */
 static uint8_t  *g_ring;                     /* in the direct map, physically contiguous */
 static uint64_t *g_bdl;
 
-/* The sound path takes no big kernel lock. g_card: one write()/ioctl() at
+/* g_card: one write()/ioctl() at
    a time (a mutex: they copy user memory and talk to the codec); a writer
    waiting for room does so without it. g_ring_lock: the playback state
    below, which the timer tick also moves on. g_card -> g_ring_lock. */
@@ -457,7 +457,7 @@ static uint32_t g_loud_ms;                   /* sound that is no silence, so far
 static uint64_t g_loud_bytes;
 
 /* the writer's waits as of its last write: what a drop-out was spent on */
-static uint64_t g_w_id, g_w_core, g_w_bkl, g_w_mtx;
+static uint64_t g_w_id, g_w_core, g_w_mtx;
 
 static uint32_t bytes_per_ms(void) { return g_rate * g_channels * 2 / 1000; }
 
@@ -481,16 +481,10 @@ static void drop_end(uint32_t lead)
     serial_write_string(" ms, number ");
     uint_to_str(g_dry_count, b); serial_write_string(b);
     Thread *t = sched_current();
-    extern uint64_t net_tsc_ms(void);
-    uint64_t per = net_tsc_ms();
-    if (t && t->id == g_w_id && per) {
+    if (t && t->id == g_w_id) {
         serial_write_string("; since its last write the player waited ");
         uint_to_str((t->core_wait_ns - g_w_core) / 1000000, b); serial_write_string(b);
-        serial_write_string(" ms for a core, ");
-        uint_to_str((t->bkl_wait_cyc - g_w_bkl) / per, b); serial_write_string(b);
-        serial_write_string(" ms for the kernel lock (syscall ");
-        uint_to_str(t->bkl_wait_sys, b); serial_write_string(b);
-        serial_write_string(")");
+        serial_write_string(" ms for a core");
         uint64_t mtx = (t->mtx_wait_ns - g_w_mtx) / 1000000;
         if (mtx) {
             serial_write_string(", ");
@@ -632,7 +626,7 @@ static int64_t dsp_write(const void *buf, uint32_t len, const uint32_t *fmt)
         deadline = timer_get_ms() + 2000;
     }
     Thread *t = sched_current();
-    if (t) { g_w_id = t->id; g_w_core = t->core_wait_ns; g_w_bkl = t->bkl_wait_cyc; g_w_mtx = t->mtx_wait_ns; t->bkl_wait_top = 0; }
+    if (t) { g_w_id = t->id; g_w_core = t->core_wait_ns; g_w_mtx = t->mtx_wait_ns; }
     return done ? (int64_t)done : -5;
 }
 

@@ -52,8 +52,7 @@ void kmutex_lock(KMutex *m)
         spin_unlock_irqrestore(&m->lock, f);
         return;
     }
-    /* not with the big lock (its owner may want it) */
-    if (NOT_MINE(m, me) && !m->heir && g_cpu_count > 1 && g_bkl_owner != (int32_t)this_cpu()->id && !sched_dying())
+    if (NOT_MINE(m, me) && !m->heir && g_cpu_count > 1 && !sched_dying())
         spin_for(m, me, &f);
     bool wait = NOT_MINE(m, me);
     uint64_t t0 = wait ? timer_get_ms() : 0, w0 = wait ? sched_clock_ns() : 0;

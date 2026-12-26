@@ -1,10 +1,8 @@
 /*
  * WynlandOS - Spinlocks
  * =====================
- * The locks beside the big kernel lock (include/wynland/smp.h): each one
- * guards one piece of data -- the run queue, the physical page allocator,
- * the kernel heap -- for code that may run without the big lock, on
- * several cores at once.
+ * Each one guards one piece of data -- the run queue, the physical page
+ * allocator, the kernel heap -- against several cores at once.
  *
  * Taken with interrupts off on this core (spin_lock_irqsave()): an
  * interrupt handler taking the same lock on the same core would wait for

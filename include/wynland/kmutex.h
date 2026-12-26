@@ -2,9 +2,8 @@
  * WynlandOS - Sleeping, recursive kernel mutexes
  * ==============================================
  * For a lock held across sleeps and long waits (the filesystem across a
- * disk command): a thread that finds it taken sleeps on its wait queue --
- * giving the big kernel lock back meanwhile, like any sleep -- instead of
- * spinning. The holder may take it again (depth counts); the last unlock
+ * disk command): a thread that finds it taken sleeps on its wait queue
+ * instead of spinning. The holder may take it again (depth counts); the last unlock
  * wakes one waiter. A free mutex goes to whoever comes first, which is
  * fast; but once somebody has waited 2 ms, nobody else gets it next (a
  * thread could wait for seconds beside others taking it in turns). Before the scheduler runs (no current thread) it is a

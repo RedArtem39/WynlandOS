@@ -669,7 +669,8 @@ static uint8_t g_bus, g_slot, g_func;
 
 static bool find(void)
 {
-    for (uint32_t bus = 0; bus < 256; bus++)
+    extern void pci_scan_breath(void);
+    for (uint32_t bus = 0; bus < 256; bus++, pci_scan_breath())
         for (uint8_t slot = 0; slot < 32; slot++)
             for (uint8_t func = 0; func < 8; func++) {
                 uint32_t id = pci_read_config((uint8_t)bus, slot, func, 0x00);

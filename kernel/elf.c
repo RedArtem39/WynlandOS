@@ -360,7 +360,7 @@ static bool load_elf_segments(VfsFile *f, Elf64_Ehdr *hdr, uint64_t load_offset,
     /* The program's pages come from the page cache on their first touch, as
        a library's do (kernel/vma.c), one frame for every process running
        it. Read whole into frames of each process's own, Chromium's 331 MB
-       were read again, the big lock held, by each of the five or six
+       were read again by each of the five or six
        processes a browser starts with: seconds of a frozen machine, and
        2 GB before its first window. */
     VmaFile *vf = proc && segments_mappable(f, hdr) ? vma_file_new(f) : NULL;

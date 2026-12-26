@@ -6,9 +6,9 @@
 ;   so. A page fault on the copy instruction goes to the fault handler as
 ;   usual (demand paging, copy on write: resolved, and the copy goes on);
 ;   one it cannot resolve returns here through uaccess_fixup instead of
-;   being a kernel crash (kernel/idt.c). For syscalls outside the big
-;   kernel lock (kernel/usercopy.c), which cannot look at page tables
-;   another core may be changing.
+;   being a kernel crash (kernel/idt.c). For kernel/usercopy.c:
+;   a look at the page tables first would not do, another core may be
+;   changing them.
 
 [BITS 64]
 
@@ -31,8 +31,8 @@ uaccess_fixup:
 ; int uaccess_read32_nofault(const uint32_t *uaddr, uint32_t *out)
 ;   0, or -EFAULT for ANY fault -- not even a lazy page is faulted in
 ;   (kernel/idt.c sends it straight to the fixup): for code holding a
-;   spinlock (the futex word, kernel/futex.c), which must not sleep or wait
-;   for the big lock. The caller drops its lock, touches the word with
+;   spinlock (the futex word, kernel/futex.c), which must not sleep.
+;   The caller drops its lock, touches the word with
 ;   copy_from_user() and tries again.
 global uaccess_read32_nofault
 global uaccess_nofault_insn

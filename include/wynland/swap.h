@@ -11,8 +11,8 @@
  * drops it. The access rights a page comes back with are its VMA's, not
  * the entry's (mprotect() needn't know about pages in swap).
  *
- * All of it in the big kernel lock (the page tables are its) and the
- * filesystem's mutex (the disk has one command slot).
+ * The page tables are under their process's lock (Process.mm), the batch
+ * and the slots under the swap's mutex.
  */
 #pragma once
 
@@ -53,7 +53,7 @@ void swap_free(uint32_t slot);
    allows. False only when it cannot be (no memory, a disk error). */
 bool swap_in(struct Process *p, const struct VMA *v, uint64_t page);
 
-/* free about `want` pages by sending some out (the big lock held); how
+/* free about `want` pages by sending some out; how
    many went. For an allocation that found no memory at all. */
 uint32_t swap_reclaim(uint32_t want);
 

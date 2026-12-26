@@ -11,6 +11,7 @@
 #include <wynland/waitqueue.h>
 #include <wynland/sched.h>
 #include <wynland/spinlock.h>
+#include <wynland/smp.h>
 
 static Spinlock g_wq_lock = SPINLOCK_INIT("waitqueue");
 static volatile uint64_t g_wake_seq;
@@ -21,6 +22,22 @@ void waitqueue_unlock_irqrestore(uint64_t f) { spin_unlock_irqrestore(&g_wq_lock
 uint64_t waitqueue_seq(void)
 {
     return __atomic_load_n(&g_wake_seq, __ATOMIC_SEQ_CST);
+}
+
+uint64_t waitqueue_wakes(const WaitQueue *q)
+{
+    return __atomic_load_n(&q->wakes, __ATOMIC_SEQ_CST);
+}
+
+/* Not asleep: the caller looks again at once -- and again, for as long as
+   others keep waking somebody (a build's programs starting and ending). In
+   a system call, with interrupts off: the boot core's clock stood for up to
+   0.8 s. A moment for the interrupts, and the core to who waits for it. */
+static void look_again(uint64_t f)
+{
+    __asm__ volatile("sti; nop; cli" ::: "memory");
+    if (this_cpu()->resched) { this_cpu()->resched = false; sched_schedule(); }
+    if (f & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 static void queue_push(WaitQueue *q, Thread *t) {
@@ -54,18 +71,18 @@ static void self_unlink(WaitQueue *q, Thread *t) {
 
 /* held: a lock of the caller's to let go once parked (NULL: none). seq:
    don't sleep at all if a wake-up happened since the caller read
-   waitqueue_seq() (has_seq). */
+   waitqueue_seq() (has_seq) -- or, own, the queue's waitqueue_wakes(). */
 static int64_t wait_common(WaitQueue *q, uint64_t deadline, uint64_t deadline_ms,
-                           Spinlock *held, bool has_seq, uint64_t seq, bool intr)
+                           Spinlock *held, bool has_seq, uint64_t seq, bool intr, bool own)
 {
     Thread *t = sched_current();
     uint64_t f;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory");
     spin_lock(&g_wq_lock);
     if (held) spin_unlock(held);
-    if (has_seq && __atomic_load_n(&g_wake_seq, __ATOMIC_SEQ_CST) != seq) {
+    if (has_seq && __atomic_load_n(own ? &q->wakes : &g_wake_seq, __ATOMIC_SEQ_CST) != seq) {
         spin_unlock(&g_wq_lock);
-        if (f & 0x200) __asm__ volatile("sti" ::: "memory");
+        look_again(f);
         return 0;   /* something changed meanwhile: the caller looks again */
     }
     queue_push(q, t);
@@ -78,27 +95,31 @@ static int64_t wait_common(WaitQueue *q, uint64_t deadline, uint64_t deadline_ms
 }
 
 int64_t waitqueue_wait(WaitQueue *q, uint64_t deadline) {
-    return wait_common(q, deadline, SCHED_NO_DEADLINE, NULL, false, 0, true);
+    return wait_common(q, deadline, SCHED_NO_DEADLINE, NULL, false, 0, true, false);
 }
 
 int64_t waitqueue_wait_ms(WaitQueue *q, uint64_t deadline_ms) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, false, 0, true);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, false, 0, true, false);
 }
 
 int64_t waitqueue_wait_ms_seq(WaitQueue *q, uint64_t deadline_ms, uint64_t seq) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, true, seq, true);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, true, seq, true, false);
+}
+
+int64_t waitqueue_wait_ms_wakes(WaitQueue *q, uint64_t deadline_ms, uint64_t wakes) {
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, true, wakes, true, true);
 }
 
 int64_t waitqueue_wait_locked(WaitQueue *q, uint64_t deadline_ms, Spinlock *held) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, true);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, true, false);
 }
 
 int64_t waitqueue_wait_locked_nointr(WaitQueue *q, uint64_t deadline_ms, Spinlock *held) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, false);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, held, false, 0, false, false);
 }
 
 int64_t waitqueue_wait_ms_nointr(WaitQueue *q, uint64_t deadline_ms, uint64_t seq, bool has_seq) {
-    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, has_seq, seq, false);
+    return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, has_seq, seq, false, false);
 }
 
 void waitqueue_wake_one(WaitQueue *q, Thread *who) {
@@ -114,6 +135,7 @@ void waitqueue_wake_one(WaitQueue *q, Thread *who) {
 void waitqueue_wake_all(WaitQueue *q) {
     uint64_t f = spin_lock_irqsave(&g_wq_lock);
     __atomic_add_fetch(&g_wake_seq, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&q->wakes, 1, __ATOMIC_SEQ_CST);
     Thread *t = q->head;
     while (t) {
         Thread *next = t->wq_next;

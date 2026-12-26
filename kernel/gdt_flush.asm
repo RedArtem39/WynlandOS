@@ -1,5 +1,4 @@
 global gdt_flush
-extern bkl_release_mine
 %include "fpu.inc"
 %include "percpu.inc"
 
@@ -29,13 +28,6 @@ thread_enter_user_mode:
     ; RDI = user_entry
     ; RSI = user_stack
     cli
-    push rdi
-    push rsi
-    sub rsp, 8                       ; aligned for the call
-    call bkl_release_mine            ; leaving the kernel: its lock goes back
-    add rsp, 8
-    pop rsi
-    pop rdi
     mov rcx, [gs:CPU_FX_USER]        ; fresh program: default user FPU state
     FPU_RESTORE rcx
     swapgs                           ; the user's GS base (before GS is reloaded below)
@@ -59,9 +51,6 @@ global thread_enter_user_mode_clone
 thread_enter_user_mode_clone:
     ; RDI = pointer to SyscallRegs structure
     cli
-    push rdi                         ; also aligns the stack for the call
-    call bkl_release_mine            ; leaving the kernel: its lock goes back
-    pop rdi
     mov rcx, [gs:CPU_FX_USER]        ; the new thread's user FPU state (creator's copy)
     FPU_RESTORE rcx
     swapgs                           ; the user's GS base (before GS is reloaded below)

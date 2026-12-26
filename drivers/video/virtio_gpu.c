@@ -409,8 +409,8 @@ static void vq_free_desc(Virtqueue *vq, uint16_t idx)
  * after the head is reused.
  *
  * The rings and the bookkeeping below are under g_ctrlq_lock: a
- * framebuffer flush waits for the host outside the big kernel lock
- * (SYS_fb_flush), while DRM ioctls and the timer tick submit and reap
+ * framebuffer flush waits for the host
+ * (SYS_fb_flush) while DRM ioctls and the timer tick submit and reap
  * under it. */
 
 #define CTRLQ_MAX_SEGS 72 /* 256 KB command buffer in 4 KB pages + hdr + resp */
@@ -504,7 +504,7 @@ static bool ctrlq_submit2(const CtrlSeg *segs, int n, CtrlTicket *out,
        that may run the virgl commands right there, milliseconds -- with
        the ring's lock held and interrupts off, the timer IRQ on the boot
        core (ctrlq_reap) spun on it and the clock stopped, once DRM
-       submitted from several cores at once (no big kernel lock between) */
+       submitted from several cores at once */
     *ctrl_q_notify = CTRL_QUEUE;
     return true;
 }
@@ -548,8 +548,8 @@ static inline uint64_t rdtsc(void)
 #define CTRLQ_SPIN_FALLBACK 2000000 /* iterations per ms-equivalent until calibrated */
 
 /* Spin (interrupts off) until the ticket completes or `ms` pass. TLB
-   flush requests are answered meanwhile: the core holding the big lock may
-   be waiting for this one's. */
+   flush requests are answered meanwhile: another core may be waiting
+   for this one's. */
 static bool ctrlq_wait_spin(CtrlTicket t, uint32_t ms)
 {
     uint64_t t0 = rdtsc();
@@ -1228,8 +1228,8 @@ bool virtio_gpu_init(void)
 
 /* Serializes framebuffer flushes: the TRANSFER/FLUSH command buffers
    below are shared statics, and a caller can be preempted mid-wait. Also
-   what the flush state below is under: virtio_gpu_flush() runs outside the
-   big kernel lock. */
+   what the flush state below is under: virtio_gpu_flush() runs on
+   several cores. */
 static volatile int flush_busy = 0;
 
 /* A flush whose completion hasn't been collected yet: one that timed

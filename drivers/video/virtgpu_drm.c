@@ -36,7 +36,7 @@
  * Locking: the driver's own sleeping mutex (g_drm_mtx) over its tables --
  * clients, buffer objects and their counts, framebuffers, the screen --
  * taken by every entry from a thread (ioctl, mmap, read, open, close, a
- * dma-buf fd copied or closed). Nothing here needs the big kernel lock.
+ * dma-buf fd copied or closed).
  * With the Intel GPU up, what is rendering's goes to its driver without
  * this mutex (card0_i915()): a wait for the GPU held here would stop the
  * page flips. Order: this mutex, then the Intel driver's, then a process's

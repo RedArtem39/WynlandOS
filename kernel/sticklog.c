@@ -90,8 +90,6 @@ static void sticklog_thread(void *arg)
     g_sl_cap = (uint64_t)(count - 1) * 512;
     g_sl_area = (uint64_t)start * 512;
     sl_say("the log goes to the stick, LBA ", start);
-    extern bool bkl_drop(void);
-    bkl_drop();                  /* nothing of the big lock's from here on */
     __asm__ volatile("sti");
     for (;;) {
         sl_flush();
@@ -117,7 +115,7 @@ void sticklog_panic_flush(void)
 /* a driver's step, on the stick before the next one, which may hang the
    machine. (They used the panic's one above: it never lets the USB waits
    give the core away again, so from the first step of i915 or the Wi-Fi
-   card on, every write to the stick held the big lock and a core with
+   card on, every write to the stick held a core with its
    interrupts off until it ended -- 30 ms stalls, hundreds in a boot. From
    a thread that may sleep: the write gives the core away as it waits.) */
 void sticklog_flush_now(void)

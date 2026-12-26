@@ -316,7 +316,7 @@ typedef struct {
 
 static TimerFd *g_timerfd[TIMERFD_SLOTS];
 /* the slots and what is in them: timers are set, read and waited for
-   without the big kernel lock (PipeWire's sound loop). Then g_wq_lock. */
+   from several cores (PipeWire's sound loop). Then g_wq_lock. */
 static Spinlock g_timer_lock = SPINLOCK_INIT("timerfd");
 
 static TimerFd *tslot(int idx) {

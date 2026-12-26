@@ -9,6 +9,7 @@
  * for their transfer event in place.
  */
 
+#include <wynland/kmutex.h>
 #include "usb_internal.h"
 #include <wynland/pci.h>
 #include <wynland/vmm.h>
@@ -145,7 +146,7 @@ static inline uint16_t le16(const uint8_t *p)
    moved to it in the middle of a write saw time go back, the unsigned
    difference came out huge, and a transfer still under way was "timed
    out" -- the stick never took a command after that, and whoever waited
-   for it with the big lock held stopped the machine. Signed, too: the
+   for it stopped the machine. Signed, too: the
    correction is good to a fraction of a microsecond, not to nothing. */
 uint64_t usb_tsc(void)
 {
@@ -165,11 +166,11 @@ static void usb_spin(void)
     __asm__ volatile("pause");
 }
 
-/* A wait that lets the rest of the machine run: the big kernel lock let
-   go and the core given up once a millisecond. These waits used to spin
-   with the lock held and interrupts off -- a phone's port reset (20-300
-   ms) or a control transfer stopped the boot core's clock, and with it
-   every key and frame (the stall watchdog caught usb_control). */
+/* A wait that lets the rest of the machine run: the core given up once a
+   millisecond. These waits used to spin with interrupts off -- a phone's
+   port reset (20-300 ms) or a control transfer stopped the boot core's
+   clock, and with it every key and frame (the stall watchdog caught
+   usb_control). */
 bool g_usb_no_relax;   /* a panic's flush (kernel/sticklog.c): no scheduler */
 static bool g_usb_may_sleep;   /* the boot is past usb_init(): the waits sleep */
 void usb_relax(uint64_t *last_ns)
@@ -180,20 +181,10 @@ void usb_relax(uint64_t *last_ns)
     uint64_t now = sched_clock_ns();
     if (now - *last_ns < 1000000ull) return;
     *last_ns = now;
-    extern bool bkl_drop(void);
-    extern void bkl_retake(bool had);
     /* Asleep, not just out of the way: with nothing else to run here a
-       yield came straight back, and the wait spun on. And the interrupts
-       as they were: a contended bkl_lock() comes back with them off, and
-       from then on the wait stopped the boot core's clock for as long as
-       the stick took (30+ ms, a few times a minute). */
-    uint64_t fl;
-    __asm__ volatile("pushfq; pop %0" : "=r"(fl) :: "memory");
-    bool had = bkl_drop();
+       yield came straight back, and the wait spun on. */
     if (g_usb_may_sleep) sched_sleep_ms(1);
     else sched_yield();
-    bkl_retake(had);
-    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 static void usb_delay_ms(uint32_t ms)
@@ -356,9 +347,25 @@ void usb_poll_thread(void *arg)
     }
 }
 
+/* One command and one control transfer at a time: their answers and the
+   transfer's buffer are the controller's and the driver's only ones, and the
+   poll thread (a device plugged in), the stick's users (its recovery) and
+   the network over USB all ask. The innermost mutex; not in a flush without
+   the scheduler (g_usb_no_relax): it may be what is stuck. */
+static KMutex g_ask = KMUTEX_INIT("usb control");
+static bool ask_begin(void)
+{
+    if (g_usb_no_relax) return false;
+    kmutex_lock(&g_ask);
+    return true;
+}
+static void ask_end(const bool *had) { if (*had) kmutex_unlock(&g_ask); }
+#define ASKING __attribute__((cleanup(ask_end), unused)) const bool asking_ = ask_begin()
+
 /* a command TRB: `control` is its third dword (type, slot, endpoint...) */
 static uint32_t usb_cmd_raw(UsbHc *hc, uint32_t control, uint64_t ptr, uint32_t *out_slot)
 {
+    ASKING;
     uint64_t fl = spin_lock_irqsave(&g_usb_lock);
     hc->cmd_done = false;
     usb_ring_push(&hc->cmd_ring, ptr, 0, control);
@@ -389,6 +396,7 @@ uint32_t usb_cmd(UsbHc *hc, uint32_t type, uint32_t slot, uint64_t ptr, uint32_t
    and the device's own halt cleared (CLEAR_FEATURE ENDPOINT_HALT). */
 static void usb_recover_ep(UsbDev *d, uint8_t ep_id, UsbRing *ring, bool halted)
 {
+    ASKING;
     uint32_t ep = ((uint32_t)ep_id << 16) | ((uint32_t)d->slot << 24);
     usb_cmd_raw(d->hc, (halted ? 14u : 15u) << 10 | ep, 0, NULL);
 
@@ -414,6 +422,7 @@ void usb_restart_ep(UsbDev *d, uint8_t ep_id, UsbRing *ring) { usb_recover_ep(d,
 bool usb_control(UsbDev *d, uint8_t rt, uint8_t req, uint16_t val, uint16_t idx,
                  void *buf, uint16_t len, bool in)
 {
+    ASKING;
     if (len > 512) len = 512;
     if (len && !in) memcpy(g_ctl_buf, buf, len);
     if (len && in) memset(g_ctl_buf, 0, len);   /* a short answer: the rest reads as zero */
@@ -568,9 +577,7 @@ bool usb_bulk_xfer(UsbDev *d, uint8_t ep_id, UsbRing *ring, uint64_t phys,
     usb_db(d, ep_id);
     spin_unlock_irqrestore(&g_usb_lock, fl);
 
-    /* the stick's answer (1-50 ms a write, 100+ while it tidies itself):
-       not with the big lock held -- the stick log writes every second
-       (kernel/sticklog.c), and the whole kernel waited for the stick */
+    /* the stick's answer (1-50 ms a write, 100+ while it tidies itself) */
     extern uint64_t sched_clock_ns(void);
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     uint64_t limit = (uint64_t)timeout_ms * 5000000ULL;
@@ -1298,8 +1305,10 @@ static void port_scan(void)
         if (!hub->used || !hub->is_hub || !hub->hub_nports) continue;
         if (hub->hub_ep) {
             if (!hub->hub_pending) continue;
+            uint64_t fl = spin_lock_irqsave(&g_usb_lock);   /* (hub_event() adds to them) */
             uint32_t bits = hub->hub_bits;
             hub->hub_bits = 0;
+            spin_unlock_irqrestore(&g_usb_lock, fl);
             for (uint32_t p = 1; p <= hub->hub_nports && hub->used; p++)
                 if (bits & (1u << p)) hub_port_check(hub, p, false);
             if (hub->used && hub->hub_ep) hub_submit(hub);

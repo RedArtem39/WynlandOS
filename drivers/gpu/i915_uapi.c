@@ -26,8 +26,7 @@
  * clients, objects, handles, VMs, contexts, syncobjs, the engines' queues
  * -- taken by every entry from a thread and by the engines' threads for
  * their bookkeeping (taking a request off the queue, its objects, the
- * client's count of queued work, its fences). Nothing here needs the big
- * kernel lock. Never held while waiting: a wait (for the GPU, another
+ * client's count of queued work, its fences). Never held while waiting: a wait (for the GPU, another
  * engine, a fence) gives it back meanwhile (mtx_sleep_ms, mtx_wait), so
  * the engines' threads can finish what is waited for -- and so another
  * thread of the program may have closed a handle or a context by the time
@@ -914,7 +913,6 @@ static void eng_thread(void *arg)
 {
     extern uint64_t timer_get_ms(void);
     Queue *q = &g_q[(uintptr_t)arg];
-    bkl_drop();                                       /* (a thread starts with the big lock, and has it again after each sleep) */
     for (;;) {
         uint64_t seq = waitqueue_seq();
         /* the head read without the mutex: only this thread takes requests

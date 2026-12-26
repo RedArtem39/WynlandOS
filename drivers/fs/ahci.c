@@ -239,37 +239,36 @@ static uint8_t *bounce(void)
    image on a Windows drive can take seconds). One command at a time, by
    g_disk: the filesystem's mutex does not see to that, its flush writes
    without it. The innermost one: nothing else is asked for under it.
-   A thread whose filesystem work touches nothing of the big kernel lock's
-   (Thread.fs_unlocked) gives the big lock back for the wait: the other
-   cores go on meanwhile. Any other waits in the big lock, and is not
-   switched away on its core (Thread.no_preempt) -- it may hold pointers
-   into what the big lock guards. (The timer's kill-a-dead-thread path
-   only acts on interrupted user code, never on a kernel wait like this.) */
+   The thread keeps its core for the wait (kernel code is not preempted);
+   the others go on. */
 static volatile bool g_ahci_irq_ok;
-/* time in disk commands, for the big lock's profile (kernel/smp.c) */
-volatile uint64_t g_disk_cyc, g_disk_cmds;
-static uint64_t g_disk_t0;
+/* time in disk commands, for the thread dump */
+static volatile uint64_t g_disk_cyc, g_disk_cmds;
+static uint64_t g_disk_t0;       /* (one command at a time: g_disk) */
 
-/* True: a wait others run beside -- the big lock given back if it was held
-   (disk_wait_end() retakes it then), or never taken */
-static bool g_disk_had;       /* (one command at a time: g_disk) */
-bool disk_wait_begin(void)
+void disk_wait_begin(void)
 {
-    Thread *t = sched_current();
     g_disk_t0 = __builtin_ia32_rdtsc();
     g_ahci_irq_ok = true;
-    if (t && t->fs_unlocked) { g_disk_had = bkl_drop(); return true; }
-    if (t) t->no_preempt++;
-    return false;
 }
-void disk_wait_end(bool dropped)
+void disk_wait_end(void)
 {
-    Thread *t = sched_current();
     g_disk_cyc += __builtin_ia32_rdtsc() - g_disk_t0;
     g_disk_cmds++;
     g_ahci_irq_ok = false;
-    if (dropped) bkl_retake(g_disk_had);
-    else if (t) t->no_preempt--;
+}
+void disk_stats_dump(void)
+{
+    extern uint64_t net_tsc_ms(void);
+    extern void uint_to_str(uint64_t val, char *buf);
+    char b[24];
+    if (!net_tsc_ms()) return;
+    serial_write_string("disk since the last dump: ");
+    uint_to_str(g_disk_cyc / net_tsc_ms(), b); serial_write_string(b);
+    serial_write_string(" ms in ");
+    uint_to_str(g_disk_cmds, b); serial_write_string(b);
+    serial_write_string(" commands\r\n");
+    g_disk_cyc = g_disk_cmds = 0;
 }
 void disk_wait_step(void)
 {
@@ -304,7 +303,7 @@ static bool disk_read(uint32_t lba, uint32_t count, void *buf) {
        back damaged. Interrupts stay off for the whole command. */
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    bool dropped = disk_wait_begin();
+    disk_wait_begin();
     bool ok = true;
     if (dma_contiguous(buf, count * 512)) {
         ok = ahci_read_hw(lba, count, buf);
@@ -319,7 +318,7 @@ static bool disk_read(uint32_t lba, uint32_t count, void *buf) {
             done += n;
         }
     }
-    disk_wait_end(dropped);
+    disk_wait_end();
     if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     return ok;
 }
@@ -427,7 +426,7 @@ static bool disk_write(uint32_t lba, uint32_t count, const void *buf) {
     if (nvme_ok()) return nvme_write(lba, count, buf);
     uint64_t rflags;   /* see ahci_read(): one command at a time, contiguous DMA */
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    bool dropped = disk_wait_begin();
+    disk_wait_begin();
     bool ok = true;
     if (dma_contiguous(buf, count * 512)) {
         ok = ahci_write_hw(lba, count, buf);
@@ -442,7 +441,7 @@ static bool disk_write(uint32_t lba, uint32_t count, const void *buf) {
             done += n;
         }
     }
-    disk_wait_end(dropped);
+    disk_wait_end();
     if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     return ok;
 }

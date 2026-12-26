@@ -69,7 +69,8 @@ signatures and checksums checked: `leaf install htop`.
 ## The kernel
 
 - UEFI boot through our own loader; a higher-half kernel; SMP on every core
-  with an EEVDF scheduler (much of the kernel still under one big lock).
+  with an EEVDF scheduler; every subsystem has its own locks, no big kernel
+  lock.
 - Clocks: HPET/CPUID-calibrated TSC, the APIC timer as the tick (machines
   without a PIT), each core's TSC offset corrected.
 - Per-process address spaces with demand paging, copy-on-write `fork()`,

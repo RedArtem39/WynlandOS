@@ -1,8 +1,7 @@
 /*
  * WynlandOS - Symmetric multiprocessing: the other CPU cores
  * ==========================================================
- * See include/wynland/smp.h for the model (one kernel lock, user code on
- * every core). Here: the lock itself, the local APIC (each core's
+ * See include/wynland/smp.h for the model. Here: the local APIC (each core's
  * interrupt controller: its timer, inter-processor interrupts), finding
  * the cores (ACPI MADT), starting them (INIT-SIPI-SIPI through
  * kernel/ap_trampoline.asm) and TLB shootdowns.
@@ -23,10 +22,6 @@ extern uint64_t timer_get_ms(void);
 
 Cpu g_cpus[MAX_CPUS];
 volatile uint32_t g_cpu_count = 1;
-volatile int32_t g_bkl_owner = 0;        /* the boot core holds it from the start */
-volatile uint32_t g_deferred_due;
-static volatile uint32_t g_bkl_waiters;
-static volatile uint32_t g_bkl_rt;       /* of them real-time threads: the lock is theirs next */
 
 static inline uint64_t rdmsr(uint32_t msr)
 {
@@ -85,258 +80,7 @@ void smp_tlb_poll(void)
     tlb_poll(this_cpu());
 }
 
-/* ---- the big kernel lock -------------------------------------------------- */
-
-static inline bool bkl_try(int32_t me)
-{
-    int32_t expect = -1;
-    return __atomic_compare_exchange_n(&g_bkl_owner, &expect, me, false,
-                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
-}
-
-/* ---- who holds the lock how long (the thread dump prints it) ----------
-   By the syscall the holding thread is in (its last one), 512: an idle
-   core or an interrupt. Plus how long cores waited for it. */
-#define BKL_PROF_KEYS 520   /* syscalls, 511 exception, 512 idle, 513+ read/write by kind */
-static uint64_t g_bkl_t0;
-static uint64_t g_hold_cyc[BKL_PROF_KEYS], g_hold_n[BKL_PROF_KEYS], g_hold_max[BKL_PROF_KEYS];
-static volatile uint64_t g_wait_cyc;
-
-/* since when, by the kernel's clock: the TSC is this core's own, another
-   core's may be 200 ms off */
-static volatile uint64_t g_bkl_since;
-static inline uint64_t bkl_clock(void) { extern uint64_t sched_clock_ns(void); return sched_clock_ns(); }
-
-/* how long the lock has been held in one go, ms, and by which core: for
-   the watch over it (kernel/stallwatch.c); 0: free */
-uint64_t bkl_held_ms(int32_t *cpu)
-{
-    int32_t o = g_bkl_owner;
-    uint64_t t0 = g_bkl_since, now = bkl_clock();
-    *cpu = o;
-    return o < 0 || !t0 || now < t0 ? 0 : (now - t0) / 1000000;
-}
-
-static inline void bkl_took(void)
-{
-    g_bkl_t0 = __builtin_ia32_rdtsc();
-    g_bkl_since = bkl_clock();
-}
-
-static inline void bkl_account(void)
-{
-    uint64_t dt = __builtin_ia32_rdtsc() - g_bkl_t0;
-    Cpu *c = this_cpu();
-    Thread *t = c->current;
-    uint32_t k = (!t || t == c->idle || t->last_syscall >= 512) ? 512 : (uint32_t)t->last_syscall;
-    if (c->prof_exc) { k = 511; c->prof_exc = false; }
-    else if (t && t != c->idle && t->prof_sub && t->prof_sub < 7) k = 512 + t->prof_sub;
-    g_hold_cyc[k] += dt;
-    g_hold_n[k]++;
-    if (dt > g_hold_max[k]) g_hold_max[k] = dt;
-}
-
-void bkl_profile_dump(void)
-{
-    extern uint64_t net_tsc_ms(void);
-    extern void uint_to_str(uint64_t val, char *buf);
-    uint64_t per_ms = net_tsc_ms();
-    if (!per_ms) return;
-    uint64_t total = 0;
-    for (int k = 0; k < BKL_PROF_KEYS; k++) total += g_hold_cyc[k];
-    char b[24];
-    serial_write_string("kernel lock since the last dump: held ");
-    uint_to_str(total / per_ms, b); serial_write_string(b);
-    serial_write_string(" ms, waited for ");
-    uint_to_str(g_wait_cyc / per_ms, b); serial_write_string(b);
-    serial_write_string(" ms (all cores); disk commands ");
-    {
-        extern volatile uint64_t g_disk_cyc, g_disk_cmds;
-        uint_to_str(g_disk_cyc / per_ms, b); serial_write_string(b);
-        serial_write_string(" ms in ");
-        uint_to_str(g_disk_cmds, b); serial_write_string(b);
-        g_disk_cyc = g_disk_cmds = 0;
-    }
-    serial_write_string("; longest holders:\r\n");
-    for (int shown = 0; shown < 10; shown++) {
-        int best = -1;
-        for (int k = 0; k < BKL_PROF_KEYS; k++)
-            if (g_hold_cyc[k] && (best < 0 || g_hold_cyc[k] > g_hold_cyc[best])) best = k;
-        if (best < 0) break;
-        static const char *const subs[] = { "", "console", "file", "pty", "tcp/udp", "other", "seccomp process" };
-        if (best > 512) { serial_write_string(best == 518 ? "  lock-free syscall of a " : "  read/write on "); serial_write_string(subs[best - 512]); }
-        else serial_write_string(best == 512 ? "  idle/interrupt" : best == 511 ? "  exception (page fault)" : "  syscall ");
-        if (best < 511) { uint_to_str((uint64_t)best, b); serial_write_string(b); }
-        serial_write_string(": ");
-        uint_to_str(g_hold_cyc[best] / per_ms, b); serial_write_string(b);
-        serial_write_string(" ms in ");
-        uint_to_str(g_hold_n[best], b); serial_write_string(b);
-        serial_write_string(", longest ");
-        uint_to_str(g_hold_max[best] * 1000 / per_ms, b); serial_write_string(b);
-        serial_write_string(" us\r\n");
-        g_hold_cyc[best] = 0;      /* shown: out of the next round, and reset */
-        g_hold_n[best] = 0;
-        g_hold_max[best] = 0;
-    }
-    for (int k = 0; k < BKL_PROF_KEYS; k++) g_hold_cyc[k] = g_hold_n[k] = g_hold_max[k] = 0;
-    g_wait_cyc = 0;
-}
-
-/* Cores asleep (hlt) until the lock is free, a bit each: whoever releases
-   it wakes them with an IPI. A waiter spins only briefly -- a virtual CPU
-   spinning for long steals the host CPU from the emulator thread that
-   serves the devices (virtio-gpu flushes then time out). */
-static volatile uint32_t g_bkl_sleepers;
 static void lapic_send_ipi(uint32_t apic_id, uint32_t icr);
-
-static void bkl_sleep_while_held(Cpu *c)
-{
-    uint32_t bit = 1u << c->id;
-    __atomic_or_fetch(&g_bkl_sleepers, bit, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&g_bkl_owner, __ATOMIC_SEQ_CST) != -1 && c->tlb_asked == c->tlb_done)
-        __asm__ volatile("sti; hlt; cli" ::: "memory");   /* the wake IPI, a TLB IPI or the tick */
-    __atomic_and_fetch(&g_bkl_sleepers, ~bit, __ATOMIC_SEQ_CST);
-    tlb_poll(c);
-}
-
-/* The lock free again (a full barrier: a waiter that went to sleep after
-   it looked is in g_bkl_sleepers by then), and the sleepers woken. */
-static void bkl_release_raw(void)
-{
-    bkl_account();
-    __atomic_exchange_n(&g_bkl_owner, -1, __ATOMIC_SEQ_CST);
-    uint32_t s = __atomic_load_n(&g_bkl_sleepers, __ATOMIC_SEQ_CST);
-    for (uint32_t i = 0; s && i < g_cpu_count; i++)
-        if (s & (1u << i)) lapic_send_ipi(g_cpus[i].apic_id, VEC_IPI_WAKE);
-}
-
-void bkl_lock(void)
-{
-    Cpu *c = this_cpu();
-    int32_t me = (int32_t)c->id;
-    if (c->current && c->current != c->idle) c->current->bkl = true;
-    if (g_bkl_owner == me) return;
-    if (__builtin_expect(g_lockdep, 0)) lockdep_sleep(NULL);   /* a spinning wait for whoever wants that spinlock */
-    __atomic_add_fetch(&g_bkl_waiters, 1, __ATOMIC_RELAXED);
-    bool rt = c->current && c->current->rt_prio;
-    if (rt) __atomic_add_fetch(&g_bkl_rt, 1, __ATOMIC_RELAXED);
-    uint32_t spins = 0;
-    uint64_t w0 = __builtin_ia32_rdtsc();
-    while ((!rt && __atomic_load_n(&g_bkl_rt, __ATOMIC_RELAXED)) || !bkl_try(me)) {
-        /* Interrupts on while waiting: the holder may wait for the clock
-           (the boot core's PIT tick: a millisecond sleep, a timeout) or
-           for this core to flush its TLB. A handler that comes in finds
-           the lock busy and leaves its work (include/wynland/smp.h). */
-        while (__atomic_load_n(&g_bkl_owner, __ATOMIC_RELAXED) != -1 ||
-               (!rt && __atomic_load_n(&g_bkl_rt, __ATOMIC_RELAXED))) {
-            __asm__ volatile("sti; pause; cli" ::: "memory");
-            tlb_poll(c);
-            if (++spins >= 2000) {
-                spins = 0;
-                bkl_sleep_while_held(c);
-            }
-        }
-    }
-    bkl_took();
-    if (rt) __atomic_sub_fetch(&g_bkl_rt, 1, __ATOMIC_RELAXED);
-    w0 = __builtin_ia32_rdtsc() - w0;
-    g_wait_cyc += w0;
-    if (c->current) {
-        Thread *t = c->current;
-        t->bkl_wait_cyc += w0;
-        if ((uint32_t)(w0 >> 10) > t->bkl_wait_top) { t->bkl_wait_top = (uint32_t)(w0 >> 10); t->bkl_wait_sys = (uint32_t)t->last_syscall; }
-    }
-    __atomic_sub_fetch(&g_bkl_waiters, 1, __ATOMIC_RELAXED);
-}
-
-void bkl_release_mine(void)
-{
-    if (this_cpu()->current) this_cpu()->current->bkl = false;
-    if (g_bkl_owner != (int32_t)this_cpu()->id) return;
-    {   /* the running thread ran off the bottom of its kernel stack */
-        Thread *t = this_cpu()->current;
-        if (t && t->stack_orig && t->stack_orig[0] != KSTACK_GUARD) {
-            extern void uint_to_str(uint64_t val, char *buf);
-            char b[24];
-            serial_write_string("SMP: KERNEL STACK OVERFLOW, thread ");
-            uint_to_str(t->id, b);
-            serial_write_string(b);
-            serial_write_string("\r\n");
-            t->stack_orig[0] = KSTACK_GUARD;
-        }
-    }
-    if (g_deferred_due) smp_run_deferred();
-    bkl_release_raw();
-}
-
-void bkl_irq_leave(void)
-{
-    if (g_bkl_owner != (int32_t)this_cpu()->id) return;
-    if (g_deferred_due) smp_run_deferred();
-    bkl_release_raw();
-}
-
-bool bkl_drop(void)
-{
-    Cpu *c = this_cpu();
-    if (g_bkl_owner != (int32_t)c->id) return false;
-    if (c->current) c->current->bkl = false;
-    if (g_deferred_due) smp_run_deferred();
-    bkl_release_raw();
-    return true;
-}
-
-bool bkl_take(void)
-{
-    uint64_t f;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(f));
-    const bool mine = g_bkl_owner == (int32_t)this_cpu()->id;
-    if (!mine) bkl_lock();
-    if (f & 0x200) __asm__ volatile("sti");
-    return !mine;
-}
-
-void bkl_retake(bool had)
-{
-    if (had) bkl_lock();
-}
-
-void bkl_switch_out(void)
-{
-    if (g_bkl_owner == (int32_t)this_cpu()->id) bkl_release_raw();
-}
-
-int bkl_irq_enter(void)
-{
-    int32_t me = (int32_t)this_cpu()->id;
-    if (g_bkl_owner == me) return 0;
-    if (!bkl_try(me)) return -1;
-    bkl_took();
-    return 1;
-}
-
-void bkl_relax(void)
-{
-    if (g_cpu_count <= 1) return;
-    Cpu *c = this_cpu();
-    if (g_bkl_owner != (int32_t)c->id) return;
-    if (g_deferred_due) smp_run_deferred();
-    if (!g_bkl_waiters) return;
-    uint64_t f = irq_save();
-    bkl_release_raw();
-    /* long enough for a spinning core to see it free and take it */
-    for (int i = 0; i < 200 && __atomic_load_n(&g_bkl_owner, __ATOMIC_RELAXED) == -1; i++)
-        __builtin_ia32_pause();
-    bkl_lock();
-    irq_restore(f);
-}
-
-void smp_run_deferred(void)
-{
-    if (!__atomic_exchange_n(&g_deferred_due, 0, __ATOMIC_ACQ_REL)) return;
-    extern void irq_deferred_work(void);
-    irq_deferred_work();
-}
 
 /* ---- local APIC ----------------------------------------------------------- */
 
@@ -557,8 +301,8 @@ void tlb_shootdown(void *pml4)
     uint64_t f = irq_save();
     uint32_t pending = 0, want[MAX_CPUS];
     /* the page table writes before the look at which tables each core has
-       loaded: a core that loads them after this (the scheduler switches
-       without the kernel lock) reads the new entries */
+       loaded: a core that loads them after this (the scheduler asks
+       nobody) reads the new entries */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (uint32_t i = 0; i < g_cpu_count; i++) {
         Cpu *c = &g_cpus[i];

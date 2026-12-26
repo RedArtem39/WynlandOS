@@ -73,19 +73,28 @@ Process *procfs_target(const char *path, const char **rest)
     return p;
 }
 
-/* the next process the reader sees with a PID (its own numbering) of at
-   least `from`: that PID, 0 when there is none -- /proc's listing */
-uint64_t procfs_next_pid(uint64_t from)
+/* the processes the reader sees with a PID (its own numbering) of at least
+   `from`: the lowest `max` of those, in order; how many -- /proc's listing.
+   Many at a time: one walk of the list for each name held the boot core
+   over 30 ms with a few thousand processes ending. */
+uint32_t procfs_next_pids(uint64_t from, uint32_t *out, uint32_t max)
 {
     Process *me = sched_current() ? sched_current()->proc : NULL;
-    uint64_t best = 0;
+    uint32_t n = 0;
     for (Process *p = process_list_head(); p; p = p->next) {
         if (p->pid == 0 || p->reaped) continue;
         uint64_t l = pid_to_ns(p->pid, me);
-        if (!l || l < from) continue;
-        if (!best || l < best) best = l;
+        if (!l || l < from || l > 0x7FFFFFF0u) continue;
+        if (n == max && l >= out[n - 1]) continue;
+        uint32_t i = n < max ? n++ : n - 1;
+        for (; i && out[i - 1] > l; i--) out[i] = out[i - 1];
+        out[i] = (uint32_t)l;
     }
-    return best;
+    /* (system calls run with interrupts off: a moment for them) */
+    uint64_t f;
+    __asm__ volatile("pushfq; pop %0" : "=r"(f));
+    if (!(f & 0x200)) __asm__ volatile("sti; nop; cli" ::: "memory");
+    return n;
 }
 
 /* /proc/PID/task: the process's threads, in the reader's numbering, at

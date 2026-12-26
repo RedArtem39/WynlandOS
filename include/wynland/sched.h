@@ -120,8 +120,7 @@ typedef struct Thread {
                                  away keeps being "on" its core until the switch
                                  is done, and a killed one may still run there. */
     /* ---- EEVDF (kernel/sched.c) ---- */
-    uint64_t core_wait_ns, bkl_wait_cyc;   /* so far: ready without a core; waiting for the big lock (this core's TSC) */
-    uint32_t bkl_wait_top, bkl_wait_sys;   /* the longest one lately (units of 1024 cycles) and the system call it was in */
+    uint64_t core_wait_ns;    /* so far: ready without a core */
     uint64_t mtx_wait_ns;     /* and for the kernel's mutexes (kernel/kmutex.c), the last one's name */
     const char *mtx_wait_name;
     uint8_t  rt_prio;         /* SCHED_FIFO/SCHED_RR: 1..99, before every ordinary thread; 0: ordinary */
@@ -141,20 +140,6 @@ typedef struct Thread {
     uint64_t timer_ms;        /* wake-up time while on the timer list */
     struct Thread *rq_next, *rq_prev;
     struct Thread *tm_next;
-    /* in a big-kernel-lock section (include/wynland/smp.h): the lock is
-       given back while the thread is switched away and taken again before
-       it goes on */
-    bool     bkl;
-    /* the big lock's profile (kernel/smp.c): what this read()/write() is
-       on -- 1 console, 2 file, 3 pty, 4 tcp/udp, 5 other; 0 by syscall */
-    uint8_t  prof_sub;
-    /* > 0: the timer does not switch this thread away (a disk command it
-       waits for in the big lock: drivers/fs/ahci.c) */
-    uint32_t no_preempt;
-    /* the filesystem work under way touches nothing of the big lock's but
-       its own (data through a kernel buffer): a disk command gives the big
-       lock back while it waits (drivers/fs/ahci.c) */
-    bool     fs_unlocked;
     bool     fs_as_root;             /* the kernel's own file work on its behalf: root's (kernel/sandbox.c kernel_fs()) */
     /* the open files its system call works on (kernel/syscall.c fd_hold()):
        their numbers, and the wrappers those meant when the call began */
@@ -266,8 +251,6 @@ Thread *thread_new(void (*entry)(void *), void *arg, struct Process *proc, uint6
 void thread_start(Thread *t);
 Thread *sched_current(void);
 void sched_preempt_tick(void);
-extern volatile int g_sched_no_preempt;   /* > 0: no switching on the timer tick (any core);
-                                             one thread's own: Thread.no_preempt */
 void sched_print_tasks(BootInfo *info, uint32_t bg_color);
 Thread *sched_get_thread_list(void);
 /* t is to die: TERMINATED, freed by the reaper once no core runs it.
@@ -297,8 +280,7 @@ int64_t sched_block_ms(void *wq, uint64_t wake_deadline_ms);
    (0 = plain yield). Not a spin: the CPU is free for the whole sleep. */
 void sched_sleep_ms(uint64_t ms);
 /* Same, but not at all (or no longer) once a signal that will be
-   delivered is pending: -EINTR then. Race-free against the sender, so a
-   sleep outside the big kernel lock does not miss it. */
+   delivered is pending: -EINTR then. Race-free against the sender. */
 int64_t sched_sleep_ms_intr(uint64_t ms);
 /* sched_block() for a wait queue under a spinlock of its own: called with
    `l` held (interrupts off), which is let go once the thread is parked --

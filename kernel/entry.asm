@@ -128,8 +128,6 @@ section .text
 %include "fpu.inc"
 %include "percpu.inc"
 extern exception_handler
-extern bkl_lock
-extern bkl_release_mine
 
 isr_common_stub:
     cld                      ; kernel code assumes the direction flag clear
@@ -152,16 +150,12 @@ isr_common_stub:
 
     ; Interrupted USER code: save its x87/SSE state (kernel C code uses
     ; SSE). CS sits after 15 saved GPRs + vector + error code + RIP.
-    ; From user mode also: this core's data (GS) and the kernel lock.
+    ; From user mode also: this core's data (GS).
     test qword [rsp + 144], 3
     jz .exception_handler_nosave
     swapgs
     mov rbx, [gs:CPU_FX_USER]
     FPU_SAVE rbx
-    ; a page fault: the C handler takes the big lock if it needs it
-    cmp qword [rsp + 120], 14
-    je .exception_handler_nosave
-    call bkl_lock
 .exception_handler_nosave:
 
     ; First argument to System V ABI is RDI (pointer to registers on stack)
@@ -174,7 +168,6 @@ isr_common_stub:
     ; thread's again even if we were switched away meanwhile)
     test qword [rsp + 144], 3
     jz .exception_handler_norestore
-    call bkl_release_mine
     mov rbx, [gs:CPU_FX_USER]
     FPU_RESTORE rbx
     swapgs
@@ -222,7 +215,7 @@ isr%1:
 ; The NMI: may come anywhere -- between a syscall's first instruction and
 ; its swapgs (the user's stack and GS), in the middle of an SSE copy. So a
 ; stack of its own (the TSS's IST1, kernel/gdt.c), the FPU registers saved
-; whatever was interrupted, no GS and no kernel lock.
+; whatever was interrupted, no GS.
 extern nmi_handler
 global isr2
 isr2:
@@ -334,8 +327,7 @@ irq_common_stub:
 
     ; Interrupted USER code: save its x87/SSE state (kernel C code uses
     ; SSE). CS sits after 15 saved GPRs + vector + error code + RIP.
-    ; From user mode also this core's data (GS). The kernel lock is the C
-    ; handler's business: it never waits for it (include/wynland/smp.h).
+    ; From user mode also this core's data (GS).
     test qword [rsp + 144], 3
     jz .irq_handler_nosave
     swapgs
@@ -353,7 +345,6 @@ irq_common_stub:
     ; thread's again even if we were switched away meanwhile)
     test qword [rsp + 144], 3
     jz .irq_handler_norestore
-    call bkl_release_mine    ; if the handler took it (and kept it: it switched threads)
     mov rbx, [gs:CPU_FX_USER]
     FPU_RESTORE rbx
     swapgs

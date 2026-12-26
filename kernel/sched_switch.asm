@@ -10,7 +10,6 @@ global thread_trampoline
 global fork_child_entry
 extern thread_exit
 extern sched_thread_start
-extern bkl_release_mine
 %include "fpu.inc"
 %include "percpu.inc"
 
@@ -45,8 +44,8 @@ context_switch:
 ; R12 = thread entry point function
 ; R13 = argument to pass to thread entry point
 thread_trampoline:
-    ; the scheduler's lock goes (held across the switch that got here),
-    ; the big kernel lock comes (kernel/sched.c sched_finish())
+    ; the scheduler's lock goes (held across the switch that got here:
+    ; kernel/sched.c sched_finish())
     call sched_thread_start
     ; Align stack and call entry function (arg in RDI)
     mov rdi, r13
@@ -88,12 +87,8 @@ thread_trampoline:
 ; r11=32,r10=40,r9=48,r8=56,rdx=64,rsi=72,rdi=80,rbx=88,rbp=96,rip=104,
 ; rflags=112,rsp=120.
 fork_child_entry:
-    ; the kernel lock goes back (on the way to user mode), then the
-    ; child's user x87/SSE state (a copy of the parent's, see
+    ; the child's user x87/SSE state (a copy of the parent's, see
     ; thread_create_ex_tls())
-    push rdi                 ; also aligns the stack for the call
-    call bkl_release_mine
-    pop rdi
     mov rcx, [gs:CPU_FX_USER]
     FPU_RESTORE rcx
     mov rax, rdi             ; rax = base pointer to the copied SyscallRegs

@@ -25,8 +25,7 @@ static void wait_for(KRwLock *l, Thread *me, bool excl, uint64_t *f)
     uint32_t *want = excl ? &l->wwait : &l->rwait, *asleep = excl ? &l->wsleep : &l->rsleep;
     WaitQueue *q = excl ? &l->wq : &l->rq;
     const uint64_t t0 = sched_clock_ns(), ms0 = timer_get_ms();
-    /* (not awake with the big lock: whoever has this one may want it) */
-    const bool awake = g_cpu_count > 1 && g_bkl_owner != (int32_t)this_cpu()->id;
+    const bool awake = g_cpu_count > 1;
     bool told = false;
     (*want)++;
     while (!(excl ? writer_may(l, me) : reader_may(l, true))) {

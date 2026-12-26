@@ -7,6 +7,7 @@
  * states (S5) and reset, MADT access for SMP, MCFG/ECAM PCI config space.
  */
 
+#include <wynland/spinlock.h>
 #include <wynland/acpi.h>
 #include <wynland/vmm.h>
 #include <wynland/memlayout.h>
@@ -870,6 +871,8 @@ bool acpi_pci_cfg_rw(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_
         }
     }
     if (seg != 0 || off > 0xFF) return false;
+    extern Spinlock g_pci_lock;                 /* (drivers/pci/pci.c: the ports are one for all) */
+    uint64_t fl = spin_lock_irqsave(&g_pci_lock);
     pio_out32(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (off & 0xFC));
     uint16_t port = (uint16_t)(0xCFC + (off & 3));
     if (write) {
@@ -879,5 +882,6 @@ bool acpi_pci_cfg_rw(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_
     } else {
         *val = width == 1 ? pio_in8(port) : width == 2 ? pio_in16(port) : pio_in32(port);
     }
+    spin_unlock_irqrestore(&g_pci_lock, fl);
     return true;
 }

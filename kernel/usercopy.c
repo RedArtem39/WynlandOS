@@ -86,8 +86,7 @@ bool user_probe_read(uint64_t addr, uint64_t len)
 /* Every copy goes through uaccess_copy() (kernel/uaccess.asm): a fault on
    it is resolved by the fault handler (demand paging, copy on write) or
    becomes -EFAULT. A check of the page tables first and a plain memcpy
-   after is not enough even in the big lock: the check may bring in a file
-   page, sleep on the filesystem's mutex and give the lock back -- another
+   after is not enough: another
    thread of the process then unmaps what was checked, and the memcpy was
    a kernel crash. */
 int copy_from_user(void *kdst, const void *usrc, uint64_t len)

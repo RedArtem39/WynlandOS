@@ -10,10 +10,8 @@
  * boot.cfg "lockdep=1" (the autotests turn it on too). Off, a lock costs
  * one test of a flag more.
  *
- * lockdep_enter()/lockdep_leave() name a lock that is not there yet: the
- * page fault handler and the calls that change an address space say
- * "memory", as the lock that will take the big kernel lock's place there --
- * a bad order around it shows before the lock exists.
+ * lockdep_enter()/lockdep_leave() name a lock that is not there yet: a bad
+ * order around it shows before the lock exists.
  */
 #pragma once
 #include <wynland/types.h>
@@ -26,7 +24,7 @@ void lockdep_start(void);
    trylock -- it cannot wait, so it makes no order. ip: who takes it */
 void lockdep_take(const char *name, bool spin, bool tried, void *ip);
 void lockdep_drop(const char *name, bool spin);
-/* about to sleep (or to wait for the big kernel lock): no spinlock may be
+/* about to sleep: no spinlock may be
    held but the one let go on the way (NULL: none) */
 void lockdep_sleep(const char *but);
 

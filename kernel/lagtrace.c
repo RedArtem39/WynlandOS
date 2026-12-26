@@ -81,8 +81,8 @@ void lag_report(void)
 {
     extern void stall_report(void);
     stall_report();
-    /* one core at a time (it is called without the big kernel lock now:
-       DRM's page flips, console writes from several cores) */
+    /* one core at a time (DRM's page flips, console writes call
+       it from several) */
     static volatile int busy;
     if (timer_ms - g_since < 2000 || __atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
     if (timer_ms - g_since < 2000) { __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); return; }

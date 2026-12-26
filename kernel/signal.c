@@ -653,11 +653,12 @@ static void end_if_over(Thread *t)
     thread_exit();
 }
 
-/* every system call's way out, without the big lock. What RAX gets. */
+/* every system call's way out. What RAX gets. */
 uint64_t signal_deliver_check(void *regs_v, uint64_t sysret) {
     Regs *regs = (Regs *)regs_v;
     Thread *t = sched_current();
     if (!t || !t->proc || t->proc->pid == 0) return sysret;
+    if (this_cpu()->resched) sched_preempt_tick();
     bool todo = __atomic_load_n(&t->sig_todo, __ATOMIC_SEQ_CST);
     if (__builtin_expect(!todo && !t->sig_restore_mask && t->state != THREAD_STATE_TERMINATED &&
                          !__atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE), 1)) return sysret;
@@ -709,8 +710,7 @@ void signal_irq_exit(InterruptRegisters *r)
 
 /* A crash the program's own handler takes (a browser's crash reporter): it
    used to leave no trace here, and "a tab died" could not be told from
-   anything else. The first three of a process; engines also fault on purpose.
-   The callers need the big lock, which a page fault holds. */
+   anything else. The first three of a process; engines also fault on purpose. */
 static void tell_caught(Process *p, int sig, const InterruptRegisters *r, uint64_t cr2)
 {
     if (__atomic_fetch_add(&p->faults_said, 1, __ATOMIC_RELAXED) >= 3) return;

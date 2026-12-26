@@ -255,7 +255,7 @@ bool nvme_read(uint32_t lba, uint32_t count, void *buf)
     if (!g_ok || count == 0) return g_ok;
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    bool dropped = disk_wait_begin();
+    disk_wait_begin();
     bool ok = true;
     uint8_t *out = (uint8_t *)buf;
 
@@ -274,7 +274,7 @@ bool nvme_read(uint32_t lba, uint32_t count, void *buf)
         done += n;
     }
 
-    disk_wait_end(dropped);
+    disk_wait_end();
     if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     return ok;
 }
@@ -284,7 +284,7 @@ bool nvme_write(uint32_t lba, uint32_t count, const void *buf)
     if (!g_ok || count == 0) return g_ok;
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    bool dropped = disk_wait_begin();
+    disk_wait_begin();
     bool ok = true;
     const uint8_t *in = (const uint8_t *)buf;
 
@@ -302,7 +302,7 @@ bool nvme_write(uint32_t lba, uint32_t count, const void *buf)
         done += n;
     }
 
-    disk_wait_end(dropped);
+    disk_wait_end();
     if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     return ok;
 }

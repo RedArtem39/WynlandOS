@@ -9,8 +9,8 @@
  * rt_sigreturn restores the interrupted context from a KERNEL-SIDE copy of
  * the frame.
  *
- * All of it is under Process.siglock, none of it under the big kernel lock
- * but a process's end. Stop signals are ignored: nothing is ever stopped.
+ * All of it is under Process.siglock, a process's end under
+ * tasks_lock(). Stop signals are ignored: nothing is ever stopped.
  */
 #pragma once
 
@@ -56,8 +56,7 @@ int  signal_send_thread(uint64_t tid, uint64_t tgid, int sig, const SigInfoK *i)
 void signal_raise_current(int sig);          /* SIGPIPE and co., to the caller itself */
 void signal_raise_sigsys(void);              /* a seccomp filter's trap */
 /* Kill a whole process with sig: its wait status says so, its threads get
-   SIGKILL. The caller, if it is one of them, schedules away afterwards.
-   In the big kernel lock. */
+   SIGKILL. The caller, if it is one of them, schedules away afterwards. */
 void signal_kill_process(struct Process *p, int sig);
 
 /* ---- the calling thread's ---- */

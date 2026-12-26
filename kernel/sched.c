@@ -92,14 +92,13 @@ static void disable_interrupts(void) {
    pick from it); BLOCKED threads with a timeout on a timer list sorted by
    wake-up time. Neither is the full thread list: a pick costs the number
    of runnable threads, not of all threads. All of it under g_sched_lock
-   (interrupts off), not the big kernel lock: a core switches threads, and
-   wakes them, while another one is in the kernel.
+   (interrupts off).
 
    The lock is held across a switch: the thread leaving the core is back
    on the run queue before its registers are saved, so no other core may
    pick it until the switch is done -- the thread switched TO lets go
    (sched_finish(): after context_switch(), or in thread_trampoline for a
-   new one), then takes the big lock again if it was inside it. */
+   new one). */
 
 #define NICE_0_WEIGHT   1024
 #define SCHED_SLICE_NS  3000000ULL      /* each request: 3 ms of a core */
@@ -329,13 +328,20 @@ static void timer_del(Thread *t)
 
 /* A thread joins the run queue: where it stands in virtual time.
    fresh: a new thread (no history: at V, half a slice). */
+/* How far the threads that ended had come. A new one starts no earlier: each
+   began at V with a clean slate, and a row of short programs (a build, a
+   shell script) stayed ahead of a thread that woke up for hundreds of ms --
+   V went back every time one of them ended with more than its share used. */
+static uint64_t g_v_ended;
 static void place(Thread *t, bool fresh)
 {
     uint64_t V = avg_vruntime();
     uint64_t vs = vslice_of(t);
     if (fresh) {
-        t->vruntime = V;
-        t->vdeadline = V + vs / 2;
+        uint64_t from = V;
+        if (vbefore(V, g_v_ended)) from = vbefore(g_v_ended, V + 2 * vs) ? g_v_ended : V + 2 * vs;
+        t->vruntime = from;
+        t->vdeadline = from + vs / 2;
     } else {
         t->vruntime = V - (uint64_t)t->vlag;
         t->vdeadline = t->vruntime + vs;
@@ -480,8 +486,7 @@ static void sched_entity_init(Thread *t, const Thread *creator)
 }
 
 /* Each core's idle thread: runs whenever no thread is ready for this core
-   (Phase 22a). It schedules (interrupts off; never in the big kernel
-   lock), and when nothing is runnable sleeps in hlt until an interrupt --
+   (Phase 22a). It schedules (interrupts off), and when nothing is runnable sleeps in hlt until an interrupt --
    the 1 kHz tick, a wake-up IPI -- then looks again; each look's deadline
    pass also converts expired timed waits back to READY, so hlt sleeps
    cost at most one tick of wake latency. Never on the thread list: no
@@ -495,7 +500,7 @@ static void idle_loop(void *arg) {
 }
 
 /* An AP's start (kernel/smp.c ap_main()): it already runs on its idle
-   thread's stack, without the lock */
+   thread's stack */
 void sched_idle_loop_ap(void) __attribute__((noreturn));
 void sched_idle_loop_ap(void)
 {
@@ -562,7 +567,6 @@ void sched_init(void) {
     t0->wake_deadline = SCHED_NO_DEADLINE;
     t0->on_cpu = cpu->id + 1;
     t0->started = true;
-    t0->bkl = true;              /* the boot core holds the big lock from the start */
     sched_entity_init(t0, NULL);
     thread_list = t0;
     cpu->current = t0;
@@ -643,9 +647,6 @@ Thread *thread_new(void (*entry)(void *), void *arg, struct Process *proc, uint6
     t->sig_frame = NULL;
     t->sig_restore_mask = false;
     t->proc = proc ? proc : current_thread->proc;
-    /* starts inside the big kernel lock, like its creator: it gives it
-       back on its way to user mode (sched_finish() takes it first) */
-    t->bkl = true;
 
     // Allocate stack
     t->stack_orig = (uint64_t *)kmalloc(THREAD_STACK_SIZE);
@@ -842,7 +843,6 @@ static void reaper_thread(void *arg)
 {
     (void)arg;
     extern uint64_t timer_get_ms(void);
-    bkl_drop();                              /* (a thread starts with it) */
     for (;;) {
         __asm__ volatile("cli");
         sweep_dead();
@@ -867,13 +867,10 @@ void sched_start_reaper(void)
 }
 
 /* After a switch, in the thread switched to (or with none, in the one
-   that goes on): the scheduler's lock goes, and the big kernel lock comes
-   back if the thread was inside it. Interrupts still off. */
+   that goes on): the scheduler's lock goes. Interrupts still off. */
 static void sched_finish(void)
 {
     spin_unlock(&g_sched_lock);
-    Thread *t = current_thread;
-    if (t->bkl && g_bkl_owner != (int32_t)this_cpu()->id) bkl_lock();
 }
 
 /* A new thread's first instructions (kernel/sched_switch.asm) */
@@ -903,6 +900,7 @@ static bool schedule_locked(bool yielding) {
     bool prev_runnable = prev_thread != cpu->idle &&
         (prev_thread->state == THREAD_STATE_RUNNING || prev_thread->state == THREAD_STATE_READY);
     if (prev_thread != cpu->idle) account(prev_thread, now);
+    if (prev_thread->state == THREAD_STATE_TERMINATED && vbefore(g_v_ended, prev_thread->vruntime)) g_v_ended = prev_thread->vruntime;
     if (prev_runnable) {
         prev_thread->state = THREAD_STATE_READY;
         rq_add(prev_thread);
@@ -929,10 +927,7 @@ static bool schedule_locked(bool yielding) {
         next_thread = cpu->idle;
     }
 
-    /* the big lock is not the next thread's: it goes back now (accounted
-       to the thread leaving) and the next one takes it if it needs it */
-    bkl_switch_out();
-
+    cpu->resched = false;
     // Switch to next_thread
     next_thread->state = THREAD_STATE_RUNNING;
     next_thread->exec_start = now;
@@ -1017,17 +1012,9 @@ static bool schedule_locked(bool yielding) {
     return true;
 }
 
-/* The big lock's deferred interrupt work first (it may wake threads: the
-   scheduler's lock is not held yet), then the scheduler's lock. */
-static void sched_lock_for_switch(void)
-{
-    if (g_deferred_due && g_bkl_owner == (int32_t)this_cpu()->id) smp_run_deferred();
-    spin_lock(&g_sched_lock);
-}
-
 static bool schedule_core(void)
 {
-    sched_lock_for_switch();
+    spin_lock(&g_sched_lock);
     return schedule_locked(false);
 }
 
@@ -1046,35 +1033,31 @@ void sched_yield(void) {
     /* EEVDF's yield: the rest of this slice goes to whoever else is
        eligible -- the thread's deadline moves one slice on */
     Thread *me = current_thread;
-    sched_lock_for_switch();
+    spin_lock(&g_sched_lock);
     if (me != this_cpu()->idle && me->weight) {
         account(me, sched_clock_ns());
         me->vdeadline += vslice_of(me);
     }
-    /* Nothing else to run here: other cores may be waiting for the kernel
-       lock (the very thread this one waits for, perhaps) */
-    if (!schedule_locked(true)) bkl_relax();
+    /* Nothing else to run here, and the caller will be back at once: this
+       core's interrupts for a moment (they are off in a system call) -- the
+       clock it may wait for, another core's TLB flush */
+    if (!schedule_locked(true)) __asm__ volatile("sti; nop; cli" ::: "memory");
 
     if (rflags & 0x200) {
         __asm__ volatile("sti");
     }
 }
 
-/* While > 0 the timer does not switch threads (interrupts may be on):
-   for a thread that must not be interleaved with others but should not
-   hold interrupts off for long either -- a disk command it waits for. */
-volatile int g_sched_no_preempt;
-
 /* Each core's 1 kHz tick: the running thread is accounted, and the core
    picks again when its slice is used up, or when a queued thread is
    eligible with an earlier deadline (one that just woke up) */
 void sched_preempt_tick(void) {
-    if (g_sched_no_preempt) return;
     Cpu *cpu = this_cpu();
     Thread *t = cpu->current;
-    if (!t || t == cpu->idle || t->no_preempt) return;
+    if (!t || t == cpu->idle) return;
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
+    cpu->resched = false;
     spin_lock(&g_sched_lock);
     bool again = false;
     if (t->state == THREAD_STATE_TERMINATED) {
@@ -1135,30 +1118,19 @@ static int64_t sched_block_until(void *wq, uint64_t wake_deadline, uint64_t wake
         if (drop) spin_unlock(drop);
         /* a caller that waits in a loop whatever this says (vfork() until
            its child has the program going, a GPU request's end) goes round
-           at once: the core and the big lock to those it waits for. It
-           held both, and the machine stood still until the watch turned
-           it off. */
-        if (t->state == THREAD_STATE_TERMINATED) bkl_relax();
-        else {
-            sched_yield();
-            /* and its interrupts on for a moment, without the lock: on the
-               boot core the clock stood still, and a sleep's end with it */
-            extern uint64_t sched_clock_ns(void);
-            bool had = bkl_drop();
-            __asm__ volatile("sti");
-            for (uint64_t t0 = sched_clock_ns(); (int64_t)(sched_clock_ns() - t0) < 50000;) __asm__ volatile("pause");
-            __asm__ volatile("cli");
-            bkl_retake(had);
-        }
+           at once: the core to those it waits for, and its interrupts on for
+           a moment -- on the boot core the clock stood still, and a sleep's
+           end with it. (A TERMINATED thread that yields never comes back.) */
+        if (t->state != THREAD_STATE_TERMINATED) sched_yield();
+        extern uint64_t sched_clock_ns(void);
+        __asm__ volatile("sti");
+        for (uint64_t t0 = sched_clock_ns(); (int64_t)(sched_clock_ns() - t0) < 50000;) __asm__ volatile("pause");
+        __asm__ volatile("cli");
         if (rflags & 0x200) __asm__ volatile("sti");
         return -4; /* -EINTR */
     }
     if (__builtin_expect(g_lockdep, 0)) lockdep_sleep(drop ? drop->name : NULL);
-    /* the big lock's deferred interrupt work wakes wait queues: not with
-       the caller's lock held (it may be the wait queues' own) -- left to
-       the lock's next holder or the next tick */
-    if (drop) spin_lock(&g_sched_lock);
-    else sched_lock_for_switch();
+    spin_lock(&g_sched_lock);
     /* killed meanwhile (another core): looked at again under the lock -- a
        SIGKILL between the check above and here woke nobody, and the thread
        slept on with its process gone */
@@ -1422,8 +1394,8 @@ void sched_dump_user_threads(void)
     } while (t != thread_list && ++guard < 10000);
     extern void process_dump_unreaped(void);
     process_dump_unreaped();
-    extern void bkl_profile_dump(void);
-    bkl_profile_dump();
+    extern void disk_stats_dump(void);
+    disk_stats_dump();
     serial_write_string("==== end ====\r\n");
     if (rflags & 0x200) __asm__ volatile("sti");
 }

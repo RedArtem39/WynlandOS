@@ -181,8 +181,8 @@ static void *kmalloc_general(size_t size);
 static void *kmalloc_general_locked(size_t size);
 
 /* The whole heap -- block list and size-class lists: callers run on
-   several cores, some outside the big kernel lock. Taken with interrupts
-   off; heap_grow() under it takes the pmm's lock (heap -> pmm). */
+   several cores. Taken with interrupts off; heap_grow() under it takes the
+   kernel page tables' lock and the pmm's (heap -> kernel page tables -> pmm). */
 static Spinlock g_heap_lock = SPINLOCK_INIT("heap");
 
 static int small_class(size_t size)

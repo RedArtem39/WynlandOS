@@ -16,6 +16,7 @@ struct Thread; /* include/wynland/sched.h -- forward-declared */
 
 typedef struct WaitQueue {
     struct Thread *head; /* intrusive FIFO via Thread.wq_next */
+    volatile uint64_t wakes; /* waitqueue_wake_all() of this one so far */
 } WaitQueue;
 
 /* Blocks the calling thread on `q` until woken by waitqueue_wake_all(q) or
@@ -32,9 +33,13 @@ int64_t waitqueue_wait_ms(WaitQueue *q, uint64_t deadline_ms);
 /* Every waitqueue_wake_all() anywhere counts one up. A waiter that reads
    it before looking at its condition (poll() over many fds) passes it to
    waitqueue_wait_ms_seq(), which does not sleep if a wake-up came in
-   between -- a waker running outside the big kernel lock is not missed. */
+   between -- a waker on another core is not missed. */
 uint64_t waitqueue_seq(void);
 int64_t waitqueue_wait_ms_seq(WaitQueue *q, uint64_t deadline_ms, uint64_t seq);
+/* The same for one queue alone, with its own count (waitqueue_wakes() read
+   before looking): the rest of the machine's wake-ups do not matter. */
+uint64_t waitqueue_wakes(const WaitQueue *q);
+int64_t waitqueue_wait_ms_wakes(WaitQueue *q, uint64_t deadline_ms, uint64_t wakes);
 
 /* For a condition under a spinlock of the caller's (a pipe's): called with
    `held` locked, which is let go once the thread is on `q` (and taken

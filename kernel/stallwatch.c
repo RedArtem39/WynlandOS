@@ -35,6 +35,8 @@ void emergency_off(const char *why);
 typedef struct { uint64_t at_ms, rip, caller[NCALLER]; uint32_t n; bool user; } Sample;
 static Sample g_s[NSAMPLE];
 static volatile uint32_t g_head, g_tail;
+bool g_panicking;                                     /* kernel/idt.c: it restarts the machine itself */
+static volatile int g_emerg;                          /* the machine being turned off */
 static volatile bool g_armed;                         /* an NMI sent, not handled yet */
 
 /* the NMI, on the boot core */
@@ -58,17 +60,33 @@ void stall_nmi(InterruptRegisters *r)
     g_head = h + 1;
 }
 
-/* an application core's tick: is the clock moving? */
+static void who(const char *what, Thread *t);
+void stall_report(void);
+
+/* An application core's tick: is the clock moving? After 30 ms an NMI asks
+   the boot core where it is; after 3 s that and its thread go to the log and
+   the stick (whose own thread sleeps by that clock); after 15 s the machine
+   is turned off -- no sleep in it ends any more. */
 void stall_watch_tick(void)
 {
+    extern void sticklog_flush_irq(void);     /* (not the panic's: the clock may yet go on) */
     static uint64_t last;
     static uint32_t same;
     uint64_t now = timer_get_ms();
     if (now != last) { last = now; same = 0; return; }
+    if (g_emerg || g_panicking) return;
     if (++same == 30 && !g_armed) {
         g_armed = true;
         smp_nmi_cpu(0);
     }
+    if (same == 2900) smp_nmi_cpu(0);         /* where it is by now */
+    if (same == 3000) {
+        serial_write_string("STUCK: the clock has stood for 3 s; the boot core:\r\n");
+        stall_report();
+        who("STUCK:   its thread: ", g_cpus[0].current);
+        sticklog_flush_irq();
+    }
+    if (same == 15000) emergency_off("the clock stood for 15 s: the boot core's interrupts off");
 }
 
 static void name(uint64_t a)
@@ -86,12 +104,11 @@ static void name(uint64_t a)
     serial_write_string(b);
 }
 
-/* from a syscall: what the NMIs caught */
+/* what the NMIs caught: from a syscall, or the watch above */
 void stall_report(void)
 {
-    /* one core prints, the others go on: called without the big kernel
-       lock now (DRM's page flips, console writes), several cores at once
-       printed the same samples interleaved -- the printing itself, at
+    /* one core prints, the others go on: several cores at once (DRM's page
+       flips, console writes) printed the same samples interleaved -- the printing itself, at
        serial speed, then stopped the clock again and again */
     static volatile int busy;
     if (g_tail == g_head || __atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
@@ -163,36 +180,16 @@ void stuck_rwlock(KRwLock *l, Thread *waiter)
     who("STUCK:   holds: ", l->owner);
 }
 
-/* The big kernel lock held for 3 s in one go, from the clock of two cores
-   (one may be the holder): where the holder is (an NMI), then the log to
-   the stick -- its own thread needs the big lock for that. */
-void bkl_watch_tick(void)
-{
-    extern uint64_t bkl_held_ms(int32_t *cpu);
-    extern void sticklog_flush_irq(void);     /* (not the panic's: the lock may yet be given back) */
-    static volatile int stage;                        /* 0 watching, 1 asked, 2 said */
-    static uint64_t asked_at;
-    int32_t cpu;
-    uint64_t ms = bkl_held_ms(&cpu);
-    if (ms < 3000 || cpu < 0) { if (stage == 2 && ms < 100) stage = 0; return; }
-    int s0 = 0, s1 = 1;
-    if (__atomic_compare_exchange_n(&stage, &s0, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        asked_at = __builtin_ia32_rdtsc();
-        smp_nmi_cpu((uint32_t)cpu);
-        return;
-    }
-    if (stage == 2 && ms > 15000) emergency_off("the big kernel lock held for 15 s");
-    if (s0 == 1 && __builtin_ia32_rdtsc() - asked_at > 50000000ULL &&
-        __atomic_compare_exchange_n(&stage, &s1, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        serial_write_string("STUCK: the big kernel lock held for 3 s; its core (an NMI, below as cpu0):\r\n");
-        stall_report();
-        who("STUCK:   its thread: ", g_cpus[cpu].current);
-        sticklog_flush_irq();
-    }
-}
-
-/* boot.cfg "stucktest=1": both of the above made to happen, 5 s each */
+/* boot.cfg "stucktest=1": a mutex held for 5 s, then the clock stopped for 5 */
 static KMutex g_test_mtx = KMUTEX_INIT("stucktest");
+/* on the boot core with its interrupts off, for so long (0: for good) */
+static void hold_clock(uint64_t ms)
+{
+    extern uint64_t sched_clock_ns(void);
+    __asm__ volatile("cli");
+    while (this_cpu()->id != 0) { sched_sleep_ms(3); __asm__ volatile("cli"); }
+    for (uint64_t t0 = sched_clock_ns(); !ms || sched_clock_ns() - t0 < ms * 1000000ull;) smp_tlb_poll();
+}
 static void test_holder(void *a)
 {
     (void)a;
@@ -200,12 +197,7 @@ static void test_holder(void *a)
     sched_sleep_ms(5000);
     kmutex_unlock(&g_test_mtx);
     sched_sleep_ms(2000);
-    bkl_lock();
-    uint64_t t0 = __builtin_ia32_rdtsc();
-    int32_t cpu;
-    extern uint64_t bkl_held_ms(int32_t *c);
-    while (bkl_held_ms(&cpu) < 5000 && __builtin_ia32_rdtsc() - t0 < 60000000000ULL) smp_tlb_poll();
-    bkl_drop();
+    hold_clock(5000);
     serial_write_string("STUCK: the self-test is over\r\n");
 }
 static void test_waiter(void *a)
@@ -231,7 +223,6 @@ void stuck_selftest(void)
    cores are stopped (an NMI), where each was and what every thread waits
    for goes to the log and the stick, and the machine turns off -- the
    disks are not written: what they need may be what is stuck. */
-static volatile int g_emerg;
 static struct { volatile bool in; uint64_t rip, rsp; bool user; } g_at[MAX_CPUS];
 
 void emergency_nmi(InterruptRegisters *r)
@@ -279,6 +270,7 @@ void nmi_handler(InterruptRegisters *r)
     if (id < MAX_CPUS && g_wd[id].on && nmi_watchdog_hit()) {
         uint64_t now = __builtin_ia32_rdtsc(), per = net_tsc_ms();
         uint32_t beat = g_wd[id].beat;
+        if (g_panicking) return;
         if (beat != g_wd[id].seen || !g_wd[id].tsc) { g_wd[id].seen = beat; g_wd[id].tsc = now; }
         else if (per && now - g_wd[id].tsc > per * DEAD_MS && (r->cs & 3) != 3 && smp_gs_ok(id)) {
             g_at[id].rip = r->rip;
@@ -288,7 +280,7 @@ void nmi_handler(InterruptRegisters *r)
         }
         return;
     }
-    stall_nmi(r);                       /* (asked for: stall_watch_tick(), bkl_watch_tick()) */
+    stall_nmi(r);                       /* (asked for: stall_watch_tick()) */
 }
 
 /* the same from a spinning wait itself (no counter needed) */
@@ -335,7 +327,6 @@ void emergency_off(const char *why)
     extern void acpi_reset(void);
     extern uint64_t net_tsc_ms(void);
     extern bool g_lockdep;
-    extern uint64_t bkl_held_ms(int32_t *cpu);
     int free = 0;
     if (!__atomic_compare_exchange_n(&g_emerg, &free, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
     __asm__ volatile("cli");
@@ -348,13 +339,9 @@ void emergency_off(const char *why)
 
     extern void console_break_lock(void);
     console_break_lock();
-    int32_t owner;
-    uint64_t held = bkl_held_ms(&owner);
     serial_write_string("STUCK: ");
     serial_write_string(why);
     serial_write_string("\r\n");
-    if (owner >= 0) { say_num("STUCK: the big kernel lock: core ", (uint64_t)owner); say_num(", for ms ", held); serial_write_string("\r\n"); }
-    else serial_write_string("STUCK: the big kernel lock: free\r\n");
     for (uint32_t i = 0; i < g_cpu_count; i++) {
         Cpu *c = &g_cpus[i];
         say_num("STUCK: core ", i);
@@ -410,16 +397,14 @@ void button_watch_tick(void)
     if (now > since && now - since > per * 3000) emergency_off("the power button, and nobody took the press for 3 s");
 }
 
-/* boot.cfg "stucktest=2": the big kernel lock taken for good, 20 s after
-   the start; then the button must still turn the machine off */
+/* boot.cfg "stucktest=2": the clock stopped for good, 20 s after the start;
+   the other cores must still turn the machine off, and the button sooner */
 static void test_forever(void *a)
 {
     (void)a;
     sched_sleep_ms(20000);
-    bkl_lock();
-    serial_write_string("STUCK: the self-test has the big kernel lock for good\r\n");
-    __asm__ volatile("cli");
-    for (;;) smp_tlb_poll();
+    serial_write_string("STUCK: the self-test stops the clock for good\r\n");
+    hold_clock(0);
 }
 void stuck_selftest_forever(void) { thread_create(test_forever, NULL); }
 
@@ -430,7 +415,6 @@ static void test_spin(void *a)
 {
     (void)a;
     sched_sleep_ms(20000);
-    bkl_drop();
     __asm__ volatile("cli");
     spin_lock(&g_test_spin);
     for (;;) smp_tlb_poll();

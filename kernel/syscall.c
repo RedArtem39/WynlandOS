@@ -234,8 +234,7 @@ typedef struct {
     bool     is_eventfd;
     bool     ev_semaphore;   /* EFD_SEMAPHORE: read takes 1, not all */
     uint64_t evcount;
-    /* Outside the big kernel lock (read()/write() on a pipe or eventfd, see
-       pipe_fast() below): the buffer, counter and readers/writers are under
+    /* (read()/write() on a pipe or eventfd: pipe_fast() below) The buffer, counter and readers/writers are under
        `lock`; `users` counts the reads and writes in progress, which hold
        the KPipe (not the fd: it may be closed meanwhile). The last close
        with users left only marks it `dead`; the last user frees it. */
@@ -251,7 +250,7 @@ static KPipe *g_pipes[MAX_PIPES];
    (readers/writers also under the KPipe's lock: a reader sleeping for data
    must see the last writer go). Order: g_pipe_lock -> KPipe.lock. */
 static Spinlock g_pipe_lock = SPINLOCK_INIT("pipes");
-/* A reader of fd tables outside the big lock (pipe_fast()) looks a slot up
+/* A reader of fd tables (pipe_fast()) looks a slot up
    and takes what it needs under this; whoever empties a slot does so before
    kfile_close(), which passes through this lock before freeing the wrapper
    -- a reader that saw the old pointer is done with it by then. */
@@ -499,10 +498,9 @@ static void kpipe_put(KPipe *kp) {
     if (gone) kfree(kp);
 }
 
-/* read()/write() on a pipe or an eventfd, outside the big kernel lock
-   (kernel/syscall.c syscall_lock()): the fd is looked up and its KPipe
+/* read()/write() on a pipe or an eventfd: the fd is looked up and its KPipe
    taken under g_fdtab_lock -- nothing else of the fd table is touched.
-   Returns false for any other kind of fd (the caller takes the big lock). */
+   Returns false for any other kind of fd. */
 static bool pipe_fast(bool is_write, uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
     Process *proc = sched_current()->proc;
     if (!proc || fd >= MAX_OPEN_FILES) return false;
@@ -580,7 +578,7 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
     extern uint64_t timer_get_ms(void);
     Process *caller = sched_current()->proc;
     for (;;) {
-        uint64_t seq = waitqueue_seq();       /* (a child that ends after the look below is not slept through) */
+        uint64_t seq = waitqueue_wakes(&caller->child_wq);   /* (a child that ends after the look below is not slept through) */
         bool have_child = false;
         for (Process *c = process_list_head(); c; c = c->next) {
             if (!wait_matches(caller, c, pid)) continue;
@@ -600,7 +598,7 @@ static int64_t do_wait(int64_t pid, bool nohang, bool consume, Process **found)
         if (nohang) return 0;
         Thread *t = sched_current();
         if (signal_actionable(t) || sched_dying()) return -LNX_EINTR;
-        waitqueue_wait_ms_seq(&caller->child_wq, timer_get_ms() + 1000, seq);
+        waitqueue_wait_ms_wakes(&caller->child_wq, timer_get_ms() + 1000, seq);
     }
 }
 
@@ -642,8 +640,8 @@ static void itimer_get(Process *p, int64_t out[4])
 }
 
 /* ---- ITIMER_REAL ------------------------------------------------------
-   One thread sends the SIGALRMs, asleep until the next is due; out of the
-   big lock (a process's alarm is under its signal lock). */
+   One thread sends the SIGALRMs, asleep until the next is due (a
+   process's alarm is under its signal lock). */
 static Spinlock g_itimer_lock = SPINLOCK_INIT("itimer");
 static WaitQueue g_itimer_wq;
 static bool g_itimer_kick;
@@ -651,7 +649,6 @@ static bool g_itimer_kick;
 void itimer_thread(void *arg)
 {
     (void)arg;
-    bkl_drop();
     for (;;) {
         uint64_t f = spin_lock_irqsave(&g_itimer_lock);
         g_itimer_kick = false;
@@ -850,7 +847,7 @@ static int get_free_fd(VfsFile **fd_table) {
 /* The fd number an open() took with get_free_fd() before opening the file,
    at the moment the file goes in: still free -- or, when another thread of
    the process took it meanwhile, the next free one. Opening can sleep on
-   the filesystem's mutex, which gives the big kernel lock back: a second
+   the filesystem's lock: a second
    open() then found the same number free, both stored their files there,
    and both threads read one file (a parallel download's packages, PNGs
    decoded at once, came out as another file's bytes). -1: none free. */
@@ -872,7 +869,7 @@ static VfsFile *fd_hold_more(VfsFile *f) {
 #define HELD __attribute__((cleanup(fd_unhold)))      /* a file from fd_hold(), let go where its name ends */
 
 /* The current process's descriptors change under g_fdtab_lock, each in one
-   step: open() and close() run outside the big lock, two threads at once. */
+   step: open() and close() may be two threads' at once. */
 
 /* f takes a free number (`hint`, if it is one still); -1: none is */
 static int fd_put(VfsFile **fd_table, int hint, VfsFile *f) {
@@ -1331,7 +1328,7 @@ static bool epoll_report(EpollInstance *inst, int i, uint32_t rev, struct epoll_
     if (!ev) return true;
     if (!events) { *count = 1; return false; }
     if (*count >= max) return false;
-    /* (once: a waiter outside the big lock may be at the same watch) */
+    /* (once: another waiter may be at the same watch) */
     if ((want & EPOLLONESHOT_) && !__atomic_exchange_n(&w->armed, false, __ATOMIC_ACQ_REL)) return true;
     events[*count].events = ev;
     events[*count].data = w->ev.data;
@@ -2200,8 +2197,8 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
     { extern void stall_report(void); stall_report(); }   /* (what the stall watchdog caught: kernel/stallwatch.c) */
 
     for (;;) {
-        /* read before looking: a wake-up after the look (from a pipe
-           written outside the big lock) keeps the sleep below from starting */
+        /* read before looking: a wake-up after the look (another
+           core writes to a pipe) keeps the sleep below from starting */
         uint64_t seq = waitqueue_seq();
         if (fds) {
             for (uint64_t i = 0; i < nfds; i++) fds[i].revents = 0;
@@ -3297,15 +3294,13 @@ struct linux_cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type;
 #define SOL_SOCKET_LVL  1
 #define MSG_CTRL_MAX    4096
 
-/* ---- Unix sockets outside the big kernel lock ---------------------------
-   send/recv on a Unix socket (kernel/unix_socket.c has its own lock) run
-   without the big lock: the fd is looked up and the socket held under
+/* ---- Unix sockets ---------------------------------------------------------
+   send/recv on a Unix socket (kernel/unix_socket.c has its own lock): the fd is looked up and the socket held under
    g_fdtab_lock (see pipe_fast()), and the socket code copies user memory
-   itself. What needs the fd table -- passing fds (SCM_RIGHTS) both ways --
-   or the filesystem -- a destination name -- takes the big lock there. */
+   itself. */
 
-/* The GPU's files -- a DRM node, a dma-buf, a GPU fence -- need no big
-   kernel lock: the drivers have their own (drivers/video/virtgpu_drm.c,
+/* The GPU's files -- a DRM node, a dma-buf, a GPU fence: the drivers have
+   their own locks (drivers/video/virtgpu_drm.c,
    drivers/gpu/i915_uapi.c). The file is held by the dispatcher (fd_hold()),
    and with it the client. false: another file, or not a request of theirs. */
 static VfsFile *gpu_held(uint64_t fd) {
@@ -3332,8 +3327,7 @@ static bool gpu_read(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
     return true;
 }
 
-/* write() and ioctl() on /dev/dsp without the big kernel lock: the sound
-   driver has its own. The file is held by the dispatcher (fd_hold()). */
+/* write() and ioctl() on /dev/dsp: the sound driver has its own locks. The file is held by the dispatcher (fd_hold()). */
 static bool dsp_fast(bool is_write, uint64_t fd, uint64_t a2, uint64_t a3, int64_t *out) {
     Thread *t = sched_current();
     if (!t->held_n || t->held_no[0] != fd) return false;
@@ -3835,7 +3829,6 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
     /* pread and pwrite leave the position alone: they work on a copy */
     VfsFile *w = at == AT_POS ? f : (VfsFile *)kmalloc(sizeof(VfsFile));
     if (!kb || !w) { if (kb) kfree(kb); if (w && w != f) kfree(w); return -12; }
-    Thread *t = sched_current();
     int64_t total = 0;
     uint64_t since = sched_clock_ns();
     while ((uint64_t)total < len) {
@@ -3851,9 +3844,7 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
         if (pm) kmutex_lock(pm);
         if (w == f) pos_load(f);              /* the open file's position (another process may have moved it) */
         else { *w = *f; w->pos = NULL; w->offset = at + (uint64_t)total; }
-        t->fs_unlocked = disk;
         r = is_write ? vfs_write(w, kb, n) : (int)vfs_read(w, kb, n);
-        t->fs_unlocked = false;
         if (w == f) pos_store(f);
         else if (is_write) { f->node.size = w->node.size; f->dirty = w->dirty; }
         if (pm) kmutex_unlock(pm);
@@ -3871,7 +3862,7 @@ static int64_t file_prw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, 
 
 static bool std_console(Process *p, uint64_t fd);
 /* The file of a system call's fd, when it is one on the disk: what is done
-   to it needs the filesystem's mutex, not the big lock. NULL: the usual way. */
+   to it needs the filesystem's lock. NULL: the usual way. */
 static VfsFile *disk_file(uint64_t fd) {
     Thread *t = sched_current();
     if (!t->held_n || t->held_no[0] != fd) return NULL;
@@ -3880,7 +3871,7 @@ static VfsFile *disk_file(uint64_t fd) {
 }
 
 /* getrandom(), read() of /dev/urandom: the kernel's CSPRNG (kernel/random.c,
-   its own lock), outside the big lock */
+   its own lock) */
 static int64_t random_to_user(uint64_t ubuf, uint64_t len) {
     if (len > 0x7FFFF000ull) len = 0x7FFFF000ull;
     uint8_t few[256], *kb = few;
@@ -3952,7 +3943,7 @@ static bool file_fast_v(bool is_write, uint64_t fd, uint64_t uvec, uint64_t cnt,
 
 /* read() from the console -- stdin not redirected, or /dev/tty without a
    terminal: a line from the keyboard or the serial port. It waits asleep:
-   it used to spin on sched_yield() with the big lock held, so a program
+   it used to spin on sched_yield() and keep everybody else out, so a program
    that asked something where nobody could answer (ary's password, from a
    service) stopped the whole machine. */
 static Spinlock g_conin_lock = SPINLOCK_INIT("console input");
@@ -3990,8 +3981,8 @@ static int64_t console_read(uint64_t ubuf, uint64_t len, bool nonblock, bool ech
     return (int64_t)n;
 }
 
-/* write() to the console -- stdout/stderr not redirected, or /dev/tty --
-   outside the big lock: the console has its own (kernel/main.c
+/* write() to the console -- stdout/stderr not redirected, or /dev/tty:
+   the console has its own lock (kernel/main.c
    console_write()). false: not the console. */
 static bool console_fast(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
     Process *p = sched_current()->proc;
@@ -4078,7 +4069,7 @@ static int64_t nsmap_rw(VfsFile *f, bool is_write, uint32_t oflags, uint64_t ubu
     return (int64_t)c;
 }
 
-/* read() and write() on any of these, outside the big lock. false: another file. */
+/* read() and write() on any of these. false: another file. */
 static bool own_rw(bool is_write, uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
     VfsFile *f = held_file(fd);
     if (!f) return false;
@@ -4104,12 +4095,12 @@ static bool own_rw(bool is_write, uint64_t fd, uint64_t ubuf, uint64_t len, int6
     return true;
 }
 
-/* syscall_dispatch()'s first look: a Unix socket's send/recv here, outside
-   the big lock. false: not one (the caller takes the big lock). */
+/* syscall_dispatch()'s first look: a Unix socket's send/recv here.
+   false: not one. */
 static bool usock_fast(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                        uint64_t a5, SyscallRegs *regs, int64_t *out) {
     int idx; uint32_t of;
-    if (num == 44 && a5) return false;               /* sendto() with an address: the big lock */
+    if (num == 44 && a5) return false;               /* sendto() with an address: not here */
     if (!usock_fd_take(a1, &idx, &of)) return false;
     switch (num) {
     case 0:  *out = usock_rw(idx, of, false, a2, a3, 0, 0, 0); break;
@@ -4507,7 +4498,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                all of them instead of validating only the first path taken.
                Real read(fd, NULL, n>0) is -EFAULT, not the old silent
                "return 0". */
-            {   /* a pipe or an eventfd: outside the big lock */
+            {   /* a pipe or an eventfd */
                 int64_t pr;
                 if (pipe_fast(false, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(0, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
@@ -4536,7 +4527,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             /* Mirrors SYS_read's guard above: every branch below reads at
                most a3 bytes FROM a2 (console/serial, pipe_write/tcp_send/
                udp_socket_sendto/pty_ring_write, vfs_write() fallback). */
-            {   /* a pipe or an eventfd, a Unix socket, the console: outside the big lock */
+            {   /* a pipe or an eventfd, a Unix socket, the console */
                 int64_t pr;
                 if (console_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (null_fast(a1, a3, &pr)) return (uint64_t)pr;
@@ -5689,7 +5680,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
                 Thread *t = thread_new(clone_child_entry, ca, NULL, 0);
                 if (!t) { kfree(ca); return (uint64_t)-11; }   /* -EAGAIN */
-                t->bkl = false;                                /* straight to user code */
                 /* a user thread's tid: from the pid space */
                 t->id = process_alloc_pid();
                 pidns_register(t->id, sched_current()->proc);
@@ -5722,8 +5712,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     t->clear_tid = (uint32_t *)a4;
                 }
                 /* whole now: it may run (it used to be ready from its making
-                   on, and only the big lock kept it from starting without its
-                   TLS -- unless the writes above slept) */
+                   on, and could start without its TLS) */
                 thread_start(t);
 
                 return vtid;
@@ -5765,11 +5754,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    system calls (the sound server's, the desktop's) waited
                    for the whole copy of a big program */
                 bool copied = true;
-                if (!share_mm) {
-                    bool had = bkl_drop();
-                    copied = vmm_cow_clone_user_pages(parent->pml4, child_pml4);
-                    bkl_retake(had);
-                }
+                if (!share_mm) copied = vmm_cow_clone_user_pages(parent->pml4, child_pml4);
                 if (!copied) {
                     kmutex_unlock(parent_mm);
                     /* Unwinds whatever pages THIS call managed to
@@ -5866,8 +5851,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     sched_current()->fork_child = NULL;
                     return (uint64_t)-12; /* -ENOMEM */
                 }
-                                  { child_thread->bkl = false;     /* straight to user code */
-                                    child_thread->id = child->pid; /* main thread: tid == pid */
+                                  { child_thread->id = child->pid; /* main thread: tid == pid */
                                     child_thread->user_gs_base = sched_current()->user_gs_base;
                                     child_thread->alt_sp = sched_current()->alt_sp;   /* fork keeps it */
                                     child_thread->alt_size = sched_current()->alt_size;
@@ -5901,7 +5885,17 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     }
                 }
 
-                {   /* one write: programs start on several cores at once */
+                /* one write: programs start on several cores at once. And 50 a
+                   second at most: a build starts thousands, each line under
+                   the console's lock and pushing older ones out of the log. */
+                static volatile uint64_t log_sec;
+                static volatile uint32_t log_n;
+                extern uint64_t timer_get_ms(void);
+                const uint64_t sec = timer_get_ms() / 1000;
+                if (__atomic_exchange_n(&log_sec, sec, __ATOMIC_RELAXED) != sec) __atomic_store_n(&log_n, 0, __ATOMIC_RELAXED);
+                const uint32_t nth = __atomic_add_fetch(&log_n, 1, __ATOMIC_RELAXED);
+                if (nth == 51) serial_write_string("SYS_execve: ... and more this second\r\n");
+                if (nth <= 50) {
                     char line[160];
                     uint32_t n = 0;
                     for (const char *s = "SYS_execve: Loading target: "; *s; s++) line[n++] = *s;
@@ -6603,7 +6597,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 16: // SYS_ioctl (Linux standard) — stub for terminal/device control
-            {   /* outside the big lock */
+            {   /* the GPU's, the sound card's: straight to them */
                 int64_t dr;
                 if (gpu_ioctl(a1, a2, a3, &dr)) return (uint64_t)dr;
                 if (dsp_fast(false, a1, a2, a3, &dr)) return (uint64_t)dr;
@@ -7291,8 +7285,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                        wall-clock UTC from the CMOS RTC read at boot (see
                        kernel/rtc.c). Everything else (CLOCK_MONOTONIC=1,
                        etc.) is uptime, matching Linux: monotonic clocks
-                       never jump with wall-clock adjustments. Outside the
-                       big kernel lock (syscall_lock()). */
+                       never jump with wall-clock adjustments. */
                     int clk = (int)a1;
                     uint64_t ns = (clk == 0 || clk == 5 || clk == 11) ? rtc_get_unix_time_ns()
                                                                       : sched_clock_ns();
@@ -7356,6 +7349,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (!out) return (uint64_t)-12;
                     uint32_t used = 0;
                     bool tight = false;       /* no room for even one */
+                    uint32_t pids[64], n_pid = 0, at_pid = 0;
                     KMutex *dm = vfs_pos_mutex(pf);       /* (two threads at one directory) */
                     kmutex_lock(dm);
                     for (;;) {
@@ -7369,8 +7363,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                             type = root_types[idx - 2];
                         } else if (root) {
                             /* the offset past the names is "the PIDs from here" */
-                            uint64_t pid = procfs_next_pid(idx - (2 + nroot));
-                            if (!pid || pid > 0x7FFFFFF0u) break;
+                            if (at_pid == n_pid) { n_pid = procfs_next_pids(idx - (2 + nroot), pids, 64); at_pid = 0; }
+                            if (!n_pid) break;
+                            const uint32_t pid = pids[at_pid++];
                             idx = 2 + nroot + (uint32_t)pid;
                             pf->offset = idx;
                             uint_to_str(pid, name);
@@ -8137,7 +8132,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 286: // SYS_timerfd_settime(fd, flags, new, old)
         case 287: // SYS_timerfd_gettime(fd, cur)
-            {   /* outside the big lock: the timers have their own (kernel/memfd.c) */
+            {   /* the timers have their own lock (kernel/memfd.c) */
                 if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1) || fd_file(fd_table, a1)->node.first_cluster != TIMERFD_FD)
                     return (uint64_t)-22; /* -EINVAL */
                 int ti = (int)fd_file(fd_table, a1)->current_cluster;
@@ -9167,9 +9162,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* the write-back cache, all of it, on the disk now (one
                    filesystem: fsync of one file flushes everything) */
                 extern bool ext2_flush(void);
-                sched_current()->fs_unlocked = true;
                 bool ok = ext2_flush();
-                sched_current()->fs_unlocked = false;
                 return ok ? 0 : (uint64_t)-5;   /* -EIO: not all of it reached the disk */
             }
 

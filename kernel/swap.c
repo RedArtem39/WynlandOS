@@ -183,16 +183,11 @@ static uint32_t batch_write(void)
         __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
     }
     /* The entries in the batch point into page tables nothing may free
-       meanwhile: the process's memory lock is held. The swap thread waits for
-       the disk outside the big lock (its callers' walk starts from the list's
-       head again), a fault that makes room keeps it. Runs of consecutive slots with
-       one disk command each, through a staging buffer */
+       meanwhile: the process's memory lock is held. Runs of consecutive
+       slots with one disk command each, through a staging buffer */
     static uint8_t *stage;
     if (!stage) stage = (uint8_t *)kmalloc((uint64_t)BATCH * PAGE_SIZE);
     bool okv[BATCH];
-    Thread *me = sched_current();
-    const bool out_of_bkl = me && me == g_swapd && !me->fs_unlocked;
-    if (out_of_bkl) me->fs_unlocked = true;
     for (uint32_t i = 0; i < g_nbatch; ) {
         uint32_t n = 1;
         if (stage)
@@ -209,7 +204,6 @@ static uint32_t batch_write(void)
         for (uint32_t k = 0; k < n; k++) okv[i + k] = ok;
         i += n;
     }
-    if (out_of_bkl) me->fs_unlocked = false;
     uint32_t freed = 0;
     for (uint32_t i = 0; i < g_nbatch; i++) {
         Victim *b = &g_batch[i];
@@ -321,7 +315,6 @@ static void swapd(void *arg)
 {
     (void)arg;
     g_swapd = sched_current();
-    bkl_drop();                              /* (a thread starts with it) */
     uint64_t last_log = 0;
     uint32_t nap = 100;
     for (;;) {

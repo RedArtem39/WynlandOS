@@ -304,7 +304,7 @@ bool seccomp_filter_syscall(uint64_t nr, const uint64_t a[6], uint64_t ip, uint6
        ERRNO, USER_NOTIF, TRACE, LOG, ALLOW) */
     uint32_t r = RET_ALLOW;
     bool log = false;
-    /* Run without the big lock (syscall_lock()): a filter never changes once
+    /* No lock: a filter never changes once
        it is in the list, the list only grows at its head, and it goes with
        the process, after its last thread. */
     for (const struct SeccompFilter *f = __atomic_load_n(&p->seccomp, __ATOMIC_ACQUIRE); f; f = f->prev) {
@@ -1001,7 +1001,7 @@ static uint32_t g_tmp_seq;
 static bool g_tmp_cleaned;
 
 /* The mounts are what path lookups walk, and those hold the filesystem's
-   mutex, not the big lock: under it they change too (it nests). */
+   lock: under it they change too (it nests). */
 extern KRwLock g_fs_lock;
 static inline int mnt_step_begin(void) { krw_lock(&g_fs_lock); return 0; }
 static inline void mnt_step_end(int *x) { (void)x; krw_unlock(&g_fs_lock); }

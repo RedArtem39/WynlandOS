@@ -192,8 +192,7 @@ static uint64_t frame_of(void *addr, void *caller)
    takes hundreds of thousands of them. */
 static uint64_t g_alloc_hint;
 
-/* The bitmap and the refcounts: callers run on several cores, some outside
-   the big kernel lock (kernel/spinlock.h). Never held across anything that
+/* The bitmap and the refcounts: callers run on several cores. Never held across anything that
    could fault or sleep. */
 static Spinlock g_pmm_lock = SPINLOCK_INIT("pmm");
 

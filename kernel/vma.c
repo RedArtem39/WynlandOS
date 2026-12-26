@@ -518,7 +518,6 @@ bool mem_wait(void)
 void memd_thread(void *arg)
 {
     (void)arg;
-    bkl_drop();                           /* (a thread starts with it) */
     uint32_t dry = 0;                     /* looks in a row with no memory and nothing to give */
     for (;;) {
         uint64_t low = mem_low(), free = pmm_get_free_memory();
@@ -544,7 +543,7 @@ void memd_thread(void *arg)
         if ((dry >= (swap_enabled() ? 50u : 5u) || g_oom_want) && timer_get_ms() - g_oom_ms > 1500) {
             dry = 0;
             g_oom_want = false;
-            if (free < low) { kmutex_lock(&g_swap_mutex); bkl_lock(); oom_kill(); bkl_drop(); kmutex_unlock(&g_swap_mutex); }       /* (may want another look: g_oom_want) */
+            if (free < low) { kmutex_lock(&g_swap_mutex); oom_kill(); kmutex_unlock(&g_swap_mutex); }       /* (may want another look: g_oom_want) */
         }
     }
 }
@@ -709,31 +708,32 @@ static bool fault_in_shared(Process *proc, VMA *v, uint64_t page)
     return true;
 }
 
+/* (the flusher thread) An entry nothing maps: written back first if it was
+   writable -- with references of our own, the lock let go -- then taken out.
+   New ones come in meanwhile: each is found from the bucket's start, under
+   the lock. */
 void shmap_flush_unmapped(void)
 {
-    for (unsigned b = 0; b < SHMAP_BUCKETS; b++) {
-        for (ShEntry **pp = &g_shmap[b]; *pp; ) {
-            ShEntry *e = *pp;
-            if (pmm_page_refcount(e->frame) > 1) { pp = &e->next; continue; }   /* still mapped */
-            if (e->writable) {
-                e->writable = false;
-                sh_writeback(e->inum, e->index, e->frame, e->file);       /* may sleep: then look again */
-                if (pmm_page_refcount(e->frame) > 1 || e->writable) { pp = &g_shmap[b]; continue; }
-            }
-            uint64_t rflags = spin_lock_irqsave(&g_sh_lock);
-            /* unlink exactly e (the bucket may have changed while writing) */
-            ShEntry **q = &g_shmap[b];
-            while (*q && *q != e) q = &(*q)->next;
-            bool gone = *q == e && pmm_page_refcount(e->frame) <= 1 && !e->writable;
-            if (gone) *q = e->next;
-            spin_unlock_irqrestore(&g_sh_lock, rflags);
-            if (gone) {
-                pmm_free_page(e->frame);
-                file_unref(e->file);
-                kfree(e);
-            }
-            pp = &g_shmap[b];          /* the bucket again, from its start */
-        }
+    for (unsigned b = 0; b < SHMAP_BUCKETS; ) {
+        uint64_t f = spin_lock_irqsave(&g_sh_lock);
+        ShEntry **pp = &g_shmap[b];
+        while (*pp && pmm_page_refcount((*pp)->frame) > 1) pp = &(*pp)->next;   /* still mapped */
+        ShEntry *e = *pp;
+        if (!e) { spin_unlock_irqrestore(&g_sh_lock, f); b++; continue; }
+        const uint32_t inum = e->inum, index = e->index;
+        void *frame = e->frame;
+        VmaFile *file = e->file;
+        const bool wrote = e->writable;
+        if (wrote) {
+            e->writable = false;
+            pmm_page_incref(frame);
+            file_ref(file);
+        } else *pp = e->next;              /* the table's references: ours to drop */
+        spin_unlock_irqrestore(&g_sh_lock, f);
+        if (wrote) sh_writeback(inum, index, frame, file);
+        else kfree(e);
+        pmm_free_page(frame);
+        file_unref(file);
     }
 }
 

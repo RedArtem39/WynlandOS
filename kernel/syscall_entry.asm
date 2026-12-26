@@ -1,7 +1,6 @@
 global syscall_entry
 extern syscall_dispatcher
 extern signal_deliver_check
-extern bkl_release_mine
 extern signal_take_iret
 %include "fpu.inc"
 %include "percpu.inc"
@@ -96,13 +95,9 @@ syscall_entry:
     mov [gs:CPU_USER_RSP], rdx
     mov rax, rbx
 
-    ; 3c. The kernel lock goes back (before the FPU state: C code may use
-    ; SSE), then the user's x87/SSE state (possibly replaced by
-    ; rt_sigreturn or reset by execve). RDI is restored from the stack below.
+    ; 3c. The user's x87/SSE state (possibly replaced by rt_sigreturn or
+    ; reset by execve). RDI is restored from the stack below.
     mov rbx, rax
-    sub rsp, 8
-    call bkl_release_mine
-    add rsp, 8
     mov rdi, [gs:CPU_FX_USER]
     FPU_RESTORE rdi
     mov rax, rbx

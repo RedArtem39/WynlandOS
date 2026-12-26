@@ -7,6 +7,7 @@
 #include <wynland/pmm.h>
 #include <wynland/boot_info.h>
 #include <wynland/smp.h>
+#include <wynland/spinlock.h>
 #include <wynland/memlayout.h>
 
 extern uint8_t __kernel_end[];
@@ -207,12 +208,11 @@ bool vmm_clone_user_pages(PageTable *parent_pml4, PageTable *child_pml4)
     return true;
 }
 
-/* A long walk of page tables outside the big lock (system calls run with
-   interrupts off): a moment for this core's interrupts, between two tables
-   and with no spinlock held. Nothing while the big lock is ours. */
+/* A long walk of page tables (system calls run with interrupts off): a
+   moment for this core's interrupts, between two tables and with no
+   spinlock held. */
 static void walk_breath(void)
 {
-    if (g_bkl_owner == (int32_t)this_cpu()->id) return;
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
     if (!(rflags & 0x200)) __asm__ volatile("sti; nop; cli" ::: "memory");
@@ -231,8 +231,8 @@ static PageTable *table_of(PageTableEntry *e)
 
 /* fork(): parent and child share every frame, read-only with PAGE_COW where
    it was writable; the copy is made by the page fault handler when one of
-   them writes. The caller holds the parent's memory lock (Process.mm) and
-   need not hold the big one: nobody else changes these tables meanwhile.
+   them writes. The caller holds the parent's memory lock (Process.mm):
+   nobody else changes these tables meanwhile.
    The child's tables are filled a table at a time -- each page used to walk
    all four levels of them, take the frame allocator's lock and flush its
    own TLB entry. Threads of the parent on other cores may write through
@@ -364,6 +364,11 @@ void vmm_destroy_process_pml4(PageTable *pml4)
     pmm_free_page((void *)V2P(pml4));
 }
 
+/* The kernel's own tables, which every thread may add to (a driver's
+   registers, the heap growing, ACPI's memory): two making the same table at
+   once lost the pages of one. A process's are under its Process.mm. */
+static Spinlock g_kmap_lock = SPINLOCK_INIT("kernel page tables");
+
 bool vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
 {
     uint64_t rflags;
@@ -378,10 +383,13 @@ bool vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
     uint64_t pd_idx   = PD_INDEX(virt);
     uint64_t pt_idx   = PT_INDEX(virt);
 
+    const bool kernels = pml4 == g_kernel_pml4;
+    if (kernels) spin_lock(&g_kmap_lock);
     PageTable *pdpt = table_of(&pml4->entries[pml4_idx]);
     PageTable *pd = pdpt ? table_of(&pdpt->entries[pdpt_idx]) : NULL;
     PageTable *pt = pd ? table_of(&pd->entries[pd_idx]) : NULL;
     if (!pt) {
+        if (kernels) spin_unlock(&g_kmap_lock);
         if (rflags & 0x200) __asm__ volatile("sti\n\tnop" ::: "memory");
         return false;
     }
@@ -389,6 +397,7 @@ bool vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
     /* 4. Map the physical address in the Page Table */
     bool was_present = (pt->entries[pt_idx] & PAGE_PRESENT) != 0;
     pt->entries[pt_idx] = phys | flags | PAGE_PRESENT;
+    if (kernels) spin_unlock(&g_kmap_lock);
 
     // if (virt >= 0x700000000000ULL) {
     //     serial_write_string("VMM Map debug: ");

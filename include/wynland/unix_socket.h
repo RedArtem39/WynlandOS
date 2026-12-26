@@ -3,7 +3,7 @@
  *
  * Entry points return >= 0 on success or a negative errno. The data calls
  * (usock_send/usock_recv) take the user's iovecs and copy them themselves
- * (copy_from_user/copy_to_user): they run outside the big kernel lock,
+ * (copy_from_user/copy_to_user),
  * under the sockets' own spinlock (kernel/unix_socket.c). Blocking waits
  * go through the wait queues, never a spin.
  */

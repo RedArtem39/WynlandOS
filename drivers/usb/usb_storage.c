@@ -174,12 +174,11 @@ static bool storage_lock(uint32_t timeout_ms)
     uint64_t start = usb_tsc(), relaxed = sched_clock_ns();
     uint64_t limit = (uint64_t)timeout_ms * 5000000ULL;
     for (;;) {
-        /* (atomic: the stick log's thread comes without the big lock) */
         if (!__atomic_exchange_n(&g_busy, true, __ATOMIC_ACQUIRE)) return true;
         usb_drain();
         if (usb_past(start, limit)) return false;
         __asm__ volatile("pause");
-        usb_relax(&relaxed);   /* its holder may be giving the big lock away (usb_bulk_xfer) */
+        usb_relax(&relaxed);
     }
 }
 

@@ -206,10 +206,11 @@ void irq_init(void)
     serial_write_string("IRQ: Interrupts enabled on CPU.\r\n");
 }
 
-/* PS/2 bytes as they come, until the lock holder hands them on (the
-   console's and the display server's keyboard queues, the mouse driver
-   -- which moves the cursor through the GPU queue). The interrupt
-   handler only appends; whoever holds the kernel lock drains. */
+/* PS/2 bytes as they come, until they are handed on (the console's and the
+   display server's keyboard queues, the mouse driver -- which moves the
+   cursor through the GPU queue): by the interrupt that brought them, or the
+   next tick. All of it on the boot core, with interrupts off: the PIC knows
+   no other one. */
 #define PS2_RING 512
 static volatile uint8_t ps2_byte[PS2_RING];
 static volatile uint8_t ps2_mouse[PS2_RING];   /* 1: from the mouse (IRQ 12) */
@@ -240,11 +241,8 @@ static void ps2_drain(void)
 }
 
 /* The clock's device work (keys, network, sound) more than 100 ms late: the
-   kernel lock was held that long, or interrupts were off. It lands on the
-   culprit: its system call and program. Counted where the work is done, by
-   whoever does it: only the boot core's own ticks were, and with the lock
-   busy they leave the work to its holder -- seconds of "latency" with the
-   work done every millisecond. */
+   boot core had its interrupts off that long. What runs there now is the
+   culprit: its system call and program. */
 static void latency_note(void)
 {
     static uint64_t last;
@@ -264,7 +262,7 @@ static void latency_note(void)
     serial_write_string("\r\n");
 }
 
-/* The timer's device work, under the kernel lock: virtio-gpu
+/* The timer's device work, on the boot core alone: virtio-gpu
    housekeeping (pending cursor update, TSC calibration, re-sending frame
    areas a stalled host missed), the network every millisecond (on the
    10 ms tick alone, every exchange -- a TLS handshake step, an ACK, a DNS
@@ -328,13 +326,6 @@ static void timer_device_work(void)
     }
 }
 
-/* What a handler left because another core held the lock
-   (smp_run_deferred(), run by the holder). */
-void irq_deferred_work(void)
-{
-    timer_device_work();
-}
-
 /* time accounting: whose tick, user or kernel (no lock: statistics) */
 static void tick_account(InterruptRegisters *regs)
 {
@@ -355,28 +346,19 @@ static void tick_account(InterruptRegisters *regs)
     }
 }
 
-/* The kernel lock in an interrupt handler (include/wynland/smp.h): taken
-   only when free. `took` from kernel mode means the core was idle (in its
-   hlt, without the lock): do the work, give it back, switch nothing --
-   the idle loop schedules right after. */
-static void irq_leave(int took, InterruptRegisters *regs)
+/* Preemption: only user code. The kernel keeps its core until it sleeps or
+   yields -- it may hold a spinlock, or be between two steps nobody else is
+   to see. */
+static inline void preempt(const InterruptRegisters *regs)
 {
-    if (took == 1 && (regs->cs & 3) != 3) bkl_irq_leave();
-}
-
-/* Preemption needs no big lock (the scheduler has its own): from user
-   code always; in the kernel only a thread inside the big lock that this
-   core holds (took 0) -- kernel code outside it runs with interrupts off,
-   or is this core waiting for the lock. */
-static inline bool may_preempt(int took, InterruptRegisters *regs)
-{
-    return (regs->cs & 3) == 3 || took == 0;
+    if ((regs->cs & 3) == 3) sched_preempt_tick();
+    else this_cpu()->resched = true;         /* (on its way out: sched_resched()) */
 }
 
 static void lapic_irq(InterruptRegisters *regs)
 {
     if (regs->int_no == VEC_GPU) {
-        /* the GPU: wakes whoever waits for a request (no big lock needed) */
+        /* the GPU: wakes whoever waits for a request */
         extern void i915_irq(void);
         i915_irq();
         lapic_eoi();
@@ -393,11 +375,8 @@ static void lapic_irq(InterruptRegisters *regs)
     /* an AP's 1 kHz tick: preemption */
     tick_account(regs);
     if (this_cpu()->id == 1) { extern void stall_watch_tick(void); stall_watch_tick(); }
-    if (this_cpu()->id <= 2) { extern void bkl_watch_tick(void); bkl_watch_tick(); }
     { extern void button_watch_tick(void); button_watch_tick(); }
-    int took = bkl_irq_enter();
-    if (may_preempt(took, regs)) sched_preempt_tick();
-    irq_leave(took, regs);
+    preempt(regs);
 }
 
 static void irq_dispatch(InterruptRegisters *regs)
@@ -435,35 +414,18 @@ static void irq_dispatch(InterruptRegisters *regs)
 
         { extern void button_watch_tick(void); button_watch_tick(); }
 
-        int took = bkl_irq_enter();
-        if (took < 0) {
-            /* the device work to the lock holder; the thread here may
-               still be preempted */
-            __atomic_store_n(&g_deferred_due, 1, __ATOMIC_RELEASE);
-            if ((regs->cs & 3) == 3) sched_preempt_tick();
-            return;
-        }
-        __atomic_store_n(&g_deferred_due, 0, __ATOMIC_RELAXED);
         timer_device_work();
 
         /* 1ms preemption: sched_schedule()'s deadline pass is also
            what wakes millisecond sleepers (sched_sleep_ms()). */
-        if (may_preempt(took, regs)) sched_preempt_tick();
-        irq_leave(took, regs);
+        preempt(regs);
         return;
     } else if (irq == 1 || irq == 12) {
-        /* Keyboard / mouse: the byte now (the controller holds one),
-           the rest under the lock */
+        /* Keyboard / mouse: the byte now (the controller holds one) */
         ps2_push(inb(0x60), irq == 12);
         if (regs->int_no >= 40) outb(PIC2_COMMAND, PIC_EOI);
         outb(PIC1_COMMAND, PIC_EOI);
-        int took = bkl_irq_enter();
-        if (took < 0) {
-            __atomic_store_n(&g_deferred_due, 1, __ATOMIC_RELEASE);
-            return;
-        }
         ps2_drain();
-        irq_leave(took, regs);
         return;
     }
 

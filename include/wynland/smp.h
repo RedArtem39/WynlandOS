@@ -1,27 +1,23 @@
 /*
  * WynlandOS - Symmetric multiprocessing (several CPU cores)
  * =========================================================
- * Every core runs user code on its own; the kernel itself is still one
- * piece of code written for one core at a time (it protects its data by
- * turning interrupts off, which only stops the local core). So the kernel
- * runs under one lock, the big kernel lock (BKL): a core takes it when it
- * enters the kernel from user mode (a syscall, a page fault, a timer tick
- * that preempts) and gives it back on the way out to user mode or before
- * its idle hlt. While one core is in the kernel the others keep running
- * user code; one that needs the kernel too waits for the lock.
+ * Every core runs user code and kernel code on its own, at the same time as
+ * the others. There is no lock around the kernel as a whole (there was one,
+ * the "big kernel lock", until 2026-12-26): each piece of data has its own
+ * -- a spinlock (include/wynland/spinlock.h), a mutex that sleeps
+ * (kmutex.h), a reader/writer lock (krwlock.h).
  *
- * The lock belongs to the thread in the kernel (Thread.bkl): one that
- * blocks or is preempted there gives it back while it is switched away and
- * takes it again before it goes on (the scheduler does both). The
- * scheduler itself runs without it, under its own spinlock
- * (include/wynland/spinlock.h), so a core switches threads while another
- * core is in the kernel.
+ * The order they are taken in, outermost first:
+ *   the GPU drivers' mutexes, Process.mm, the swap's and the open files'
+ *   positions, g_fs_lock, the inode, the allocator, the block cache, the
+ *   disk; then the spinlocks: tasks_lock, siglock, the wait queues', the
+ *   run queue's.
+ * boot.cfg "lockdep=1" checks it as the system runs (kernel/lockdep.c).
  *
- * Interrupt handlers never wait for the lock: they take it if it is free
- * (or already theirs) and otherwise leave their work to whoever holds it
- * (smp_run_deferred(): the device polling the timer tick does, the PS/2
- * bytes). A handler spinning for the lock with interrupts off could wait
- * forever on a holder that waits for that very interrupt.
+ * In the kernel a thread keeps its core until it sleeps or yields: the
+ * clock switches threads only when it interrupts user code. System calls
+ * and exceptions run with interrupts off, so a long one lets them in now
+ * and then ("sti; nop; cli", no spinlock held).
  */
 #pragma once
 
@@ -57,14 +53,15 @@ typedef struct Cpu {
        set between the flush and its clearing was lost */
     volatile uint32_t tlb_asked, tlb_done;
     volatile bool online;
-    bool prof_exc;               /* the big lock held for an exception from user code (its profile) */
+    /* the clock found this core in the kernel: the thread is looked at again
+       on its way back to user code (sched_resched()) */
+    volatile bool resched;
     /* where its 1 kHz ticks went (kernel/irq.c tick_account; /proc/stat) */
     volatile uint64_t ticks_user, ticks_sys, ticks_idle;
 } Cpu;
 
 extern Cpu g_cpus[MAX_CPUS];
 extern volatile uint32_t g_cpu_count;      /* cores online */
-extern volatile int32_t g_bkl_owner;        /* core id holding the lock, -1 free */
 
 static inline Cpu *this_cpu(void)
 {
@@ -76,39 +73,8 @@ static inline Cpu *this_cpu(void)
 /* GS base of this core (boot: before anything reads this_cpu()) */
 void smp_set_gs(Cpu *c);
 
-/* The big kernel lock. bkl_lock(): spin until held (interrupts off; a
-   TLB flush request is answered meanwhile). bkl_release_mine(): release
-   if this core holds it (the exit paths to user mode, the idle loop).
-   bkl_irq_enter(): an interrupt handler's way in -- 0 already held by
-   this core, 1 taken now, -1 busy elsewhere (leave the work). */
-void bkl_lock(void);
-void bkl_release_mine(void);
-int  bkl_irq_enter(void);
-/* A long wait inside a syscall that needs none of the big lock's data
-   (its own lock guards what it touches): out of the lock for it, and back.
-   bkl_drop() returns whether this core held it. */
-bool bkl_drop(void);
-/* the other way round, for a piece in the middle that needs it: true: taken
-   here (it was not held), the caller's to bkl_drop() after */
-bool bkl_take(void);
-void bkl_retake(bool had);
-/* the handler's way out after bkl_irq_enter() returned 1 */
-void bkl_irq_leave(void);
-/* the scheduler, switching away from a thread: the lock goes back if this
-   core holds it (the thread's Thread.bkl stays: it takes it again) */
-void bkl_switch_out(void);
-/* sched_yield() found nothing else to run: let a core waiting for the
-   lock have it for a moment (a lock holder spinning on yield would
-   otherwise keep everyone out, the one it waits for included). */
-void bkl_relax(void);
 /* answer a pending TLB flush request (loops waiting with interrupts off) */
 void smp_tlb_poll(void);
-
-/* Work an interrupt handler could not do (the lock was busy): the
-   timer's device polling and the PS/2 bytes. Run by the lock holder at
-   the next chance; flags set by the handlers. */
-extern volatile uint32_t g_deferred_due;
-void smp_run_deferred(void);
 
 /* Bring up the other cores (ACPI MADT, INIT-SIPI-SIPI); each ends up in
    its own idle loop, picking threads like the boot core does. */

@@ -415,11 +415,7 @@ static void network_lease(bool *tz_done)
 {
     {
         /* vfs_create() only makes the directory entry -- call it
-           unconditionally and always rewrite: the lease may differ.
-           Interrupts off: this thread must not interleave an ext2 update
-           with a syscall's (those run with interrupts off). */
-        uint64_t rflags;
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+           unconditionally and always rewrite: the lease may differ. */
         vfs_create("/etc/resolv.conf");
         VfsFile *rf = vfs_open_flags("/etc/resolv.conf", VFS_O_WRITE | VFS_O_TRUNC);
         if (rf) {
@@ -433,7 +429,6 @@ static void network_lease(bool *tz_done)
             vfs_write(rf, line, pos);
             vfs_close(rf);
         }
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
         boot_mark("network up (DHCP)");
         if (!*tz_done) {
             tz_auto_detect();
@@ -649,11 +644,13 @@ static bool g_ser_async;
 void serial_drain(void)
 {
     if (__atomic_exchange_n(&g_ser_draining, 1, __ATOMIC_ACQUIRE)) return;   /* (another core is at it) */
-    /* at most 1024 characters a call: an emulated UART is always "empty",
-       and the whole ring at once (each outb a VM exit) held the boot core
-       30+ ms in QEMU -- the timer comes back every millisecond anyway */
-    uint32_t budget = 1024 / 16;
-    while (g_ser_tail != g_ser_head && serial_is_transmit_empty() && budget--) {
+    /* at most 0.3 ms a call: an emulated UART is always "empty", each outb a
+       VM exit -- 1024 characters took longer than the millisecond until the
+       next tick, and the boot core did nothing else: sleeps ended 100-600 ms
+       late in QEMU. The timer comes back every millisecond anyway. */
+    extern uint64_t sched_clock_ns(void);
+    const uint64_t t0 = sched_clock_ns();
+    while (g_ser_tail != g_ser_head && serial_is_transmit_empty() && (int64_t)(sched_clock_ns() - t0) < 300000) {
         for (int k = 0; k < 16 && g_ser_tail != g_ser_head; k++) {
             outb(PORT_COM1, g_ser_ring[g_ser_tail % SER_RING]);
             g_ser_tail++;
@@ -693,7 +690,7 @@ static void serial_write_char(char c)
 }
 
 /* The serial port and the text console are written by several cores at
-   once (kernel messages, console writes outside the big kernel lock): one
+   once (kernel messages, console writes): one
    string, one console write, at a time. A plain test-and-set (not a
    kernel/spinlock.c lock, whose reports are serial output themselves);
    the core holding it may come back in (an exception while printing) and
@@ -808,7 +805,7 @@ extern BootInfo *g_boot_info;   /* kernel/idt.c */
    /dev/tty): to the screen's text console when there is one -- which
    mirrors every character to the serial port -- else to the serial port.
    It went to the serial port twice (the logs came out doubled). Under the
-   console's own lock, outside the big kernel lock. */
+   console's own lock. */
 void console_write(const char *buf, uint64_t len)
 {
     uint64_t f;

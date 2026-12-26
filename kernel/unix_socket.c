@@ -18,8 +18,7 @@
  * sent with). Seqpacket/datagram reads return exactly one message.
  *
  * Locking: every socket's state is under g_usock_lock (one lock for all:
- * a send touches two sockets). Sends and receives run outside the big
- * kernel lock (kernel/syscall.c), so nothing under g_usock_lock touches
+ * a send touches two sockets). Nothing under g_usock_lock touches
  * user memory (a copy may fault and sleep): a send fills its message
  * before taking the lock, a receive copies out of the queue into a kernel
  * buffer and on to the user after letting go. Blocking waits let go of

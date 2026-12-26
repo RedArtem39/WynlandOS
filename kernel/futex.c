@@ -8,14 +8,12 @@
  * implements the queue table keyed by (address space, uaddr) and the
  * Linux futex op semantics on top of it.
  *
- * Concurrency: the queue table is under g_futex_lock, not the big kernel
- * lock -- futex() runs outside it (kernel/syscall.c syscall_lock()). A wait
+ * Concurrency: the queue table is under g_futex_lock. A wait
  * checks the word and parks itself with the lock held, and lets go only
  * once it is BLOCKED (sched_block_unlock()), so a wake between the two is
  * never lost. The word is read without faulting under the lock (a page
- * fault may need the big lock, or sleep); when that fails the lock goes,
- * the word is touched normally, and the wait starts over. Keying a
- * non-private futex reads page tables: that takes the big lock.
+ * fault may sleep); when that fails the lock goes,
+ * the word is touched normally, and the wait starts over.
  */
 
 #include <wynland/futex.h>
@@ -69,8 +67,7 @@ typedef struct FutexQueue {
 static FutexQueue *g_buckets[FUTEX_BUCKETS];
 static Spinlock g_futex_lock = SPINLOCK_INIT("futex");
 
-/* The queues come from a pool, not the kernel heap (its allocator is the
-   big lock's): one per futex word that has waiters right now */
+/* The queues come from a pool, not the kernel heap: one per futex word that has waiters right now */
 #define FUTEX_QUEUES 8192
 static FutexQueue g_pool[FUTEX_QUEUES];
 static FutexQueue *g_pool_free;

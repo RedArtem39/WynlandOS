@@ -61,7 +61,7 @@ typedef struct Process {
     /* The address space's lock -- its VMAs and page tables -- held by
        whatever changes them: mmap() and the like, fork, exec, teardown,
        every page fault. The anonymous and copy-on-write faults hold it
-       ALONE, without the big kernel lock (kernel/idt.c). A vfork child has
+       alone (kernel/idt.c). A vfork child has
        its parent's, as it has its page tables, until it execs or exits.
        Order (kernel/lockdep.c watches it): the GPU drivers' mutexes, this,
        the filesystem's. Never slept with for long: not across a vfork

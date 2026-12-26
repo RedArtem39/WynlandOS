@@ -2147,6 +2147,14 @@ static void pr_bad(const char *what) {
     if (__atomic_add_fetch(&g_pr_bad, 1, __ATOMIC_RELAXED) <= 4) fprintf(stderr, "[forktest]   processes: %s (errno %d)\n", what, errno);
 }
 #define PR_ON (!__atomic_load_n(&g_pr_stop, __ATOMIC_RELAXED))
+/* this very program: /forktest.elf on the stick may be an older one, which
+   did not know the option and ran the whole set instead */
+static char *pr_me(void) {
+    static __thread char me[256];
+    ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
+    me[n > 0 ? n : 0] = 0;
+    return me;
+}
 static void *pr_forks(void *a) {
     for (int k = (int)(intptr_t)a; PR_ON; k++) {
         pid_t c = fork();
@@ -2162,7 +2170,7 @@ static void *pr_forks(void *a) {
 static void *pr_spawns(void *a) {           /* the program started finds no descriptor that was close-on-exec */
     (void)a;
     while (PR_ON) {
-        char *av[] = { "/forktest.elf", "--fds", NULL };
+        char *av[] = { pr_me(), "--fds", NULL };
         pid_t c;
         int st = 0;
         if (posix_spawn(&c, av[0], NULL, NULL, av, environ)) { pr_bad("posix_spawn"); continue; }
@@ -2219,7 +2227,7 @@ static void *pr_makes(void *a) {            /* threads without end, for a proces
     return NULL;
 }
 static void *pr_execs(void *a) {
-    char *av[] = { "/forktest.elf", "--alone", NULL };
+    char *av[] = { pr_me(), "--alone", NULL };
     usleep((useconds_t)(intptr_t)a);
     execv(av[0], av);
     _exit(99);
@@ -2921,6 +2929,158 @@ static void test_calls_at_once(int ms) {
     check(!bad && n[0] > 3 && n[1] > 3 && n[2] > 20 && n[3] > 0 && n[4] > 0 && n[5] > 20, "sockets, ids, sandboxes, starts and devices all at once");
     munmap(n, 4096);
 }
+/* What went on under the big kernel lock to the last: CPU exceptions, the
+   clock's own work, the kernel's threads (the writeback of shared pages, the
+   alarms), device registers -- all at once, and nobody kept from the clock. */
+static __thread sigjmp_buf t_jb;
+static __thread volatile int t_sig;
+static void on_fault(int s, siginfo_t *si, void *uc) { (void)si; (void)uc; t_sig = s; siglongjmp(t_jb, 1); }
+static int *g_fa;                                    /* 0 faults, 1 crashes, 2 files, 3 alarms, 4 sleeps, 5 the worst one, us */
+static void fault_by(int k) {
+    if (k == 0) *(volatile int *)16 = 1;
+    else if (k == 1) __asm__ volatile("xor %%edx, %%edx; mov $1, %%eax; xor %%ecx, %%ecx; idiv %%ecx" ::: "eax", "ecx", "edx", "cc");
+    else if (k == 2) __asm__ volatile("ud2");
+    else if (k == 3) __asm__ volatile("int3");
+    else __asm__ volatile("hlt");
+}
+static const int g_fa_sig[5] = { SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGSEGV };
+static void *fa_faults(void *a) {
+    stack_t ss = { .ss_sp = malloc(65536), .ss_size = 65536 };
+    double x = (intptr_t)a + 0.5;
+    sigaltstack(&ss, NULL);
+    for (volatile int n = 0; PR_ON; n++) {
+        const int k = n % 5;
+        volatile double keep = x * n;
+        t_sig = 0;
+        if (!sigsetjmp(t_jb, 1)) { fault_by(k); pr_bad("a fault that did not come"); }
+        else if (t_sig != g_fa_sig[k]) { pr_bad("the wrong signal for a fault"); }
+        if (keep != x * n) pr_bad("a register lost over a fault");
+        __atomic_add_fetch(&g_fa[0], 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *fa_crashes(void *a) {                    /* (a few: each is a page on the kernel's log) */
+    (void)a;
+    for (int n = 0; n < 5 && PR_ON; n++) {
+        pid_t p = fork();
+        if (!p) { signal(g_fa_sig[n], SIG_DFL); fault_by(n); _exit(0); }
+        int st = p > 0 ? wait_for(p, 15000) : -1;
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != g_fa_sig[n]) { pr_bad("a crash's status"); fprintf(stderr, "[forktest]   %d: %x\n", n, st); }
+        __atomic_add_fetch(&g_fa[1], 1, __ATOMIC_RELAXED);
+        nap_ms(50);
+    }
+    return NULL;
+}
+static void *fa_shared(void *a) {                     /* written through a mapping, unmapped: in the file by itself */
+    char name[80];
+    enum { PG = 24 };
+    unsigned char *was = malloc(PG * 4096);
+    for (int n = 0; PR_ON; n++) {
+        snprintf(name, sizeof name, "%s/forktest-sh-%d-%d", access("/var/tmp", W_OK) ? "/tmp" : "/var/tmp", getpid(), (int)(intptr_t)a);
+        int fd = open(name, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0 || ftruncate(fd, PG * 4096)) { pr_bad("a file to map"); break; }
+        unsigned char *m = mmap(NULL, PG * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { pr_bad("a file mapped"); break; }
+        for (int i = 0; i < PG * 4096; i++) m[i] = (unsigned char)(i * 7 + i / 4096 + n + (intptr_t)a);
+        munmap(m, PG * 4096);
+        int right = 0;
+        for (long t0 = now_ms(); !right && now_ms() - t0 < 15000; ) {
+            nap_ms(100);
+            right = pread(fd, was, PG * 4096, 0) == PG * 4096;
+            for (int i = 0; right && i < PG * 4096; i++) right = was[i] == (unsigned char)(i * 7 + i / 4096 + n + (intptr_t)a);
+        }
+        if (!right) pr_bad("a shared mapping's pages did not reach the file");
+        close(fd); unlink(name);
+        __atomic_add_fetch(&g_fa[2], 1, __ATOMIC_RELAXED);
+    }
+    free(was);
+    return NULL;
+}
+static volatile int g_fa_alarms;
+static void on_fa_alarm(int s) { (void)s; g_fa_alarms++; }
+static int fa_alarms(int ms) {                        /* a program of its own: 100 alarms a second */
+    struct itimerval iv = { { 0, 10000 }, { 0, 10000 } };
+    signal(SIGALRM, on_fa_alarm);
+    setitimer(ITIMER_REAL, &iv, NULL);
+    volatile double x = 1;
+    for (long t0 = now_ms(); now_ms() - t0 < ms; ) for (int i = 0; i < 2000; i++) x = x * 1.0000001 + 0.1;
+    __atomic_add_fetch(&g_fa[3], g_fa_alarms, __ATOMIC_RELAXED);
+    /* (one that waits for the core takes several as one) */
+    return g_fa_alarms > ms / (sysconf(_SC_NPROCESSORS_ONLN) < 4 ? 300 : 40) && g_fa_alarms <= ms / 10 + 5 ? 0 : 41;
+}
+static void *fa_sleeps(void *a) {
+    (void)a;
+    while (PR_ON) {
+        struct timespec t0, t1, d = { 0, 3000000 };
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        nanosleep(&d, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        int us = (int)((t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000) - 3000;
+        if (us < -100) pr_bad("a sleep too short");
+        if (us > g_fa[5]) g_fa[5] = us;
+        __atomic_add_fetch(&g_fa[4], 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void test_faults_at_once(int ms) {
+    void *(*const what[])(void *) = { fa_faults, fa_faults, fa_shared, fa_shared, fa_sleeps, ca_devices, fa_faults, fa_crashes };
+    pid_t c[4];
+    int bad = 0;
+    g_fa = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 4; i++)
+        if (!(c[i] = fork())) {
+            if (i >= 2) _exit(fa_alarms(ms));
+            struct sigaction sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER };
+            for (int k = 0; k < 4; k++) sigaction(g_fa_sig[k], &sa, NULL);
+            pthread_t th[8];
+            const int nt = i ? 7 : 8;
+            g_pr_stop = g_pr_bad = 0;
+            for (int k = 0; k < nt; k++) pthread_create(&th[k], NULL, what[k], (void *)(intptr_t)k);
+            nap_ms(ms);
+            __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+            for (int k = 0; k < nt; k++) pthread_join(th[k], NULL);
+            _exit(g_pr_bad ? 1 : 0);
+        }
+    for (int i = 0; i < 4; i++) { int st = wait_for(c[i], ms + 40000); if (st) { bad++; fprintf(stderr, "[forktest]   the faults, program %d: status %x\n", i, st); } }
+    printf("[forktest]   faults at once: %d faults, %d crashes, %d files, %d alarms, %d sleeps, the latest %d.%d ms late\n", g_fa[0], g_fa[1], g_fa[2], g_fa[3], g_fa[4], g_fa[5] / 1000, g_fa[5] / 100 % 10);
+    check(!bad && g_fa[0] > 1000 && g_fa[1] == 5 && g_fa[2] > 0, "faults, crashes, shared files, alarms and sleeps all at once");
+    munmap(g_fa, 4096);
+}
+/* how late a sleep of 10 ms ends beside programs being started all the time,
+   and others that wake each other without end (a wait that looked again at
+   every wake-up in the machine never slept, with the clock stopped) */
+static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static void test_sleeps_in_time(int ms) {
+    pid_t c[9];
+    char me[256];
+    ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
+    me[n > 0 ? n : 0] = 0;
+    for (int i = 0; i < 6; i++)
+        if (!(c[i] = fork())) for (;;) { pid_t p = vfork(); if (!p) { execl(me, me, "--true", NULL); _exit(1); } if (p > 0) waitpid(p, NULL, 0); }
+    int p[2][2];
+    if (pipe(p[0]) || pipe(p[1])) return;
+    for (int i = 6; i < 8; i++)
+        if (!(c[i] = fork())) for (char b = 0; ; ) {
+            if (i == 6 && write(p[0][1], &b, 1) != 1) _exit(1);
+            if (read(p[i == 6][0], &b, 1) != 1) _exit(1);
+            if (i == 7 && write(p[1][1], &b, 1) != 1) _exit(1);
+        }
+    if (!(c[8] = fork())) for (;;) { pid_t q = fork(); if (!q) { nap_ms(30); _exit(0); } waitpid(q, NULL, 0); }
+    static int late[20000];
+    int k = 0;
+    for (long t0 = now_ms(); now_ms() - t0 < ms && k < 20000; k++) {
+        struct timespec a, b, d = { 0, 10000000 };
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        nanosleep(&d, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        late[k] = (int)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000) - 10000;
+    }
+    for (int i = 0; i < 9; i++) { kill(c[i], SIGKILL); waitpid(c[i], NULL, 0); }
+    for (int i = 0; i < 4; i++) close(p[i / 2][i % 2]);
+    qsort(late, k, sizeof late[0], cmp_int);
+    printf("[forktest]   a sleep of 10 ms: half end within %.1f ms, 99%% within %.1f, the latest %.1f ms late (%d)\n", late[k / 2] / 1e3, late[k * 99 / 100] / 1e3, late[k - 1] / 1e3, k);
+    check(k > ms / 40 && late[k - 1] < 100000, "a sleep ends when it is due beside programs being started");
+}
 static void test_closes_at_once(void) {
     pthread_t th[5];
     g_pr_stop = g_pr_bad = g_cl_go = g_cl_done = 0;
@@ -3065,6 +3225,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--closes") == 0) { for (int i = argc > 2 ? atoi(argv[2]) : 1; i > 0; i--) test_closes_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--tables") == 0) { test_tables_at_once(argc > 2 ? atoi(argv[2]) : 2000); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--calls") == 0) { test_calls_at_once(argc > 2 ? atoi(argv[2]) : 2000); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--faults") == 0) { test_faults_at_once(argc > 2 ? atoi(argv[2]) : 3000); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--sleeps") == 0) { test_sleeps_in_time(argc > 2 ? atoi(argv[2]) : 3000); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--started") == 0) return ca_started();
     if (argc > 1 && strcmp(argv[1], "--true") == 0) return 0;
     if (argc > 1 && strcmp(argv[1], "--mm") == 0) { mm_tests(); return g_fail; }
@@ -4409,6 +4571,7 @@ int main(int argc, char **argv)
     test_gpu_at_once(2000, 0);
     test_tables_at_once(2000);
     test_calls_at_once(2000);
+    test_faults_at_once(3000);
     test_out_of_memory();
     mm_tests();
     task_tests();

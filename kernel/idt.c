@@ -296,17 +296,16 @@ static bool uaccess_fault_fixup(InterruptRegisters *regs);
    instruction of kernel/uaccess.asm returns -EFAULT from the copy. */
 void exception_handler(InterruptRegisters *regs)
 {
-    bool took = false, tried = false;
+    bool tried = false;
     extern char uaccess_nofault_insn[], uaccess_nofault_fixup[], uaccess_cmpxchg_insn[];
     if (regs->int_no == 14 && (regs->cs & 3) != 3 &&
         (regs->rip == (uint64_t)(uintptr_t)uaccess_nofault_insn || regs->rip == (uint64_t)(uintptr_t)uaccess_cmpxchg_insn)) {
         regs->rip = (uint64_t)(uintptr_t)uaccess_nofault_fixup;   /* no resolving at all */
         return;
     }
-    /* A fault on a user address, from user code or from a copy outside the
-       big lock, is resolved without it (the entry stub leaves that to here).
-       Only what is an error after all goes on under it. */
-    if (regs->int_no == 14 && ((regs->cs & 3) == 3 || g_bkl_owner != (int32_t)this_cpu()->id)) {
+    /* A fault on a user address, from user code or from the kernel's own
+       access to it. Only what is an error after all goes on below. */
+    if (regs->int_no == 14) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         Thread *t = sched_current();
@@ -326,26 +325,10 @@ void exception_handler(InterruptRegisters *regs)
             }
         }
         if (uaccess_fault_fixup(regs)) return;       /* a bad address: -EFAULT from the copy */
-        if ((regs->cs & 3) == 3) bkl_lock();
-        /* (a sleep on either lock let other faults on this core change it) */
+        /* (a sleep on the memory's lock let other faults on this core change it) */
         __asm__ volatile("mov %0, %%cr2" :: "r"(cr2) : "memory");
     }
-    if (regs->int_no == 14 && (regs->cs & 3) != 3) {
-        uint64_t cr2;
-        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-        Cpu *c = this_cpu();
-        if (cr2 < 0x0000800000000000ULL && c->current && c->current != c->idle &&
-            g_bkl_owner != (int32_t)c->id) {
-            bkl_lock();
-            __asm__ volatile("mov %0, %%cr2" :: "r"(cr2) : "memory");
-            took = true;
-        }
-    }
-    /* the big lock's profile (kernel/smp.c): this hold is an exception's,
-       not the thread's last syscall's */
-    if ((regs->cs & 3) == 3) this_cpu()->prof_exc = true;
     exception_handler_main(regs, tried);
-    if (took) bkl_drop();
 }
 
 /* exception_handler_main() on the copy instruction: the fatal path below
@@ -358,6 +341,9 @@ static bool uaccess_fault_fixup(InterruptRegisters *regs)
     regs->rip = (uint64_t)(uintptr_t)uaccess_fixup;
     return true;
 }
+
+/* one program's crash on the log at a time: two cores' came out mixed */
+static KMutex g_crash = KMUTEX_INIT("crash report");
 
 static void exception_handler_main(InterruptRegisters *regs, bool tried)
 {
@@ -396,6 +382,7 @@ static void exception_handler_main(InterruptRegisters *regs, bool tried)
 
     /* Check if the exception happened in user mode (Ring 3) */
     if ((regs->cs & 0x03) == 3) {
+        kmutex_lock(&g_crash);
         serial_write_string("\r\n======================================\r\n");
         serial_write_string("!!! USER MODE PROCESS CRASHED !!!\r\n");
         {
@@ -515,6 +502,7 @@ static void exception_handler_main(InterruptRegisters *regs, bool tried)
             console_print_string(g_boot_info, buf, 0x00FFFFFF, 0x000F0F1A);
             console_print_string(g_boot_info, ". Thread terminated.\n", 0x00FFFFFF, 0x000F0F1A);
         }
+        kmutex_unlock(&g_crash);
 
         /* The whole process dies of the matching signal, as on Linux:
            only this thread used to end, with a normal exit status, while
@@ -545,7 +533,8 @@ static void exception_handler_main(InterruptRegisters *regs, bool tried)
        drawn even over a program's framebuffer (wynvt, classic Zerp) */
     {
         extern void bootlog_set_state(uint32_t state);
-        extern bool g_quiet_console;
+        extern bool g_quiet_console, g_panicking;
+        g_panicking = true;
         bootlog_set_state(1);   /* BOOTLOG_PANIC */
         g_quiet_console = false;
     }
@@ -560,16 +549,14 @@ static void exception_handler_main(InterruptRegisters *regs, bool tried)
     } else {
         serial_write_string("Type: Unknown Interrupt\r\n");
     }
-    {   /* where: the core, its thread and process, the kernel lock, and
+    {   /* where: the core, its thread and process, and
            the kernel stack's code addresses (probable return addresses) */
         extern void uint_to_str(uint64_t val, char *buf);
-        extern volatile int32_t g_bkl_owner;
         char b[32];
         Thread *pt = sched_current();
         uint32_t cpu_id;
         __asm__ volatile("mov %%gs:32, %0" : "=r"(cpu_id));
         serial_write_string("CPU "); uint_to_str(cpu_id, b); serial_write_string(b);
-        serial_write_string(", lock held by "); uint_to_str((uint64_t)(int64_t)g_bkl_owner, b); serial_write_string(b);
         if (pt) {
             serial_write_string(", thread "); uint_to_str(pt->id, b); serial_write_string(b);
             if (pt->proc) { serial_write_string(" of "); serial_write_string(pt->proc->exe_path); }

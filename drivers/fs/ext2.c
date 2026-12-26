@@ -631,12 +631,7 @@ void ext2_flusher_thread(void *arg) {
         shmap_flush_unmapped();        /* before the orphans: it may let one go */
         sandbox_mnt_reap();            /* tmpfs directories nothing mounts any more */
         ext2_reap_orphans();
-        if (ext2_has_dirty()) {
-            Thread *me = sched_current();
-            me->fs_unlocked = true;    /* the block cache only: the disk waits out of the big lock */
-            ext2_flush();
-            me->fs_unlocked = false;
-        }
+        if (ext2_has_dirty()) ext2_flush();
     }
 }
 
@@ -1240,8 +1235,8 @@ bool ext2_dir_lookup(const Ext2Inode *dir, const char *name,
    (directory inode, name) -> inode, found or not. A path walk read every
    directory on the way block by block, each lookup again: Qt resolving
    QML imports (readlink and stat of every component, of paths that mostly
-   do not exist) spent ~200 us per call there -- and with several cores,
-   all of it under the kernel lock the others wait for. Any change to any
+   do not exist) spent ~200 us per call there -- and with several cores
+   the others waited for it. Any change to any
    directory (an entry added, removed, renamed) makes the whole cache
    stale at once: a new generation. */
 #define DCACHE_SLOTS 4096
@@ -3118,7 +3113,7 @@ bool vfs_may_access(const char *path, uint32_t want) {
     uint32_t have = vfs_perm_for(inode.i_uid, inode.i_gid, inode.i_mode);
     /* (no word on the log: an answer, not an event -- access(W_OK) asked
        thousands of times by a program polling its files filled the serial
-       log, under the big lock) */
+       log) */
     return (have & want) == want;
 }
 

@@ -322,6 +322,9 @@ static void acpi_thread(void *arg)
 {
     (void)arg;
     g_acpi_thread = sched_current();
+    /* interrupts on: a kernel thread starts with them off, and loading the
+       tables (or a slow method later) stopped the boot core's clock */
+    __asm__ volatile("sti" ::: "memory");
     sched_sleep_ms(2000);                 /* (after the drivers' bring-up) */
     u64k t0 = sched_clock_ns();
     say("uACPI: loading the namespace (the DSDT, the SSDTs)\n");
@@ -411,8 +414,8 @@ _Bool uacpi_poweroff(void)
     if (st != UACPI_STATUS_OK) { say("uACPI: _PTS(5): "); say(uacpi_status_to_string(st)); say("\n"); }
     /* S5 itself: the kernel's own writes (drivers/acpi/acpi.c,
        acpi_poweroff()). uACPI's uacpi_enter_sleep_state() takes its event
-       locks first, and from reboot(2) -- interrupts off, the big lock
-       held -- it never came back (QEMU stayed on). */
+       locks first, and from reboot(2) -- interrupts off --
+       it never came back (QEMU stayed on). */
     say("uACPI: _PTS done\n");
     return 0;
 }
