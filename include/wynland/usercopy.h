@@ -24,15 +24,6 @@
 #define UACCESS_READ  0x1
 #define UACCESS_WRITE 0x2
 
-/* True if every page in [addr, addr+len) is present, PAGE_USER, and
-   (for UACCESS_WRITE) either PAGE_WRITE or PAGE_COW -- a COW page is
-   real user-writable memory, just not yet duplicated off its sibling.
-   Rejects addr+len integer overflow and non-canonical/kernel-half
-   addresses. A zero-length range is trivially valid without touching
-   any page. Never faults: only ever reads page-table entries that are
-   already resolved. */
-bool user_range_valid(PageTable *pml4, uint64_t addr, uint64_t len, uint32_t required_access);
-
 /* Copies `len` bytes from the current process's user address `usrc`
    into the kernel buffer `kdst`. Returns 0 on success, -EFAULT if any
    page in the range fails validation (nothing is copied in that
@@ -55,34 +46,11 @@ int copy_to_user(void *udst, const void *ksrc, uint64_t len);
 int copy_out_any(void *dst, const void *ksrc, uint64_t len);
 int copy_in_any(void *kdst, const void *src, uint64_t len);
 
-/* Convenience wrapper: is [addr, addr+len) fully valid for the CURRENT
-   process to read? (vmm_get_current_pml4() + UACCESS_READ.) */
-bool user_check_read(uint64_t addr, uint64_t len);
-
-/* Convenience wrapper for handing a raw user pointer to an internal
-   subsystem (vfs_read(), pipe_read(), tcp_recv(), vfs_getdents(), ...)
-   that writes into it directly instead of going through copy_to_user().
-   Validates [addr, addr+len) for the current process (UACCESS_WRITE) and
-   resolves every COW page in it up front -- same effect as copy_to_user()
-   minus the actual memcpy, for call sites where the destination is handed
-   to code the kernel doesn't control the write pattern of. Returns false
-   (leaving the range untouched by definition) if any page fails
-   validation or a COW duplication is OOM. */
-bool user_prepare_write(uint64_t addr, uint64_t len);
-
-/* The same questions for a caller that then copies with copy_to_user() and
+/* For a caller that then copies with copy_to_user() and
    copy_from_user(): is it memory the process may write (read)? Lazy pages
    are brought in. No lock is left held, and nothing keeps the memory there. */
 bool user_probe_write(uint64_t addr, uint64_t len);
 bool user_probe_read(uint64_t addr, uint64_t len);
-
-/* the current thread no longer uses user memory it checked (end of its
-   system call; its own end) */
-struct Thread;
-void user_raw_end(struct Thread *t);
-/* does any thread use such memory now? (the address space's lock held) */
-struct KMutex;
-bool user_raw_any(const struct KMutex *mm);
 
 /* Copies at most `maxlen`-1 bytes from a NUL-terminated user string at
    `usrc` into `dst`, always leaving `dst` NUL-terminated somewhere

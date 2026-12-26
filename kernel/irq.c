@@ -6,6 +6,7 @@
 #include <wynland/process.h>
 #include <wynland/sched.h>
 #include <wynland/smp.h>
+#include <wynland/spinlock.h>
 #include <wynland/waitqueue.h>
 
 
@@ -52,6 +53,10 @@ static inline void io_wait(void)
 static volatile uint64_t timer_ticks = 0;
 static volatile uint64_t timer_ms = 0;
 
+/* The two keyboard queues below: filled by the clock (PS/2) and the USB
+   thread, read by programs */
+static Spinlock g_kbd_lock = SPINLOCK_INIT("keyboard");
+
 /* Keyboard ring buffer */
 #define KEYBOARD_BUFFER_SIZE 256
 static volatile uint8_t kbd_buffer[KEYBOARD_BUFFER_SIZE];
@@ -65,15 +70,17 @@ bool keyboard_has_scancode(void)
 
 uint8_t keyboard_pop_scancode(void)
 {
-    if (kbd_head == kbd_tail) {
-        return 0;
+    uint8_t scancode = 0;
+    uint64_t f = spin_lock_irqsave(&g_kbd_lock);
+    if (kbd_head != kbd_tail) {
+        scancode = kbd_buffer[kbd_tail];
+        kbd_tail = (kbd_tail + 1) % KEYBOARD_BUFFER_SIZE;
     }
-    uint8_t scancode = kbd_buffer[kbd_tail];
-    kbd_tail = (kbd_tail + 1) % KEYBOARD_BUFFER_SIZE;
+    spin_unlock_irqrestore(&g_kbd_lock, f);
     return scancode;
 }
 
-static void keyboard_push_scancode(uint8_t scancode)
+static void keyboard_push_scancode(uint8_t scancode)      /* (g_kbd_lock) */
 {
     uint32_t next = (kbd_head + 1) % KEYBOARD_BUFFER_SIZE;
     if (next != kbd_tail) {
@@ -103,7 +110,7 @@ static uint32_t kbd_raw_queue_head = 0;
 static uint32_t kbd_raw_queue_tail = 0;
 
 static volatile bool g_kbd_wake;   /* a key came: wake the pollers (timer_device_work) */
-void kbd_raw_queue_push(uint8_t scancode)
+static void kbd_raw_queue_push(uint8_t scancode)          /* (g_kbd_lock) */
 {
     g_kbd_wake = true;
     uint32_t next = (kbd_raw_queue_head + 1) % KBD_RAW_QUEUE_SIZE;
@@ -115,20 +122,20 @@ void kbd_raw_queue_push(uint8_t scancode)
     }
 }
 
-/* A USB HID keyboard's scancodes enter the same queues as the PS/2 one. */
+/* A key: from the PS/2 port or a USB HID keyboard */
 void keyboard_inject_scancode(uint8_t scancode)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_kbd_lock);
     if (!g_kbd_raw_read_ms || timer_ms - g_kbd_raw_read_ms > KBD_OWNER_MS)
         keyboard_push_scancode(scancode);
     kbd_raw_queue_push(scancode);
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&g_kbd_lock, f);
 }
 
 int kbd_raw_read_queue(uint8_t *buf, int size)
 {
     int read_bytes = 0;
+    uint64_t f = spin_lock_irqsave(&g_kbd_lock);
     g_kbd_raw_read_ms = timer_ms;
     while (read_bytes < size) {
         if (kbd_raw_queue_head == kbd_raw_queue_tail) {
@@ -138,6 +145,7 @@ int kbd_raw_read_queue(uint8_t *buf, int size)
         kbd_raw_queue_tail = (kbd_raw_queue_tail + 1) % KBD_RAW_QUEUE_SIZE;
     }
     if (read_bytes) { extern void lag_key_read(void); lag_key_read(); }
+    spin_unlock_irqrestore(&g_kbd_lock, f);
     return read_bytes;
 }
 
@@ -226,9 +234,7 @@ static void ps2_drain(void)
         if (m) {
             mouse_handle_interrupt(b);
         } else {
-            if (!g_kbd_raw_read_ms || timer_ms - g_kbd_raw_read_ms > KBD_OWNER_MS)
-                keyboard_push_scancode(b);
-            kbd_raw_queue_push(b);
+            keyboard_inject_scancode(b);
         }
     }
 }

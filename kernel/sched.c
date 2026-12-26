@@ -724,7 +724,6 @@ void thread_exit(void) {
         }
         current_thread->clear_tid = NULL;
     }
-    user_raw_end(current_thread);
     { extern void fd_held_drop(Thread *t); fd_held_drop(current_thread); }
 
     sched_terminate(current_thread);
@@ -821,7 +820,6 @@ static void sweep_dead(void)
         /* killed while blocked: it never ran its own unlink, so its wait
            queue would keep pointing at the freed Thread */
         sched_wq_detach(t);
-        user_raw_end(t);
         /* The address space goes once every thread sharing this process
            (SYS_clone pthreads included, see kernel/syscall.c) has
            terminated and left its core -- no core still walks its page

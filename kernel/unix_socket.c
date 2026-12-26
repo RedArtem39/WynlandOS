@@ -191,9 +191,13 @@ static bool usock_interrupted(void) {
     return signal_actionable(sched_current());
 }
 
+/* A socket's number carries a mark, so it is never a TCP connection's: a
+   TCP file becomes one of ours while other threads look at it (kernel/
+   syscall.c sock_becomes()), and what they take it for finds nothing. */
+#define USOCK_MARK 0x40000000
 static USock *slot(int idx) {
-    if (idx < 0 || idx >= USOCK_SLOTS) return NULL;
-    return g_usock[idx];
+    if (idx < USOCK_MARK || idx >= USOCK_MARK + USOCK_SLOTS) return NULL;
+    return g_usock[idx - USOCK_MARK];
 }
 
 /* g_usock_lock held (the heap's lock nests inside it) */
@@ -306,7 +310,7 @@ int usock_create(int type) {
     USock *s = usock_alloc(type, c);
     if (s) s->refs = 1;
     uunlock(f);
-    return s ? s->idx : -ENFILE;
+    return s ? (s->idx | USOCK_MARK) : -ENFILE;
 }
 
 static void link_pair(USock *a, USock *b) {
@@ -323,7 +327,7 @@ int usock_pair(int type, int out[2]) {
     int b = usock_create(type);
     if (b < 0) { usock_unref(a); return b; }
     uint64_t f = ulock();
-    link_pair(g_usock[a], g_usock[b]);
+    link_pair(slot(a), slot(b));
     uunlock(f);
     out[0] = a; out[1] = b;
     return 0;
@@ -506,14 +510,14 @@ int64_t usock_accept(int idx, bool nonblock) {
             s->npend--;
             c->refs = 1;
             wake(s); /* a connect() blocked on a full backlog can proceed */
-            ret = c->idx;
+            ret = c->idx | USOCK_MARK;
             break;
         }
         if (nonblock) { ret = -EAGAIN; break; }
         if (sched_dying() || usock_interrupted()) { ret = -4; break; }   /* -EINTR */
         waitqueue_wait_locked(&s->wq, SCHED_NO_DEADLINE, &g_usock_lock);
         spin_lock(&g_usock_lock);
-        if (!g_usock[idx]) { ret = -EINVAL; break; } /* can't happen: we hold a ref */
+        if (!slot(idx)) { ret = -EINVAL; break; } /* can't happen: we hold a ref */
     }
     unref_locked(s, &rp);
     uunlock(f);

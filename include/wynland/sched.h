@@ -111,7 +111,6 @@ typedef struct Thread {
     int      lookup_err;         /* why the last path lookup failed (-errno), 0: it did not */
     bool     lookup_ro;
     uint8_t epoll_depth;      /* epoll sets inside one another, being looked at (kernel/syscall.c) */
-    struct Process *raw_mm;   /* counted in its mm_raw (kernel/usercopy.c) */
     uint32_t in_syscall;      /* syscall_dispatcher() depth: >0 inside one (its own
                                  nested calls -- clone's fork -- are not filtered again) */
     char     comm[16];        /* prctl(PR_SET_NAME) */

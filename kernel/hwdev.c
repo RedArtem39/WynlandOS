@@ -52,14 +52,14 @@ static void hw_note(uint64_t phys, uint64_t size, uint8_t kind)
    as at enumeration), the size read back, the BAR restored */
 static int hw_bar(HwBar *b)
 {
+    static Spinlock sizing = SPINLOCK_INIT("bar sizing");   /* (one at a time) */
     if (b->bar > 5 || b->dev > 31 || b->fn > 7) return -22;
     uint8_t off = (uint8_t)(0x10 + b->bar * 4);
+    uint64_t fl = spin_lock_irqsave(&sizing);
     uint32_t lo = pci_read_config(b->bus, b->dev, b->fn, off);
-    if (lo & 1) return -22;                         /* I/O ports: not this */
+    if (lo & 1) { spin_unlock_irqrestore(&sizing, fl); return -22; }   /* I/O ports: not this */
     bool is64 = ((lo >> 1) & 3) == 2;
     uint32_t hi = is64 ? pci_read_config(b->bus, b->dev, b->fn, off + 4) : 0;
-    uint64_t fl;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) :: "memory");
     uint32_t cmd = pci_read_config(b->bus, b->dev, b->fn, 0x04);
     pci_write_config(b->bus, b->dev, b->fn, 0x04, cmd & ~2u);
     pci_write_config(b->bus, b->dev, b->fn, off, 0xFFFFFFFFu);
@@ -72,7 +72,7 @@ static int hw_bar(HwBar *b)
     }
     pci_write_config(b->bus, b->dev, b->fn, off, lo);
     pci_write_config(b->bus, b->dev, b->fn, 0x04, cmd);
-    if (fl & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&sizing, fl);
     uint64_t mask = ((uint64_t)shi << 32) | (slo & ~0xFull);
     if (!is64) mask |= 0xFFFFFFFF00000000ull;
     b->phys = ((uint64_t)hi << 32) | (lo & ~0xFull);

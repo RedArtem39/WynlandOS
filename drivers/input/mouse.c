@@ -4,6 +4,7 @@
 
 #include <wynland/memlayout.h>
 #include <wynland/mouse.h>
+#include <wynland/spinlock.h>
 
 #define CURSOR_W 18
 #define CURSOR_H 19
@@ -29,6 +30,11 @@ static const uint8_t cursor_mask[19][18] = {
     { 1, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
     { 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
+
+/* Everything here: the clock's interrupt (PS/2), the USB thread, the
+   console's drawing and the display server's calls come from any core.
+   Inside it: the cursor's locks (the GPU drivers'), nothing else. */
+static Spinlock g_mouse_lock = SPINLOCK_INIT("mouse");
 
 static BootInfo *g_boot_info = NULL;
 static int32_t mouse_x = 0;
@@ -181,7 +187,7 @@ static bool mouse_hw_cursor(void)
     return virtio_gpu_is_active() || g_quiet_console;
 }
 
-void mouse_hide(void)
+static void hide(void)
 {
     if (mouse_hw_cursor()) return;
 
@@ -192,7 +198,7 @@ void mouse_hide(void)
     mouse_hide_count++;
 }
 
-void mouse_show(void)
+static void show(void)
 {
     if (mouse_hw_cursor()) return;
 
@@ -205,6 +211,19 @@ void mouse_show(void)
             cursor_visible = true;
         }
     }
+}
+
+void mouse_hide(void)
+{
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
+    hide();
+    spin_unlock_irqrestore(&g_mouse_lock, f);
+}
+void mouse_show(void)
+{
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
+    show();
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 void mouse_init(BootInfo *info)
@@ -295,7 +314,7 @@ static bool ptr_confined = false;
 static int32_t conf_x0, conf_y0, conf_x1, conf_y1;   /* inclusive */
 static bool ptr_hidden = false;
 
-/* Interrupts must be off. */
+/* g_mouse_lock held (and in what follows). */
 static void mouse_event_push(int32_t dx, int32_t dy)
 {
     if (!mouse_ev_enabled) return;
@@ -336,8 +355,7 @@ static void mouse_event_push(int32_t dx, int32_t dy)
 
 void mouse_events_attach(void)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     mouse_ev_head = mouse_ev_count = 0;
     mouse_ev_enabled = true;
     /* a new owner: nothing of the last one's say over the pointer */
@@ -348,14 +366,13 @@ void mouse_events_attach(void)
         virtio_gpu_cursor_hidden(false);
     }
     mouse_event_push(0, 0); /* first event = where the pointer is right now */
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 /* ex: MouseEventEx records, else the older MouseEvent (x, y, buttons) */
 int mouse_events_read(void *buf, int max, bool ex)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     int n = 0;
     while (n < max && mouse_ev_count > 0) {
         const MouseEventEx *e = &mouse_events[mouse_ev_head];
@@ -368,13 +385,13 @@ int mouse_events_read(void *buf, int max, bool ex)
         mouse_ev_head = (mouse_ev_head + 1) % MOUSE_EVENT_RING;
         mouse_ev_count--;
     }
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&g_mouse_lock, f);
     return n;
 }
 
 /* One packet from either mouse (dx, dy: right/down): the pointer moved
    within the screen (or the confining rectangle; not at all when locked),
-   the event, the cursor plane. Interrupts off. */
+   the event, the cursor plane. g_mouse_lock held. */
 static void mouse_apply(int32_t dx, int32_t dy, uint8_t btns, int8_t wheel)
 {
     int32_t new_x = mouse_x + dx;
@@ -391,7 +408,7 @@ static void mouse_apply(int32_t dx, int32_t dy, uint8_t btns, int8_t wheel)
 
     if (!dx && !dy && btns == mouse_buttons && !wheel) return;
     const bool moved = new_x != mouse_x || new_y != mouse_y;
-    mouse_hide();
+    hide();
     mouse_x = new_x;
     mouse_y = new_y;
     mouse_buttons = btns;
@@ -405,49 +422,46 @@ static void mouse_apply(int32_t dx, int32_t dy, uint8_t btns, int8_t wheel)
         extern void virtio_gpu_move_cursor(uint32_t x, uint32_t y);
         virtio_gpu_move_cursor((uint32_t)mouse_x, (uint32_t)mouse_y);
     }
-    mouse_show();
+    show();
 }
 
 /* SYS_pointer_ctl: the compositor's say over the pointer */
 void mouse_pointer_lock(bool on)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     ptr_locked = on;
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 void mouse_pointer_confine(bool on, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > bound_w - 1) x1 = bound_w - 1;
     if (y1 > bound_h - 1) y1 = bound_h - 1;
     ptr_confined = on && x0 <= x1 && y0 <= y1;
     conf_x0 = x0; conf_y0 = y0; conf_x1 = x1; conf_y1 = y1;
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 /* the pointer to (x, y) (a locked pointer's hint, on its release): no
    event -- the compositor knows */
 void mouse_pointer_warp(int32_t x, int32_t y)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     if (x > bound_w - 1) x = bound_w - 1;
     if (y > bound_h - 1) y = bound_h - 1;
-    mouse_hide();
+    hide();
     mouse_x = x; mouse_y = y;
     if (mouse_hw_cursor()) {
         extern void virtio_gpu_move_cursor(uint32_t x, uint32_t y);
         virtio_gpu_move_cursor((uint32_t)mouse_x, (uint32_t)mouse_y);
     }
-    mouse_show();
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    show();
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 /* the cursor plane's picture off (a client asked for no cursor: a game,
@@ -455,14 +469,18 @@ void mouse_pointer_warp(int32_t x, int32_t y)
 void mouse_pointer_hide(bool hidden)
 {
     extern void virtio_gpu_cursor_hidden(bool hidden);
-    if (hidden == ptr_hidden) return;
-    ptr_hidden = hidden;
-    virtio_gpu_cursor_hidden(hidden);
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
+    if (hidden != ptr_hidden) {
+        ptr_hidden = hidden;
+        virtio_gpu_cursor_hidden(hidden);
+    }
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 int mouse_read_queue(uint8_t *buf, int size)
 {
     int read_bytes = 0;
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     while (read_bytes < size) {
         if (mouse_queue_head == mouse_queue_tail) {
             break;
@@ -470,13 +488,14 @@ int mouse_read_queue(uint8_t *buf, int size)
         buf[read_bytes++] = mouse_queue[mouse_queue_tail];
         mouse_queue_tail = (mouse_queue_tail + 1) % MOUSE_QUEUE_SIZE;
     }
+    spin_unlock_irqrestore(&g_mouse_lock, f);
     return read_bytes;
 }
 
 static uint8_t mouse_cycle = 0;
 static uint8_t mouse_packet[4];
 
-void mouse_handle_interrupt(uint8_t data)
+static void ps2_byte(uint8_t data)
 {
     if (!g_boot_info) return;
 
@@ -522,16 +541,21 @@ void mouse_handle_interrupt(uint8_t data)
     }
 }
 
+void mouse_handle_interrupt(uint8_t data)
+{
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
+    ps2_byte(data);
+    spin_unlock_irqrestore(&g_mouse_lock, f);
+}
+
 /* A USB HID mouse feeds the same state and queues as the PS/2 one. */
 void mouse_inject_usb(int dx, int dy, uint8_t buttons, int wheel)
 {
     if (!g_boot_info) return;
 
     uint8_t btns = buttons & 0x07;
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     mouse_apply(dx, dy, btns, (int8_t)wheel);
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
 
     /* /dev/input/mice speaks PS/2 packets: bit3 always set, y positive up. */
     if ((mouse_queue_tail + MOUSE_QUEUE_SIZE - mouse_queue_head - 1) % MOUSE_QUEUE_SIZE >= 3) {
@@ -539,16 +563,19 @@ void mouse_inject_usb(int dx, int dy, uint8_t buttons, int wheel)
         mouse_queue_push((uint8_t)dx);
         mouse_queue_push((uint8_t)(-dy));
     }
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 /* (a smaller screen: the pointer comes inside it at its next move) */
 void mouse_set_bounds(uint32_t w, uint32_t h)
 {
     if (!w || !h) return;
+    uint64_t f = spin_lock_irqsave(&g_mouse_lock);
     bound_w = (int32_t)w;
     bound_h = (int32_t)h;
     if (mouse_x >= bound_w) mouse_x = bound_w - 1;
     if (mouse_y >= bound_h) mouse_y = bound_h - 1;
+    spin_unlock_irqrestore(&g_mouse_lock, f);
 }
 
 int32_t mouse_get_x(void)

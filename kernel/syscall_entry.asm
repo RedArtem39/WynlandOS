@@ -1,7 +1,6 @@
 global syscall_entry
 extern syscall_dispatcher
 extern signal_deliver_check
-extern syscall_lock
 extern bkl_release_mine
 extern signal_take_iret
 %include "fpu.inc"
@@ -52,21 +51,6 @@ syscall_entry:
     FPU_SAVE rbx
     pop rdx
     pop rax
-
-    ; 2c. The kernel lock (include/wynland/smp.h): other cores may be in
-    ; the kernel -- for most syscalls (kernel/syscall.c syscall_lock()).
-    ; The call clobbers the argument registers: back from the saved frame
-    ; (r10 at +40, r9 +48, r8 +56, rdx +64, rsi +72, rdi +80).
-    push rax                 ; also aligns the stack for the call
-    mov rdi, rax
-    call syscall_lock
-    pop rax
-    mov r10, [rsp + 40]
-    mov r9,  [rsp + 48]
-    mov r8,  [rsp + 56]
-    mov rdx, [rsp + 64]
-    mov rsi, [rsp + 72]
-    mov rdi, [rsp + 80]
 
     ; 3. Setup arguments for syscall_dispatcher(num, a1, a2, a3, a4, a5)
     mov r9, r8         ; a5 (User R8 -> R9)

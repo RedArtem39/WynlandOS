@@ -2962,20 +2962,8 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
             return (int)size;
         }
         if (file->node.first_cluster == DEV_TTY) {
-            extern BootInfo *g_boot_info;
-            extern uint32_t term_bg_color;
-            extern bool g_quiet_console;
-            extern void console_print_char(BootInfo *info, char c, uint32_t fg, uint32_t bg);
-            const char *cbuf = (const char *)buf;
-            for (uint32_t i = 0; i < size; i++) {
-                char ch = cbuf[i];
-                if (g_boot_info && !g_quiet_console) {
-                    console_print_char(g_boot_info, ch, 0x00FFFFFF, term_bg_color);   /* mirrors to serial */
-                } else {
-                    char single[2] = { ch, '\0' };
-                    serial_write_string(single);
-                }
-            }
+            extern void console_write(const char *buf, uint64_t len);
+            console_write((const char *)buf, size);
             return (int)size;
         }
         return -1; /* write not supported on stream-only devices like mice */
@@ -3014,6 +3002,21 @@ KMutex *vfs_pos_mutex(const VfsFile *f) {
     return &g_pos[(a >> 5 ^ a >> 11) % POS_LOCKS];
 }
 static inline void pos_unlock(KMutex **m) { kmutex_unlock(*m); }
+
+/* A read or a write of a device's file: one at a time, for those whose
+   drivers count on it; NULL for what has locks of its own or nothing to
+   lock -- and for /dev/acpi, whose read waits. The stick and the Wi-Fi card
+   apart: these take their time. */
+KMutex *vfs_dev_mutex(const VfsFile *f) {
+    static KMutex any = KMUTEX_INIT("device files"), usb = KMUTEX_INIT("usb0 file"), wifi = KMUTEX_INIT("wifi file");
+    switch (f->node.first_cluster) {
+    case DEV_NULL: case DEV_ZERO: case DEV_URANDOM: case DEV_TTY: case DEV_KMSG:
+    case DEV_DSP: case DEV_ACPIEV: case DEV_MICE: case DEV_KBD: return NULL;
+    case DEV_USB0: return &usb;
+    case DEV_WIFI: return &wifi;
+    }
+    return &any;
+}
 
 int vfs_seek(VfsFile *file, int64_t offset, int whence) {
     if (!file) return -1;

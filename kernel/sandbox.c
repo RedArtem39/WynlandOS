@@ -523,15 +523,19 @@ int64_t sandbox_capset(uint64_t hdr, uint64_t data) {
     if (!data || copy_from_user(d, (const void *)data, sizeof(d)) != 0) return -EFAULT;
     uint64_t e = d[0] | ((uint64_t)d[3] << 32), pr = d[1] | ((uint64_t)d[4] << 32),
              in = d[2] | ((uint64_t)d[5] << 32);
+    uint64_t tf = tasks_lock();              /* (two threads: neither gets back what the other gave up) */
     uint64_t old_prm = p->caps_set ? p->cap_prm : caps_of(p);
     /* only ever less: permitted within the old permitted, effective within
        the new permitted */
-    if ((pr & ~old_prm) || (e & ~pr)) return -EPERM;
-    p->caps_set = true;
-    p->cap_eff = e & CAP_ALL;
-    p->cap_prm = pr & CAP_ALL;
-    p->cap_inh = in & CAP_ALL;
-    return 0;
+    const bool may = !(pr & ~old_prm) && !(e & ~pr);
+    if (may) {
+        p->cap_eff = e & CAP_ALL;
+        p->cap_prm = pr & CAP_ALL;
+        p->cap_inh = in & CAP_ALL;
+        __atomic_store_n(&p->caps_set, true, __ATOMIC_RELEASE);
+    }
+    tasks_unlock(tf);
+    return may ? 0 : -EPERM;
 }
 
 /* =====================================================================
@@ -761,11 +765,12 @@ int64_t sandbox_unshare(uint64_t flags) {
     }
     MntNs *mn = NULL;
     if (flags & CLONE_NEWNS) {
+        krw_lock(&g_fs_lock);                    /* (another thread's unshare() may be replacing it) */
         mn = mntns_copy(mntns_of(p), un ? un : p->userns);
+        krw_unlock(&g_fs_lock);
         if (!mn) { if (un) kfree(un); if (pn) kfree(pn); return -ENOMEM; }
     }
     if (mn) {                    /* (another thread may be looking a name up) */
-        extern KRwLock g_fs_lock;
         krw_lock(&g_fs_lock);
         MntNs *was = p->mntns;
         p->mntns = mn;
@@ -773,10 +778,12 @@ int64_t sandbox_unshare(uint64_t flags) {
         krw_unlock(&g_fs_lock);
     }
     if (un) {                    /* the new user namespace's creator has every capability in it */
-        p->userns = un;
-        p->caps_set = true;
+        uint64_t tf = tasks_lock();
         p->cap_eff = p->cap_prm = CAP_ALL;
         p->cap_inh = 0;
+        p->caps_set = true;
+        __atomic_store_n(&p->userns, un, __ATOMIC_RELEASE);
+        tasks_unlock(tf);
     }
     if (pn) p->pidns_child = pn;
     if (flags & CLONE_NEWNET) p->netns = __atomic_fetch_add(&g_netns_ids, 1, __ATOMIC_RELAXED);
@@ -1579,6 +1586,7 @@ void sandbox_real_root(bool on) {
 /* a process sharing its root and working directory with p's (CLONE_FS):
    what p changed, it gets too */
 void sandbox_fs_sync(Process *p) {
+    MNT_STEP();
     if (!p || !p->fs_peer) return;
     Process *q = process_find_by_pid(p->fs_peer);
     if (!q || q->exited || q->reaped) return;
@@ -1588,6 +1596,7 @@ void sandbox_fs_sync(Process *p) {
 }
 
 int64_t sandbox_chroot(const char *kpath) {
+    MNT_STEP();                    /* (the directory looked at is the one it becomes) */
     Process *p = cur();
     if (!has_cap(p, CAP_SYS_CHROOT)) return -EPERM;
     VfsStat st;

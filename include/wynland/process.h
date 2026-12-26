@@ -68,10 +68,6 @@ typedef struct Process {
        parent's wait, nor a file's read() into user memory. */
     KMutex    *mm;
     KMutex     mm_own;
-    /* threads in system calls that checked user memory and now use it as it
-       is (user_prepare_write(), kernel/usercopy.c): what unmaps waits for
-       the big lock, theirs, while there are any */
-    uint32_t   mm_raw;
     bool       mlock_future;     /* mlockall(MCL_FUTURE) */
     /* The open files, MAX_OPEN_FILES of each: one block of 66 KB, freed when
        the process is torn down -- the struct itself stays (process_files_free();
@@ -238,7 +234,8 @@ Process  *process_create(PageTable *pml4);
 Process  *process_kernel(void);         /* Process 0 -- pml4 = boot snapshot */
 uint64_t  process_alloc_pid(void); /* a fresh number for a pid or a user thread's tid */
 Process  *process_find_by_pid(uint64_t pid); /* Phase 18: NULL if never existed. Never freed once created (see g_process_list), so safe to hold across calls -- check ->exited, don't assume liveness from non-NULL alone. */
-Process  *process_spawn_env(const char *path, const char **argv, const char **envp, uint32_t uid, uint32_t gid); /* the same, with an environment (NULL: the default one) and a group */
+Process  *process_spawn_env(const char *path, const char **argv, const char **envp, uint32_t uid, uint32_t gid,
+                            const uint32_t *groups); /* the same, with an environment (NULL: the default one), a group and more of them */
 Process  *process_spawn(const char *path, const char **argv, uint32_t uid); /* Loads path into a fresh address space, spawns its entry thread. argv may be NULL (historical default args) or a NULL-terminated array of kernel-owned strings. uid: PROC_UID_INHERIT to keep the caller's current uid, or a specific value (e.g. boot launches demoting to 1000). */
 
 /* Releases everything real about a process: every open fd (type-specific

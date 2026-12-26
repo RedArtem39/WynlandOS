@@ -26,6 +26,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
 #include <sys/uio.h>
@@ -2601,6 +2603,324 @@ static void test_tables_at_once(int ms) {
     check(!bad && n[0] > 3 && n[1] > 3 && n[2] > 20 && n[3] > 0, "terminals, epoll sets and netlink all at once");
     munmap(n, 4096);
 }
+/* What was the big lock's to the last, from many threads and programs at
+   once: sockets that change what they are under other threads' hands, names
+   two of them want, descriptors passed along, ids, sandboxes, programs
+   started as somebody else, the files of devices, the kernel's log. */
+#include <sys/un.h>
+#include <sys/klog.h>
+#include <sys/sendfile.h>
+#include <grp.h>
+static int g_ca[6];                                  /* connections, names, datagrams, ids, starts, device reads */
+static void ca_n(int k) { __atomic_add_fetch(&g_ca[k], 1, __ATOMIC_RELAXED); }
+static struct sockaddr_in ca_here(int port) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return a;
+}
+static int g_ca_fd;                                  /* one TCP socket, three threads at it */
+static void *ca_pokes(void *a) {
+    const int fd = g_ca_fd;
+    for (int i = 0; i < 40; i++) {
+        struct sockaddr_in s = ca_here(1);
+        socklen_t l = sizeof s;
+        int v = 0;
+        struct stat st;
+        struct pollfd p = { fd, POLLIN | POLLOUT, 0 };
+        switch ((i + (int)(intptr_t)a * 3) % 9) {
+        case 0: { int d = dup(fd); if (d < 0) pr_bad("dup of a socket"); else close(d); break; }
+        case 1: getsockname(fd, (struct sockaddr *)&s, &l); break;
+        case 2: l = sizeof v; if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &l) || v != SOCK_STREAM) pr_bad("SO_TYPE"); break;
+        case 3: if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) pr_bad("fstat of a socket"); break;
+        case 4: poll(&p, 1, 0); break;
+        case 5: connect(fd, (struct sockaddr *)&s, sizeof s); break;      /* (nobody there) */
+        case 6: s = ca_here(0); bind(fd, (struct sockaddr *)&s, sizeof s); break;
+        case 7: listen(fd, 1); break;
+        case 8: l = sizeof s; getpeername(fd, (struct sockaddr *)&s, &l); break;
+        }
+    }
+    return NULL;
+}
+static void *ca_echo(void *a) {                      /* one connection's other end */
+    int fd = accept((int)(intptr_t)a, NULL, NULL);
+    char b[5000];
+    ssize_t n;
+    if (fd < 0) { pr_bad("accept"); return NULL; }
+    while ((n = recv(fd, b, sizeof b, 0)) > 0) if (send(fd, b, (size_t)n, MSG_NOSIGNAL) != n) { pr_bad("the echo"); break; }
+    close(fd);
+    return NULL;
+}
+static void *ca_tcp(void *a) {
+    (void)a;
+    while (PR_ON) {
+        pthread_t t[3];
+        g_ca_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (g_ca_fd < 0) { pr_bad("socket"); break; }
+        for (int i = 0; i < 3; i++) pthread_create(&t[i], NULL, ca_pokes, (void *)(intptr_t)i);
+        for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+        close(g_ca_fd);
+        int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), c = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in s = ca_here(0);
+        socklen_t sl = sizeof s;
+        if (bind(l, (struct sockaddr *)&s, sizeof s) || listen(l, 4) || getsockname(l, (struct sockaddr *)&s, &sl) || !s.sin_port) { pr_bad("a server's address"); close(l); close(c); break; }
+        pthread_create(&t[0], NULL, ca_echo, (void *)(intptr_t)l);
+        if (connect(c, (struct sockaddr *)&s, sizeof s)) { pr_bad("connect to it"); shutdown(l, SHUT_RDWR); close(l); close(c); break; }
+        unsigned char b[4000], r[4000];
+        for (int k = 0; k < 8; k++) {
+            for (size_t i = 0; i < sizeof b; i++) b[i] = (unsigned char)(i * 13 + (size_t)k);
+            if (send(c, b, sizeof b, 0) != sizeof b || recv(c, r, sizeof r, MSG_WAITALL) != sizeof r || memcmp(b, r, sizeof b)) { pr_bad("what came back"); break; }
+        }
+        shutdown(c, SHUT_WR);
+        if (recv(c, r, 1, 0) != 0) pr_bad("the end of a connection");
+        pthread_join(t[0], NULL);
+        close(c); close(l);
+        ca_n(0);
+    }
+    return NULL;
+}
+static char g_ca_path[64];
+static pthread_barrier_t g_ca_bar;
+static void *ca_binds(void *a) {
+    (void)a;
+    struct sockaddr_un u = { .sun_family = AF_UNIX };
+    strcpy(u.sun_path, g_ca_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    pthread_barrier_wait(&g_ca_bar);
+    int r = bind(fd, (struct sockaddr *)&u, sizeof u) ? errno : 0;
+    if (!r) listen(fd, 1);
+    pthread_barrier_wait(&g_ca_bar);
+    if (!r) {
+        int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (connect(c, (struct sockaddr *)&u, sizeof u)) pr_bad("connect to a name");
+        close(c);
+    }
+    close(fd);
+    return (void *)(intptr_t)r;
+}
+static void *ca_names(void *a) {                     /* two want one name; a descriptor goes along */
+    (void)a;
+    snprintf(g_ca_path, sizeof g_ca_path, "/tmp/ca.%d", (int)getpid());
+    pthread_barrier_init(&g_ca_bar, NULL, 2);
+    unlink(g_ca_path);
+    while (PR_ON) {
+        pthread_t t[2];
+        void *r[2];
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, ca_binds, NULL);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], &r[i]);
+        if (!((r[0] == NULL) ^ (r[1] == NULL)) || (intptr_t)(r[0] ? r[0] : r[1]) != EADDRINUSE) pr_bad("one name for two sockets");
+        if (unlink(g_ca_path)) pr_bad("the name was not there");
+        int sv[2], p[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) || pipe2(p, O_CLOEXEC)) { pr_bad("a pair"); break; }
+        char cb[CMSG_SPACE(sizeof(int))] = { 0 }, x = 'q';
+        struct iovec v = { &x, 1 };
+        struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(h), &p[1], sizeof(int));
+        int got = -1;
+        if (sendmsg(sv[0], &m, 0) != 1) pr_bad("sendmsg");
+        close(p[1]);
+        memset(cb, 0, sizeof cb);
+        m.msg_controllen = sizeof cb;
+        if (recvmsg(sv[1], &m, MSG_CMSG_CLOEXEC) != 1 || !(h = CMSG_FIRSTHDR(&m))) pr_bad("recvmsg"); else memcpy(&got, CMSG_DATA(h), sizeof got);
+        if (got < 0 || write(got, "z", 1) != 1 || read(p[0], &x, 1) != 1 || x != 'z') pr_bad("a passed descriptor");
+        close(got); close(p[0]); close(sv[0]); close(sv[1]);
+        ca_n(1);
+    }
+    return NULL;
+}
+static void *ca_grams(void *a) {
+    (void)a;
+    while (PR_ON) {
+        int r = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), w = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in s = ca_here(0), from;
+        socklen_t l = sizeof s;
+        if (r < 0 || w < 0 || bind(r, (struct sockaddr *)&s, sizeof s) || getsockname(r, (struct sockaddr *)&s, &l)) { pr_bad("a datagram socket"); break; }
+        s = ca_here(ntohs(s.sin_port));
+        for (int k = 0; k < 50 && PR_ON; k++) {
+            uint32_t q[8] = { (uint32_t)k, 1, 2, 3, 4, 5, 6, (uint32_t)getpid() }, g[8] = { 0 };
+            struct pollfd p = { r, POLLIN, 0 };
+            l = sizeof from;
+            ssize_t n;
+            if (k & 1) n = sendto(w, q, sizeof q, 0, (struct sockaddr *)&s, sizeof s);
+            else {
+                struct iovec v[2] = { { q, 12 }, { q + 3, 20 } };
+                struct msghdr m = { .msg_name = &s, .msg_namelen = sizeof s, .msg_iov = v, .msg_iovlen = 2 };
+                n = sendmsg(w, &m, 0);
+            }
+            if (n != sizeof q) { pr_bad("a datagram sent"); break; }
+            if (poll(&p, 1, 3000) != 1 || recvfrom(r, g, sizeof g, 0, (struct sockaddr *)&from, &l) != sizeof g || memcmp(q, g, sizeof g)) { pr_bad("a datagram got"); break; }
+            ca_n(2);
+        }
+        close(r); close(w);
+    }
+    return NULL;
+}
+/* the ids of a process are its threads' together here: a program of its own */
+static int g_ca_over;
+static void *ca_id_sets(void *a) {
+    const uid_t u = (uid_t)(intptr_t)a;
+    gid_t g[20];
+    for (int i = 0; i < 20; i++) g[i] = u;
+    while (!__atomic_load_n(&g_ca_over, __ATOMIC_RELAXED)) {
+        syscall(SYS_setgroups, u == 3001 ? 20 : 7, g);
+        syscall(SYS_setresgid, u, u, u);
+    }
+    return NULL;
+}
+static int ca_id_prog(void) {
+    pthread_t t[2];
+    int bad = 0, n = 0;
+    const gid_t none = 3001;
+    syscall(SYS_setgroups, 1, &none);
+    syscall(SYS_setresgid, 3001, 3001, 3001);
+    pthread_create(&t[0], NULL, ca_id_sets, (void *)3001);
+    pthread_create(&t[1], NULL, ca_id_sets, (void *)3002);
+    for (n = 0; n < 3000 && !bad; n++) {
+        gid_t r, e, s, g[32];
+        syscall(SYS_getresgid, &r, &e, &s);
+        if (r != e || e != s || (r != 3001 && r != 3002)) bad = 1;
+        int k = (int)syscall(SYS_getgroups, 32, g);
+        for (int i = 1; i < k; i++) if (g[i] != g[0]) bad = 2;
+    }
+    __atomic_store_n(&g_ca_over, 1, __ATOMIC_RELAXED);
+    pthread_join(t[0], NULL); pthread_join(t[1], NULL);
+    /* given up: root's rights do not come back */
+    if (syscall(SYS_setresuid, 4000, 4000, 4000) || !syscall(SYS_setresuid, 0, 0, 0) || !syscall(SYS_setgroups, 1, &none) || open("/etc/shadow", O_RDONLY) >= 0) bad = 3;
+    return bad ? 10 + bad : 0;
+}
+static int ca_box_prog(void) {                       /* a sandbox of its own, another root */
+    struct stat a, b;
+    if (stat("/usr", &a)) return 21;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 22;
+    if (chroot("/usr") || chdir("/")) return 23;
+    if (stat("/", &b) || a.st_ino != b.st_ino) return 24;
+    if (!access("/etc/passwd", F_OK) || access("/bin", F_OK)) return 25;
+    return stat("/../..", &b) || a.st_ino != b.st_ino ? 26 : 0;
+}
+static int ca_child(int (*prog)(void)) {
+    pid_t p = fork();
+    if (!p) _exit(prog());
+    return p < 0 ? -1 : wait_for(p, 20000);
+}
+static void *ca_ids(void *a) {
+    (void)a;
+    const int root = geteuid() == 0;
+    while (PR_ON) {
+        int st = root ? ca_child(ca_id_prog) : 0;
+        if (st) { pr_bad("ids"); fprintf(stderr, "[forktest]   status %x\n", st); }
+        st = ca_child(ca_box_prog);
+        if (st) { pr_bad("a sandbox"); fprintf(stderr, "[forktest]   status %x\n", st); }
+        ca_n(3);
+    }
+    return NULL;
+}
+static int ca_started(void) {                        /* what a program started as somebody else finds, at once */
+    gid_t g[32];
+    int n = getgroups(32, g);
+    return n == 3 && g[0] == 5001 && g[1] == 5002 && g[2] == 5003 && getuid() == 4321 && getgid() == 4322 ? 0 : 31;
+}
+static void *ca_starts(void *a) {
+    (void)a;
+    const uint32_t groups[4] = { 3, 5001, 5002, 5003 };
+    char *av[] = { "/proc/self/exe", "--started", NULL };
+    char me[256];
+    ssize_t n = readlink("/proc/self/exe", me, sizeof me - 1);
+    if (n <= 0) { pr_bad("our own name"); return NULL; }
+    me[n] = 0;
+    av[0] = me;
+    while (PR_ON) {
+        long p;
+        if (geteuid() == 0) p = syscall(415, me, av, environ, 4321L, 4322L, groups);
+        else { av[1] = "--true"; p = syscall(408, me, av, environ); }
+        int st = p > 0 ? wait_for((pid_t)p, 15000) : -1;
+        if (st) { pr_bad("a program started as somebody else"); fprintf(stderr, "[forktest]   %ld, status %x\n", p, st); break; }
+        ca_n(4);
+    }
+    return NULL;
+}
+static int g_ca_dir;
+static unsigned char g_ca_seen[2][65536];
+static void *ca_lists(void *a) {                     /* two threads read one directory's list */
+    char b[600];
+    long n;
+    while ((n = syscall(SYS_getdents64, g_ca_dir, b, sizeof b)) > 0)
+        for (long at = 0; at < n; ) {
+            struct { uint64_t ino, off; uint16_t rec; uint8_t type; char name[]; } *d = (void *)(b + at);
+            int pid = atoi(d->name);
+            if (pid > 0 && pid < 65536) g_ca_seen[(intptr_t)a][pid]++;
+            at += d->rec;
+        }
+    return NULL;
+}
+static void *ca_devices(void *a) {
+    static const char *const files[] = {
+        "/sys/class/backlight/intel_backlight/max_brightness", "/sys/class/backlight/intel_backlight/brightness",
+        "/sys/class/thermal/thermal_zone0/temp", "/sys/class/thermal/thermal_zone0/type",
+        "/sys/firmware/acpi/platform_profile", "/sys/class/power_supply/BAT0/uevent", "/sys/class/power_supply/BAT0/status",
+        "/sys/dev/char/226:0/device/vendor", "/sys/dev/char/226:128/device/uevent", "/proc/sys/kernel/wx", "/sys/firmware/acpi/tables/FACP" };
+    (void)a;
+    char *big = malloc(300000);
+    while (PR_ON) {
+        for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
+            char x[2][600] = { { 0 } };
+            ssize_t n[2] = { 0, 0 };
+            for (int k = 0; k < 2; k++) {
+                int fd = open(files[i], O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;                 /* (a machine without it) */
+                n[k] = k ? pread(fd, x[k], 500, 0) : read(fd, x[k], 500);
+                close(fd);
+                ca_n(5);
+            }
+            if ((i == 0 || i == 3 || i == 7 || i == 8 || i == 9 || i == 10) && (n[0] != n[1] || memcmp(x[0], x[1], 500))) pr_bad(files[i]);
+        }
+        int z = open("/dev/zero", O_RDWR | O_CLOEXEC), o = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        memset(big, 1, 300000);
+        struct iovec v[2] = { { big, 1000 }, { big + 1000, 299000 } };
+        ssize_t n = readv(z, v, 2);
+        for (ssize_t i = 0; i < n; i++) if (big[i]) { pr_bad("/dev/zero"); break; }
+        if (n < 1000 || pread(z, big, 5, 77) != 5 || writev(o, v, 2) < 1000) pr_bad("/dev/zero, /dev/null");
+        close(z); close(o);
+        n = klogctl(3, big, 60000);                   /* (dmesg) */
+        if (n <= 0) pr_bad("the kernel's log");
+        int f = memfd_create("a", MFD_CLOEXEC), g = memfd_create("b", MFD_CLOEXEC);
+        off_t at = 100;
+        memset(big, 'k', 150000);
+        if (write(f, big, 150000) != 150000 || sendfile(g, f, &at, 149900) != 149900 || at != 150000 || lseek(g, 0, SEEK_CUR) != 149900) pr_bad("sendfile");
+        close(f); close(g);
+        g_ca_dir = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        memset(g_ca_seen, 0, sizeof g_ca_seen);
+        pthread_t t[2];
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, ca_lists, (void *)(intptr_t)i);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+        close(g_ca_dir);
+        for (int i = 0; i < 65536; i++) if (g_ca_seen[0][i] + g_ca_seen[1][i] > 1) { pr_bad("a program twice in the list of /proc"); break; }
+        if (getpid() < 65536 && !(g_ca_seen[0][getpid()] + g_ca_seen[1][getpid()])) pr_bad("not in the list of /proc");
+        ca_n(5);
+    }
+    free(big);
+    return NULL;
+}
+static void test_calls_at_once(int ms) {
+    void *(*const what[])(void *) = { ca_tcp, ca_names, ca_grams, ca_ids, ca_starts, ca_devices };
+    pid_t c[3];
+    int bad = 0, *n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 3; i++)
+        if (!(c[i] = fork())) {
+            pthread_t th[6];
+            g_pr_stop = g_pr_bad = 0;
+            for (int k = 0; k < 6; k++) pthread_create(&th[k], NULL, what[k], NULL);
+            nap_ms(ms);
+            __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+            for (int k = 0; k < 6; k++) pthread_join(th[k], NULL);
+            for (int k = 0; k < 6; k++) __atomic_add_fetch(&n[k], g_ca[k], __ATOMIC_RELAXED);
+            _exit(g_pr_bad ? 1 : 0);
+        }
+    for (int i = 0; i < 3; i++) { int st = wait_for(c[i], ms + 25000); if (st) { bad++; fprintf(stderr, "[forktest]   the calls, program %d: status %x\n", i, st); } }
+    printf("[forktest]   the calls at once: %d connections, %d names, %d datagrams, %d sandboxes and ids, %d programs, %d device reads\n", n[0], n[1], n[2], n[3], n[4], n[5]);
+    check(!bad && n[0] > 3 && n[1] > 3 && n[2] > 20 && n[3] > 0 && n[4] > 0 && n[5] > 20, "sockets, ids, sandboxes, starts and devices all at once");
+    munmap(n, 4096);
+}
 static void test_closes_at_once(void) {
     pthread_t th[5];
     g_pr_stop = g_pr_bad = g_cl_go = g_cl_done = 0;
@@ -2744,6 +3064,11 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--ends") == 0) { test_ends_at_once(argc > 2 ? atoi(argv[2]) : 1500); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--closes") == 0) { for (int i = argc > 2 ? atoi(argv[2]) : 1; i > 0; i--) test_closes_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--tables") == 0) { test_tables_at_once(argc > 2 ? atoi(argv[2]) : 2000); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--calls") == 0) { test_calls_at_once(argc > 2 ? atoi(argv[2]) : 2000); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--started") == 0) return ca_started();
+    if (argc > 1 && strcmp(argv[1], "--true") == 0) return 0;
+    if (argc > 1 && strcmp(argv[1], "--mm") == 0) { mm_tests(); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--fork") == 0) { test_fork_speed(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--gpu") == 0) { test_gpu_at_once(argc > 2 ? atoi(argv[2]) : 2000, 1); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--procs") == 0) { test_processes_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {              /* after so many processes */
@@ -4083,6 +4408,7 @@ int main(int argc, char **argv)
     test_ends_at_once(1500);
     test_gpu_at_once(2000, 0);
     test_tables_at_once(2000);
+    test_calls_at_once(2000);
     test_out_of_memory();
     mm_tests();
     task_tests();

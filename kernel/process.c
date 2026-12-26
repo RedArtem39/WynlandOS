@@ -232,10 +232,12 @@ Process *process_find_by_pid(uint64_t pid) {
 }
 
 Process *process_spawn(const char *path, const char **argv, uint32_t uid) {
-    return process_spawn_env(path, argv, NULL, uid, uid);
+    return process_spawn_env(path, argv, NULL, uid, uid, NULL);
 }
 
-Process *process_spawn_env(const char *path, const char **argv, const char **envp, uint32_t uid, uint32_t gid) {
+/* groups: { n, gid[n <= 32] }, with a uid of its own; NULL: none */
+Process *process_spawn_env(const char *path, const char **argv, const char **envp, uint32_t uid, uint32_t gid,
+                           const uint32_t *groups) {
     /* the caller's pid namespace takes one more (kernel/sandbox.c) */
     if (sandbox_fork_check(sched_current()->proc) != 0) return NULL;
     PageTable *new_pml4 = vmm_new_process_pml4();
@@ -256,15 +258,18 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
        avoids. */
     if (uid == PROC_UID_INHERIT) {
         Process *me = sched_current()->proc;
+        uint64_t tf = tasks_lock();              /* (another thread's setuid()) */
         p->uid = me->uid; p->ruid = me->ruid; p->suid = me->suid;
         p->gid = me->gid; p->rgid = me->rgid; p->sgid = me->sgid;
         p->ngroups = me->ngroups;
         for (uint32_t g = 0; g < me->ngroups && g < 32; g++) p->groups[g] = me->groups[g];
+        tasks_unlock(tf);
     } else {
         /* a fresh identity: a uid and its primary group */
         p->uid = p->ruid = p->suid = uid;
         p->gid = p->rgid = p->sgid = (gid == PROC_UID_INHERIT) ? uid : gid;
-        p->ngroups = 0;
+        p->ngroups = groups ? groups[0] : 0;     /* (before its first instruction) */
+        for (uint32_t g = 0; g < p->ngroups; g++) p->groups[g] = groups[1 + g];
     }
     p->ppid = sched_current()->proc->pid;
     if (sched_current()->proc->pid != 0) {

@@ -24,6 +24,7 @@
 #include <wynland/usercopy.h>
 #include <wynland/sched.h>
 #include <wynland/sandbox.h>
+#include <wynland/kmutex.h>
 
 extern void serial_write_string(const char *s);
 extern void uint_to_hex(uint64_t v, char *buf);
@@ -325,9 +326,15 @@ static bool may_load(void)
 }
 
 /* init_module(image, length, name): the name's ours (Linux: parameters) */
+/* these three, one at a time */
+static KMutex g_mod_mtx = KMUTEX_INIT("modules");
+static inline void mod_unlock(KMutex **m) { kmutex_unlock(*m); }
+#define MOD_STEP() KMutex *_m __attribute__((cleanup(mod_unlock))) = &g_mod_mtx; kmutex_lock(_m)
+
 int64_t sys_init_module(uint64_t uimg, uint64_t len, uint64_t uname)
 {
     if (!may_load()) return -1;                       /* -EPERM */
+    MOD_STEP();
     if (!len || len > MAX_IMAGE) return -27;          /* -EFBIG */
     char name[32] = "module";
     if (uname && strncpy_from_user(name, (const void *)uname, sizeof name - 1) < 0) return -14;
@@ -344,6 +351,7 @@ int64_t sys_init_module(uint64_t uimg, uint64_t len, uint64_t uname)
 int64_t sys_delete_module(uint64_t uname)
 {
     if (!may_load()) return -1;
+    MOD_STEP();
     char name[32];
     if (strncpy_from_user(name, (const void *)uname, sizeof name - 1) < 0) return -14;
     name[sizeof name - 1] = 0;
@@ -360,6 +368,7 @@ int64_t sys_delete_module(uint64_t uname)
 /* lsmod: "name base size" a line, into the caller's buffer; its length */
 int64_t sys_list_modules(uint64_t ubuf, uint64_t cap)
 {
+    MOD_STEP();
     char out[MAX_MODULES * 64];
     uint32_t n = 0;
     for (uint32_t i = 0; i < MAX_MODULES; i++) {
