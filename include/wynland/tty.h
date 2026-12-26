@@ -26,11 +26,12 @@
 struct Process;
 struct WaitQueue;
 
-/* a new PTY with no references yet: its index, or -errno */
+/* a new PTY, its master side the caller's (pty_unref(idx, true) or an fd
+   made of it): its index, or -errno */
 int  pty_alloc(void);
 bool pty_exists(int idx);
-/* one more fd on a side / one fd of it closed */
-void pty_ref(int idx, bool master);
+/* one more fd on a side (false: there is no such PTY) / one fd of it closed */
+bool pty_ref(int idx, bool master);
 void pty_unref(int idx, bool master);
 
 int64_t pty_read(int idx, bool master, void *ubuf, uint32_t n, bool nonblock);

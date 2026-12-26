@@ -27,6 +27,7 @@
 #include <wynland/sched.h>
 #include <wynland/process.h>
 #include <wynland/heap.h>
+#include <wynland/kmutex.h>
 #include <wynland/inet_list.h>
 
 extern uint32_t net_get_ip(void);
@@ -80,7 +81,32 @@ static struct {
     uint32_t len;
 } g_nl[NL_SLOTS];
 
+/* over the slots and the one reply being built (B): a request at a time */
+static KMutex g_nl_mtx = KMUTEX_INIT("netlink");
+static int create_locked(uint32_t portid, int proto, bool host);
+static int64_t send_locked(int i, const uint8_t *data, uint32_t len);
+static int64_t recv_locked(int i, uint8_t *out, uint32_t len, int flags, uint32_t *full);
+
 int netlink_create(uint32_t portid, int proto, bool host) {
+    kmutex_lock(&g_nl_mtx);
+    int r = create_locked(portid, proto, host);
+    kmutex_unlock(&g_nl_mtx);
+    return r;
+}
+int64_t netlink_send(int i, const uint8_t *data, uint32_t len) {
+    kmutex_lock(&g_nl_mtx);
+    int64_t r = send_locked(i, data, len);
+    kmutex_unlock(&g_nl_mtx);
+    return r;
+}
+int64_t netlink_recv(int i, uint8_t *out, uint32_t len, int flags, uint32_t *full) {
+    kmutex_lock(&g_nl_mtx);
+    int64_t r = recv_locked(i, out, len, flags, full);
+    kmutex_unlock(&g_nl_mtx);
+    return r;
+}
+
+static int create_locked(uint32_t portid, int proto, bool host) {
     for (int i = 0; i < NL_SLOTS; i++)
         if (!g_nl[i].refs) {
             if (!g_nl[i].buf && !(g_nl[i].buf = (uint8_t *)kmalloc(NL_CAP))) return -12;
@@ -91,10 +117,20 @@ int netlink_create(uint32_t portid, int proto, bool host) {
     return -23;   /* -ENFILE */
 }
 
-void netlink_ref(int i) { if (i >= 0 && i < NL_SLOTS) g_nl[i].refs++; }
-void netlink_unref(int i) { if (i >= 0 && i < NL_SLOTS && g_nl[i].refs) g_nl[i].refs--; }
+void netlink_ref(int i) {
+    if (i < 0 || i >= NL_SLOTS) return;
+    kmutex_lock(&g_nl_mtx);
+    g_nl[i].refs++;
+    kmutex_unlock(&g_nl_mtx);
+}
+void netlink_unref(int i) {
+    if (i < 0 || i >= NL_SLOTS) return;
+    kmutex_lock(&g_nl_mtx);
+    if (g_nl[i].refs) g_nl[i].refs--;
+    kmutex_unlock(&g_nl_mtx);
+}
 
-bool netlink_readable(int i) { return i >= 0 && i < NL_SLOTS && g_nl[i].len > 0; }
+bool netlink_readable(int i) { return i >= 0 && i < NL_SLOTS && __atomic_load_n(&g_nl[i].len, __ATOMIC_ACQUIRE) > 0; }
 
 /* ---------------------------------------------------------------- building
    One datagram at a time: dg_begin, then messages (msg_begin, the body,
@@ -397,7 +433,7 @@ static int32_t diag_request(const NlHdr *h, const uint8_t *body, uint32_t blen) 
 /* ---------------------------------------------------------------- the socket */
 
 /* a datagram of requests: every one answered */
-int64_t netlink_send(int i, const uint8_t *data, uint32_t len) {
+static int64_t send_locked(int i, const uint8_t *data, uint32_t len) {
     if (i < 0 || i >= NL_SLOTS || !g_nl[i].refs) return -9;
     uint32_t off = 0;
     while (len - off >= 16) {
@@ -430,7 +466,7 @@ int64_t netlink_send(int i, const uint8_t *data, uint32_t len) {
 
 /* the first datagram waiting: up to len bytes of it into out; *full is its
    whole length. flags: MSG_PEEK (2) leaves it waiting. */
-int64_t netlink_recv(int i, uint8_t *out, uint32_t len, int flags, uint32_t *full) {
+static int64_t recv_locked(int i, uint8_t *out, uint32_t len, int flags, uint32_t *full) {
     if (i < 0 || i >= NL_SLOTS || !g_nl[i].refs) return -9;
     if (!g_nl[i].len) return -11;
     uint32_t dl;

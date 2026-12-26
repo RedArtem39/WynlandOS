@@ -625,6 +625,7 @@ static int next_signal(Thread *t, SigAct *act, SigInfoK *info, uint64_t *back)
 static __attribute__((noreturn)) void die_of(Thread *t, int sig, uint64_t rip, uint64_t rsp)
 {
     if (sig == 9 || __atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE)) die(sig);   /* on purpose: nothing to tell, and every thread comes here */
+    if (sig == 1 || sig == 2 || sig == 13 || sig == 14 || sig == 15) die(sig);   /* ^C, a closed window, kill: no crash, no report */
     /* told first: the look at its memory may sleep, and a thread that is
        over never wakes */
     char m[] = "[signal] fatal sig=00, terminating process, rip=0x0000000000000000\r\n";

@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <termios.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <signal.h>
@@ -2429,6 +2430,177 @@ static void test_gpu_at_once(int ms, int alone) {
     check(!bad && g_gpu_made > 20 && g_gpu_taken > 5, "GPU buffers made, shared, mapped and closed all at once");
     if (alone) check(lost < 64 * 1024, "the GPU's memory came back");   /* (beside other programs: theirs is in it) */
 }
+/* The small tables from many threads and programs at once: terminals (what is
+   written comes out whole and in order, ^C reaches the foreground, a reader
+   wakes when the other side goes), epoll sets that watch terminals, sockets
+   and other sets while their files come and go, signalfd, inotify, netlink. */
+static int g_tb_ptys, g_tb_wakes, g_tb_nl, g_tb_sig;
+static int tb_pty(int *m, int *s) {
+    int n = 0, z = 0;
+    char p[32];
+    *m = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (*m < 0) return -1;
+    if (ioctl(*m, TIOCSPTLCK, &z) || ioctl(*m, TIOCGPTN, &n)) { close(*m); return -1; }
+    snprintf(p, sizeof p, "/dev/pts/%d", n);
+    *s = open(p, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (*s < 0) { close(*m); return -1; }
+    struct termios t;
+    if (tcgetattr(*s, &t)) { close(*m); close(*s); return -1; }
+    cfmakeraw(&t);
+    tcsetattr(*s, TCSANOW, &t);
+    return 0;
+}
+static void *tb_writes(void *a) {                    /* 40000 numbered bytes into fd a */
+    int fd = (int)(intptr_t)a;
+    unsigned char b[700];
+    for (int n = 0; n < 40000; ) {
+        int k = 40000 - n < (int)sizeof b ? 40000 - n : (int)sizeof b;
+        for (int i = 0; i < k; i++) b[i] = (unsigned char)((n + i) * 7 % 251);
+        ssize_t w = write(fd, b, (size_t)k);
+        if (w <= 0) { pr_bad("write to a terminal"); break; }
+        n += (int)w;
+    }
+    return NULL;
+}
+static void *tb_terminals(void *a) {
+    (void)a;
+    while (PR_ON) {
+        int m, s;
+        if (tb_pty(&m, &s)) { pr_bad("a terminal"); break; }
+        /* both ways at once, through poll() */
+        pthread_t w[2];
+        pthread_create(&w[0], NULL, tb_writes, (void *)(intptr_t)m);
+        pthread_create(&w[1], NULL, tb_writes, (void *)(intptr_t)s);
+        int got[2] = { 0, 0 }, quiet = 0;
+        while ((got[0] < 40000 || got[1] < 40000) && quiet < 5) {
+            struct pollfd f[2] = { { got[0] < 40000 ? s : -1, POLLIN, 0 }, { got[1] < 40000 ? m : -1, POLLIN, 0 } };
+            int r = poll(f, 2, 2000);
+            if (r <= 0) { quiet++; continue; }
+            for (int i = 0; i < 2; i++) {
+                unsigned char b[1000];
+                if (!(f[i].revents & POLLIN)) continue;
+                ssize_t n = read(f[i].fd, b, sizeof b);
+                for (ssize_t k = 0; k < n; k++) if (b[k] != (unsigned char)((got[i] + k) * 7 % 251)) { pr_bad("bytes of a terminal"); break; }
+                if (n > 0) got[i] += (int)n;
+            }
+        }
+        if (got[0] != 40000 || got[1] != 40000) { pr_bad("a terminal lost bytes"); close(s); close(m); s = m = -1; }
+        pthread_join(w[0], NULL);
+        pthread_join(w[1], NULL);
+        /* the other side goes while somebody reads */
+        if (m >= 0) {
+            pid_t c = fork();
+            if (!c) { close(s); nap_ms(3); close(m); _exit(0); }
+            close(m);
+            char x;
+            if (c > 0 && read(s, &x, 1) != 0) pr_bad("a hangup");
+            close(s);
+            if (c > 0) waitpid(c, NULL, 0);
+        }
+        __atomic_add_fetch(&g_tb_ptys, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *tb_ctrl_c(void *a) {                    /* a session of its own with a terminal: ^C ends it */
+    (void)a;
+    while (PR_ON) {
+        int m = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), n = 0, z = 0, up[2];
+        if (m < 0 || ioctl(m, TIOCSPTLCK, &z) || ioctl(m, TIOCGPTN, &n) || pipe2(up, O_CLOEXEC)) { pr_bad("a terminal for ^C"); break; }
+        pid_t c = fork();
+        if (!c) {
+            char p[32];
+            snprintf(p, sizeof p, "/dev/pts/%d", n);
+            setsid();
+            signal(SIGINT, SIG_DFL);
+            int s = open(p, O_RDWR);
+            if (s < 0 || tcgetpgrp(s) != getpid() || write(up[1], "x", 1) != 1) _exit(7);
+            for (;;) pause();
+        }
+        char x;
+        close(up[1]);
+        if (c > 0 && read(up[0], &x, 1) == 1 && write(m, "\003", 1) != 1) pr_bad("^C");
+        int st = c > 0 ? wait_for(c, 5000) : 0;
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGINT) pr_bad("^C did not end the foreground");
+        close(up[0]);
+        close(m);
+        __atomic_add_fetch(&g_tb_sig, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *tb_epolls(void *a) {                    /* a set in a set, on a terminal and a socket; told each time */
+    (void)a;
+    while (PR_ON) {
+        int in = epoll_create1(EPOLL_CLOEXEC), out = epoll_create1(EPOLL_CLOEXEC), m, s, sk[2];
+        if (in < 0 || out < 0 || tb_pty(&m, &s) || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sk)) { pr_bad("an epoll set"); break; }
+        struct epoll_event e = { .events = EPOLLIN, .data.u64 = 1 }, got[4];
+        if (epoll_ctl(in, EPOLL_CTL_ADD, s, &e)) pr_bad("epoll_ctl on a terminal");
+        e.data.u64 = 2;
+        epoll_ctl(in, EPOLL_CTL_ADD, sk[0], &e);
+        e.data.u64 = 3;
+        if (epoll_ctl(out, EPOLL_CTL_ADD, in, &e)) pr_bad("a set in a set");
+        for (int k = 0; k < 40 && PR_ON; k++) {
+            char x;
+            const int t = k & 1;
+            if (write(t ? m : sk[1], "y", 1) != 1) pr_bad("write");
+            if (epoll_wait(out, got, 4, 3000) != 1 || got[0].data.u64 != 3) { pr_bad("the outer set was not told"); break; }
+            if (epoll_wait(in, got, 4, 3000) != 1 || got[0].data.u64 != (t ? 1u : 2u)) { pr_bad("the inner set told wrong"); break; }
+            if (read(t ? s : sk[0], &x, 1) != 1) pr_bad("read");
+            if (epoll_wait(out, got, 4, 0) != 0) { pr_bad("an empty set said ready"); break; }
+            __atomic_add_fetch(&g_tb_wakes, 1, __ATOMIC_RELAXED);
+        }
+        close(m); close(s); close(sk[0]); close(sk[1]); close(in); close(out);
+    }
+    return NULL;
+}
+static void *tb_links(void *a) {                     /* netlink: every answer to its own question */
+    (void)a;
+    while (PR_ON) {
+        int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+        if (fd < 0) { pr_bad("netlink"); break; }
+        for (uint32_t q = 1; q < 20; q++) {
+            struct { uint32_t len; uint16_t type, flags; uint32_t seq, pid; unsigned char fam, pad[15]; } r = { 32, 18, 0x301, q * 1000 + (uint32_t)gettid() % 1000, 0, 0, { 0 } };
+            char b[8192];
+            if (send(fd, &r, sizeof r, 0) != sizeof r) { pr_bad("netlink send"); break; }
+            int over = 0;
+            while (!over) {
+                ssize_t n = recv(fd, b, sizeof b, 0);
+                if (n < 16) { pr_bad("netlink answer"); break; }
+                for (ssize_t at = 0; at + 16 <= n; ) {
+                    uint32_t l, seq; uint16_t t;
+                    memcpy(&l, b + at, 4); memcpy(&t, b + at + 4, 2); memcpy(&seq, b + at + 8, 4);
+                    if (seq != r.seq || l < 16) { pr_bad("another's netlink answer"); over = 1; break; }
+                    if (t == 3 || t == 2) over = 1;
+                    at += (l + 3) & ~3u;
+                }
+            }
+        }
+        close(fd);
+        __atomic_add_fetch(&g_tb_nl, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void test_tables_at_once(int ms) {
+    void *(*const what[])(void *) = { tb_terminals, tb_terminals, tb_ctrl_c, tb_epolls, tb_epolls, tb_links };
+    pid_t c[3];
+    int bad = 0, *n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 3; i++)
+        if (!(c[i] = fork())) {
+            pthread_t th[6];
+            g_pr_stop = g_pr_bad = 0;
+            signal(SIGINT, SIG_IGN);
+            for (int k = 0; k < 6; k++) pthread_create(&th[k], NULL, what[k], NULL);
+            nap_ms(ms);
+            __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+            for (int k = 0; k < 6; k++) pthread_join(th[k], NULL);
+            const int mine[4] = { g_tb_ptys, g_tb_sig, g_tb_wakes, g_tb_nl };
+            for (int k = 0; k < 4; k++) __atomic_add_fetch(&n[k], mine[k], __ATOMIC_RELAXED);
+            _exit(g_pr_bad ? 1 : 0);
+        }
+    for (int i = 0; i < 3; i++) { int st = wait_for(c[i], ms + 25000); if (st) { bad++; fprintf(stderr, "[forktest]   the tables, program %d: status %x\n", i, st); } }
+    printf("[forktest]   the tables at once: %d terminals, %d times ^C, %d wake-ups through two sets, %d netlink sockets\n", n[0], n[1], n[2], n[3]);
+    check(!bad && n[0] > 3 && n[1] > 3 && n[2] > 20 && n[3] > 0, "terminals, epoll sets and netlink all at once");
+    munmap(n, 4096);
+}
 static void test_closes_at_once(void) {
     pthread_t th[5];
     g_pr_stop = g_pr_bad = g_cl_go = g_cl_done = 0;
@@ -2571,6 +2743,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--alone") == 0) return pr_alone();
     if (argc > 1 && strcmp(argv[1], "--ends") == 0) { test_ends_at_once(argc > 2 ? atoi(argv[2]) : 1500); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--closes") == 0) { for (int i = argc > 2 ? atoi(argv[2]) : 1; i > 0; i--) test_closes_at_once(); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--tables") == 0) { test_tables_at_once(argc > 2 ? atoi(argv[2]) : 2000); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--gpu") == 0) { test_gpu_at_once(argc > 2 ? atoi(argv[2]) : 2000, 1); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--procs") == 0) { test_processes_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {              /* after so many processes */
@@ -3909,6 +4082,7 @@ int main(int argc, char **argv)
     test_closes_at_once();
     test_ends_at_once(1500);
     test_gpu_at_once(2000, 0);
+    test_tables_at_once(2000);
     test_out_of_memory();
     mm_tests();
     task_tests();
