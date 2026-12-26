@@ -516,7 +516,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     const uint32_t f_mode = f->node.mode, f_uid = f->node.uid, f_gid = f->node.gid;
 
     /* 3. Check for PT_INTERP (dynamic linker) and find PT_PHDR */
-    char interp_path[256];
+    PATH_BUF(interp_path);
     bool has_interp = false;
     uint64_t phdr_vaddr = 0;
 
@@ -532,7 +532,7 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
 
         if (phdr.p_type == PT_INTERP) {
             uint64_t len = phdr.p_filesz;
-            if (len >= sizeof(interp_path)) len = sizeof(interp_path) - 1;
+            if (len >= MAX_PATH) len = MAX_PATH - 1;
             vfs_seek(f, phdr.p_offset, VFS_SEEK_SET);
             if (vfs_read(f, interp_path, len) != (int)len) {
                 serial_write_string("ELF Loader Error: Failed to read PT_INTERP path.\r\n");
@@ -855,14 +855,22 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
         argv_addrs[argv_count++] = path_addr;
         argv_addrs[argv_count++] = dummy_addr;
     } else {
-        if (proc) {   /* /proc/self/cmdline */
+        if (proc) {   /* /proc/self/cmdline: all of it, '\0' after each */
             uint32_t n = 0;
-            for (int a = 0; argv[a] != NULL && n < sizeof(proc->cmdline); a++)
-                for (uint32_t i = 0; n < sizeof(proc->cmdline); i++) {
-                    proc->cmdline[n++] = argv[a][i];
-                    if (!argv[a][i]) break;
+            for (int a = 0; argv[a] != NULL; a++) { for (uint32_t i = 0; argv[a][i]; i++) n++; n++; }
+            KStr *k = kstr_new("", 0);
+            if (n > 0) {
+                kstr_put(k);
+                k = (KStr *)kmalloc(sizeof(KStr) + (uint64_t)n + 1);
+                if (k) {
+                    k->refs = 1;
+                    k->len = n;
+                    uint32_t w = 0;
+                    for (int a = 0; argv[a] != NULL; a++) for (uint32_t i = 0; ; i++) { k->s[w++] = argv[a][i]; if (!argv[a][i]) break; }
+                    k->s[n] = 0;
                 }
-            proc->cmdline_len = (uint16_t)n;
+            }
+            kstr_set(&proc->args, k);
         }
         for (int a = 0; argv[a] != NULL; a++) {
             uint32_t len = 0;

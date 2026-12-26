@@ -396,7 +396,6 @@ typedef struct {
     uint32_t block;
     bool     valid;
     bool     dirty;      /* newer than the disk */
-    uint32_t gen;        /* bumped by every write: the flusher's race check */
     uint8_t *data;
 } BCacheSlot;
 static BCacheSlot g_bcache[BCACHE_SLOTS];
@@ -433,7 +432,6 @@ static bool bcache_put(uint32_t block, const void *buf, bool dirty) {
     e->valid = true;
     if (dirty) {
         if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
-        e->gen++;
     }
     return true;
 }
@@ -528,50 +526,42 @@ static bool ext2_write_sb(void) {
     return true;
 }
 
-/* Write every dirty block and the superblock to the disk. From the
-   flusher thread with interrupts on (each block is copied out under cli
-   and written while the cache can change again: a block written meanwhile
-   stays dirty, its generation tells), or from sync() in a syscall. */
+/* Write every block dirty now, and the superblock, to the disk: the flusher
+   thread's, and sync()'s. Neighbours go in one command, and the filesystem
+   is let go after every few: it was held for all 4096 blocks, one command
+   each, and nobody could so much as open a file for most of a second. (No
+   writer between a run's copy and the end of its write: an older copy would
+   land on the disk after a newer one.) False: the disk refused something. */
+#define FLUSH_RUN 32
 bool ext2_flush(void) {
-    FS_GUARD();
-    uint8_t *tmp = (uint8_t *)kmalloc(g_block_size);
+    uint8_t *tmp = (uint8_t *)kmalloc((uint64_t)FLUSH_RUN * g_block_size);
     if (!tmp) return false;
     bool all_ok = true;
-    for (uint32_t i = 0; i < BCACHE_SLOTS && g_dirty_blocks; i++) {
-        uint64_t rflags;
-        /* no writer from the snapshot to the end of its write (it would
-           rewrite and fsync the block, and this older snapshot land on the
-           disk last): they all need g_fs_mutex, held here */
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-        BCacheSlot *e = &g_bcache[i];
-        bool todo = e->valid && e->dirty && e->data;
-        uint32_t block = e->block, gen = e->gen;
-        if (todo) memcpy(tmp, e->data, g_block_size);
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-        if (!todo) continue;
-
-        bool ok = ahci_write(mbr_root_partition_lba() + block * g_sectors_per_block,
-                             g_sectors_per_block, tmp);
-
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-        if (ok && e->valid && e->dirty && e->block == block && e->gen == gen) {
-            e->dirty = false;
-            g_dirty_blocks--;
+    for (uint32_t i = 0; i < BCACHE_SLOTS && g_dirty_blocks; ) {
+        FS_GUARD();
+        for (int cmds = 0; i < BCACHE_SLOTS && cmds < 4; i++) {
+            const BCacheSlot *e = &g_bcache[i];
+            if (!e->valid || !e->dirty || !e->data) continue;
+            uint32_t first = e->block, n = 0;
+            for (uint32_t k = 1; k < FLUSH_RUN && first && bcache_dirty(first - 1); k++) first--;
+            for (const uint8_t *d; n < FLUSH_RUN && (d = bcache_dirty(first + n)); n++)
+                memcpy(tmp + (uint64_t)n * g_block_size, d, g_block_size);
+            cmds++;
+            if (!ahci_write(mbr_root_partition_lba() + first * g_sectors_per_block, n * g_sectors_per_block, tmp)) {
+                all_ok = false;
+                continue;
+            }
+            for (uint32_t k = 0; k < n; k++) bcache_slot(first + k)->dirty = false;
+            g_dirty_blocks -= n;
         }
-        if (!ok) all_ok = false;
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     }
     kfree(tmp);
+    FS_GUARD();
     if (g_sb_dirty) {
-        static Ext2Superblock sb_copy;
-        uint64_t rflags;
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
         g_sb_dirty = false;
-        memcpy(&sb_copy, &g_sb, sizeof(sb_copy));
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-        if (!ahci_write(mbr_root_partition_lba() + 2, 2, &sb_copy)) { g_sb_dirty = true; all_ok = false; }
+        if (!ahci_write(mbr_root_partition_lba() + 2, 2, &g_sb)) { g_sb_dirty = true; all_ok = false; }
     }
-    return all_ok && !g_dirty_blocks && !g_sb_dirty;
+    return all_ok;
 }
 
 bool ext2_has_dirty(void) { return g_dirty_blocks || g_sb_dirty; }
@@ -1430,14 +1420,14 @@ bool vfs_name_in_dir(uint32_t dir_inum, uint32_t child, char *name, uint32_t cap
 bool vfs_dir_path(uint32_t inum, char *out, uint32_t cap) {
     FS_GUARD();
     if (!g_group_desc || cap < 2) return false;
-    char tmp[MAX_PATH];
+    PATH_BUF(tmp);
     uint32_t pos = MAX_PATH - 1;      /* built backwards from the end */
     tmp[pos] = 0;
     for (int depth = 0; !at_root(inum); depth++) {
         /* a mount's root is named by where it is mounted */
         uint32_t mp = mnt_up(inum);
         if (mp != inum) {
-            if (depth > 64) return false;
+            if (depth > MAX_PATH) return false;
             inum = mp;
             continue;
         }
@@ -1445,7 +1435,7 @@ bool vfs_dir_path(uint32_t inum, char *out, uint32_t cap) {
         Ext2Inode dir, parent;
         uint32_t pinum;
         char name[MAX_FILENAME];
-        if (depth > 64 || !ext2_read_inode(inum, &dir) || (dir.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return false;
+        if (depth > MAX_PATH || !ext2_read_inode(inum, &dir) || (dir.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return false;
         if (!ext2_dir_lookup(&dir, "..", &pinum, NULL) || !ext2_read_inode(pinum, &parent)) return false;
         if (!ext2_dir_name_of(&parent, inum, name, sizeof(name))) return false;
         uint32_t nl = str_len_local(name);
@@ -2049,13 +2039,16 @@ uint32_t ext2_read_symlink(const Ext2Inode *link, char *buf, uint32_t bufsize) {
  * Path lookup (with real symlink resolution)
  * ============================================================ */
 
-#define EXT2_LOOKUP_MAX_LINKS 8
+#define EXT2_LOOKUP_MAX_LINKS 40      /* as Linux */
 
-/* Resolves `path` starting from directory `start_inum`. The leading-'/'
-   requirement applies only to the public entry point below; symlink
-   expansion reuses this directly with relative targets. */
-static bool ext2_lookup_from(uint32_t start_inum, const char *path,
-                             uint32_t *out_inum, Ext2Inode *out_inode, int link_depth, const void *ctx);
+static int lookup_from(uint32_t start_inum, const char *path, uint32_t *out_inum, Ext2Inode *out_inode, const void *ctx);
+
+/* the outcome of a lookup, 0 or -errno: kept for the system call's answer */
+static bool looked(int err) {
+    Thread *t = sched_current();
+    if (t) t->lookup_err = err;
+    return err == 0;
+}
 
 /* Absolute paths start at the calling process's root (chroot()); ".."
    there stays there, and absolute symlink targets start there too.
@@ -2064,11 +2057,11 @@ static bool ext2_lookup_from(uint32_t start_inum, const char *path,
    directory; the mount the lookup ends in is left in the thread
    (lookup_mnt, lookup_ro: read-only). */
 static bool ext2_lookup_path(const char *path, uint32_t *out_inum, Ext2Inode *out_inode) {
-    if (!path || path[0] != '/') return false;
+    if (!path || path[0] != '/') return looked(-2);
     const void *ctx = NULL;
     uint32_t start = mnt_enter(sandbox_lookup_root(), &ctx);
-    if (!start) return false;
-    return ext2_lookup_from(start, path, out_inum, out_inode, 0, ctx);
+    if (!start) return looked(-2);
+    return looked(lookup_from(start, path, out_inum, out_inode, ctx));
 }
 
 /* the process's root as lookups start at it: the root inode, or what is
@@ -2094,13 +2087,19 @@ static void lookup_done(const void *ctx) {
     if (t) { t->lookup_mnt = ctx; t->lookup_ro = mnt_ro(ctx); }
 }
 
-static bool ext2_lookup_from(uint32_t start_inum, const char *path,
-                             uint32_t *out_inum, Ext2Inode *out_inode, int link_depth, const void *ctx) {
-    if (!path || !out_inum || link_depth > EXT2_LOOKUP_MAX_LINKS) return false;
+static void work_free(char **p) { if (*p) kfree(*p); }
+
+/* `path` from the directory `start_inum`; 0 or -errno. A symlink's target
+   goes before what is left of the path, in `work`, and the walk goes on
+   (each link was a call of its own: a chain of them ate the stack). */
+static int lookup_from(uint32_t start_inum, const char *path, uint32_t *out_inum, Ext2Inode *out_inode, const void *ctx) {
+    char *work __attribute__((cleanup(work_free))) = NULL;
+    int links = 0;
+    if (!path || !out_inum) return -2;
 
     uint32_t cur_inum = start_inum;
     Ext2Inode cur;
-    if (!ext2_read_inode(cur_inum, &cur)) return false;
+    if (!ext2_read_inode(cur_inum, &cur)) return -5;
 
     const char *p = path;
     while (*p) {
@@ -2110,8 +2109,8 @@ static bool ext2_lookup_from(uint32_t start_inum, const char *path,
         char comp[MAX_FILENAME];
         uint32_t clen = 0;
         while (*p && *p != '/') {
-            if (clen < MAX_FILENAME - 1) comp[clen++] = *p;
-            p++;
+            if (clen >= MAX_FILENAME - 1) return -36;     /* -ENAMETOOLONG (it was cut: another file's name) */
+            comp[clen++] = *p++;
         }
         comp[clen] = '\0';
         bool last = true;
@@ -2124,17 +2123,17 @@ static bool ext2_lookup_from(uint32_t start_inum, const char *path,
         /* only a directory has entries: a regular file's bytes were read as
            ones -- a file holding a made-up entry for the real root led out
            of any chroot */
-        if ((cur.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return false;
+        if ((cur.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -20;
         /* search permission on every directory walked through (there was
            none: a 0700 home was open to anyone who knew a name in it) */
-        if (!may_search(&cur)) return false;
+        if (!may_search(&cur)) return -13;
         /* ".." at the process's root (or what is mounted over it): the root */
         if (comp[0] == '.' && comp[1] == '.' && !comp[2] && at_root(cur_inum)) {
             if (last) {
                 *out_inum = cur_inum;
                 if (out_inode) *out_inode = cur;
                 lookup_done(ctx);
-                return true;
+                return 0;
             }
             continue;
         }
@@ -2143,47 +2142,44 @@ static bool ext2_lookup_from(uint32_t start_inum, const char *path,
         uint32_t up;
         if (comp[0] == '.' && comp[1] == '.' && !comp[2] && mnt_leave(cur_inum, &ctx, &up)) {
             cur_inum = up;
-            if (!ext2_read_inode(cur_inum, &cur)) return false;
+            if (!ext2_read_inode(cur_inum, &cur)) return -5;
             if (last) {
                 *out_inum = cur_inum;
                 if (out_inode) *out_inode = cur;
                 lookup_done(ctx);
-                return true;
+                return 0;
             }
             continue;
         }
-        if (!ext2_dir_lookup_cached(cur_inum, &cur, comp, &next_inum, &next_type)) return false;
+        if (!ext2_dir_lookup_cached(cur_inum, &cur, comp, &next_inum, &next_type)) return -2;
         next_inum = mnt_enter(next_inum, &ctx);       /* a mountpoint: what is mounted */
-        if (!next_inum) return false;                 /* too many mounts stacked there */
+        if (!next_inum) return -40;                   /* too many mounts stacked there */
 
         Ext2Inode next;
-        if (!ext2_read_inode(next_inum, &next)) return false;
+        if (!ext2_read_inode(next_inum, &next)) return -5;
 
         if ((next.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
-            /* Real symlink semantics: absolute targets restart from the
-               filesystem root, relative targets are relative to the
-               directory containing the link. Either way, whatever path
-               remains unprocessed continues after the resolved target.
-               Depth-guarded against symlink loops. */
-            char target[MAX_PATH];
-            if (ext2_read_symlink(&next, target, sizeof(target)) == 0) return false;
-
-            const char *rest = p; /* remaining unprocessed path (incl. slashes) */
-            char combined[MAX_PATH];
-            uint32_t tl = str_len_local(target);
-            uint32_t rl = str_len_local(rest);
-            if (tl + rl >= MAX_PATH) return false;
-            for (uint32_t i = 0; i < tl; i++) combined[i] = target[i];
-            for (uint32_t i = 0; i < rl; i++) combined[tl + i] = rest[i];
-            combined[tl + rl] = '\0';
-
+            /* an absolute target starts from the root again, a relative one
+               from the directory holding the link */
+            if (++links > EXT2_LOOKUP_MAX_LINKS) return -40;     /* -ELOOP */
+            PATH_BUF(target);
+            uint32_t tl = ext2_read_symlink(&next, target, MAX_PATH), rl = str_len_local(p);
+            if (!tl) return -2;
+            if (tl + rl >= 2 * MAX_PATH) return -36;
+            bool fresh = !work;
+            if (fresh && !(work = (char *)kmalloc(2 * MAX_PATH))) return -12;
+            /* (what is left may lie in `work` already: moved from its far end when it moves up) */
+            if (fresh || p > work + tl) for (uint32_t i = 0; i <= rl; i++) work[tl + i] = p[i];
+            else for (uint32_t i = rl + 1; i-- > 0; ) work[tl + i] = p[i];
+            for (uint32_t i = 0; i < tl; i++) work[i] = target[i];
+            p = work;
             if (target[0] == '/') {
-                const void *rctx = NULL;
-                uint32_t base = mnt_enter(sandbox_lookup_root(), &rctx);
-                if (!base) return false;
-                return ext2_lookup_from(base, combined, out_inum, out_inode, link_depth + 1, rctx);
+                ctx = NULL;
+                cur_inum = mnt_enter(sandbox_lookup_root(), &ctx);
+                if (!cur_inum) return -2;
+                if (!ext2_read_inode(cur_inum, &cur)) return -5;
             }
-            return ext2_lookup_from(cur_inum, combined, out_inum, out_inode, link_depth + 1, ctx);
+            continue;
         }
 
         cur_inum = next_inum;
@@ -2193,19 +2189,20 @@ static bool ext2_lookup_from(uint32_t start_inum, const char *path,
             *out_inum = cur_inum;
             if (out_inode) *out_inode = cur;
             lookup_done(ctx);
-            return true;
+            return 0;
         }
     }
 
     *out_inum = cur_inum;
     if (out_inode) *out_inode = cur;
     lookup_done(ctx);
-    return true;
+    return 0;
 }
 
 /* the mount a path's directory lies in (link and rename stay inside one) */
 static const void *dir_mount(const char *path) {
-    char dir[MAX_PATH], base[MAX_FILENAME];
+    PATH_BUF(dir);
+    char base[MAX_FILENAME];
     uint32_t i;
     Ext2Inode n;
     if (!split_path(path, dir, base) || !ext2_lookup_path(dir, &i, &n)) return (const void *)1;
@@ -2219,7 +2216,8 @@ static bool ro_path(const char *path, bool self) {
     uint32_t i;
     Ext2Inode n;
     if (self && ext2_lookup_path(path, &i, &n)) return sched_current()->lookup_ro;
-    char dir[MAX_PATH], base[MAX_FILENAME];
+    PATH_BUF(dir);
+    char base[MAX_FILENAME];
     if (!split_path(path, dir, base)) return false;
     if (ext2_lookup_path(dir, &i, &n)) return sched_current()->lookup_ro;
     return false;
@@ -2230,12 +2228,14 @@ static bool ro_path(const char *path, bool self) {
    ignored. *out_parent gets the directory holding it. */
 static bool ext2_lookup_nofollow(const char *path, uint32_t *out_inum, Ext2Inode *out_inode,
                                  uint32_t *out_parent) {
-    char p[MAX_PATH], dir[MAX_PATH], base[MAX_FILENAME];
+    PATH_BUF(p); PATH_BUF(dir);
+    char base[MAX_FILENAME];
     uint32_t n = str_len_local(path);
-    if (!n || n >= MAX_PATH || path[0] != '/') return false;
+    if (!n || path[0] != '/') return looked(-2);
+    if (n >= MAX_PATH) return looked(-36);
     str_copy(p, path);
     while (n > 1 && p[n - 1] == '/') p[--n] = 0;
-    if (!split_path(p, dir, base)) return false;
+    if (!split_path(p, dir, base)) return looked(-36);
     if (!base[0] || !str_compare(base, ".") || !str_compare(base, "..")) {
         if (out_parent) *out_parent = 0;
         return ext2_lookup_path(p, out_inum, out_inode);
@@ -2243,10 +2243,11 @@ static bool ext2_lookup_nofollow(const char *path, uint32_t *out_inum, Ext2Inode
     uint32_t dinum;
     Ext2Inode d;
     if (!ext2_lookup_path(dir, &dinum, &d)) return false;
-    if ((d.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return false;
-    if (!ext2_dir_lookup_cached(dinum, &d, base, out_inum, NULL)) return false;
+    if ((d.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return looked(-20);
+    if (!may_search(&d)) return looked(-13);
+    if (!ext2_dir_lookup_cached(dinum, &d, base, out_inum, NULL)) return looked(-2);
     if (out_parent) *out_parent = dinum;
-    return ext2_read_inode(*out_inum, out_inode);
+    return looked(ext2_read_inode(*out_inum, out_inode) ? 0 : -5);
 }
 
 /* ============================================================
@@ -2584,8 +2585,9 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
     VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile)); if (file) memset(file, 0, sizeof(VfsFile));
     if (!file) return NULL;
 
-    char dn[MAX_PATH], bn[MAX_FILENAME];
-    split_path(path, dn, bn);
+    PATH_BUF(dn);
+    char bn[MAX_FILENAME];
+    if (!split_path(path, dn, bn)) bn[0] = 0;
     fill_node_from_inode(&file->node, inum, &inode, bn);
     file->flags = flags;
     file->pos = NULL;
@@ -2633,6 +2635,8 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
 
 static void vfs_close_raw(VfsFile *file) {
     if (!file) return;
+    kstr_put(file->path);
+    file->path = NULL;
     if (file->node.first_cluster < 0xFFFFFF00u) {
         FS_GUARD();
         if (file->flags & VFS_F_PINNED) unpin(file->node.first_cluster, true);
@@ -3049,8 +3053,9 @@ static bool vfs_mksock_raw(const char *path) {
 
 static bool create_node(const char *path, uint16_t mode, uint8_t ft) {
     if (ro_path(path, false)) return false;   /* a read-only mount */
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
-    split_path(path, dirname, basename);
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
+    if (!split_path(path, dirname, basename)) return looked(-36);
     if (dot_name(basename)) return false;
 
     uint32_t dir_inum;
@@ -3243,8 +3248,9 @@ bool vfs_set_readonly(const char *path) {
 static bool vfs_mkdir_raw(const char *path) {
     FS_GUARD();
     if (ro_path(path, false)) return false;
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
-    split_path(path, dirname, basename);
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
+    if (!split_path(path, dirname, basename)) return looked(-36);
     if (dot_name(basename)) return false;
 
     uint32_t dir_inum;
@@ -3258,7 +3264,8 @@ static bool vfs_mkdir_raw(const char *path) {
 /* 0 or -errno */
 static int vfs_delete_raw(const char *path) {
     FS_GUARD();
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
     if (!path || str_compare(path, "/") == 0) return -16;      /* -EBUSY: never the root */
     if (!split_path(path, dirname, basename)) return -36;      /* -ENAMETOOLONG */
     if (dot_name(basename)) return -22;
@@ -3459,7 +3466,8 @@ int vfs_readlink(const char *path, char *buf, uint32_t cap) {
 static bool vfs_symlink_raw(const char *target, const char *linkpath) {
     FS_GUARD();
     if (ro_path(linkpath, false)) return false;
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
     if (!split_path(linkpath, dirname, basename) || !basename[0]) return false;
     if (dot_name(basename)) return false;
     uint32_t dinum, x;
@@ -3476,7 +3484,8 @@ static int vfs_link_raw(const char *oldpath, const char *newpath) {
     if (dir_mount(oldpath) != dir_mount(newpath)) return -18;            /* -EXDEV: another mount */
     uint32_t inum, dinum, x;
     Ext2Inode inode, dir;
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
     if (!ext2_lookup_nofollow(oldpath, &inum, &inode, NULL)) return -2;           /* -ENOENT */
     if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return -1;                    /* -EPERM */
     if (!split_path(newpath, dirname, basename) || !basename[0]) return -2;
@@ -3510,8 +3519,9 @@ bool vfs_fstat(const VfsFile *file, VfsStat *out) {
 static void fill_stat(VfsStat *out, const char *path, uint32_t inum, const Ext2Inode *ip) {
     Ext2Inode inode = *ip;
 
-    char dirname[MAX_PATH], basename[MAX_FILENAME];
-    split_path(path, dirname, basename);
+    PATH_BUF(dirname);
+    char basename[MAX_FILENAME];
+    if (!split_path(path, dirname, basename)) basename[0] = 0;
 
     str_copy(out->name, basename);
     out->size = isize(&inode);
@@ -3627,8 +3637,10 @@ static void dir_moved(uint32_t inum, int links) {
    failure lost it.) flags: RENAME_NOREPLACE 1, RENAME_EXCHANGE 2.
    0 or -errno. */
 static int vfs_rename_impl(const char *oldpath, const char *newpath, uint32_t flags) {
-    char old_dir[MAX_PATH], old_base[MAX_FILENAME];
-    char new_dir[MAX_PATH], new_base[MAX_FILENAME];
+    PATH_BUF(old_dir);
+    char old_base[MAX_FILENAME];
+    PATH_BUF(new_dir);
+    char new_base[MAX_FILENAME];
     if (!split_path(oldpath, old_dir, old_base) || !split_path(newpath, new_dir, new_base)) return -36;
     if (dot_name(old_base) || dot_name(new_base)) return -16;
 
@@ -3888,7 +3900,7 @@ static int vfs_rename_raw(const char *oldpath, const char *newpath, uint32_t fla
 typedef struct { uint32_t dir, inum, links; bool isdir; char name[MAX_FILENAME]; } InWhere;
 
 static bool in_where(const char *path, bool follow, InWhere *w) {
-    char parent[MAX_PATH];
+    PATH_BUF(parent);
     Ext2Inode di, ci;
     memset(w, 0, sizeof(*w));
     if (!path || !path[0] || !split_path(path, parent, w->name)) return false;
@@ -3913,13 +3925,13 @@ static void in_file(VfsFile *f, uint32_t mask) {
     uint32_t inum = f->node.first_cluster;
     if (!inum || inum >= 0xFFFFFF00u) return;
     const char *name = NULL;
-    if (f->path[0]) {
-        const char *b = f->path;
-        for (const char *q = f->path; *q; q++) if (*q == '/' && q[1]) b = q + 1;
+    if (f->path) {
+        const char *b = f->path->s;
+        for (const char *q = f->path->s; *q; q++) if (*q == '/' && q[1]) b = q + 1;
         name = b;
         if (!f->dir_entry_sector) {
             InWhere w;
-            if (in_where(f->path, true, &w) && w.inum == inum) f->dir_entry_sector = w.dir;
+            if (in_where(f->path->s, true, &w) && w.inum == inum) f->dir_entry_sector = w.dir;
         }
     }
     char nm[MAX_FILENAME];

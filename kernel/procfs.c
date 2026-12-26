@@ -134,14 +134,15 @@ int procfs_task_path(const Process *p, const char *rest, uint64_t *tid)
 }
 
 /* argv[0]'s last part, at most 15 bytes (Linux's TASK_COMM_LEN - 1) */
-static void comm_of(const Process *p, char *c)
+static void comm_of(Process *p, char *c)
 {
-    const char *b = p->cmdline;
-    if (!p->cmdline_len) b = p->exe_path;
+    KStr *args = kstr_read(&p->args);
+    const char *b = args && args->len ? args->s : p->exe_path;
     for (const char *q = b; *q; q++) if (*q == '/') b = q + 1;
     int n = 0;
     while (b[n] && n < 15) { c[n] = b[n]; n++; }
     c[n] = 0;
+    kstr_put(args);
 }
 
 static char state_of(const Process *p)
@@ -231,8 +232,10 @@ bool procfs_file(Process *p, const char *leaf, char *buf, uint32_t cap, uint32_t
         o_u(&o, (uint64_t)s); o_c(&o, '\n'); *len = o.n; return true;
     }
     if (same(leaf, "cmdline")) {
-        uint32_t n = p->cmdline_len < cap ? p->cmdline_len : cap;
-        for (uint32_t i = 0; i < n; i++) buf[i] = p->cmdline[i];
+        KStr *args = kstr_read(&p->args);
+        uint32_t n = !args ? 0 : args->len < cap ? args->len : cap;
+        for (uint32_t i = 0; i < n; i++) buf[i] = args->s[i];
+        kstr_put(args);
         *len = n;
         return true;
     }

@@ -59,3 +59,6 @@ void waitqueue_unlock_irqrestore(uint64_t flags);
    already-BLOCKED threads to READY, the woken threads unlink themselves
    from `q` the next time they run (see waitqueue_wait()). */
 void waitqueue_wake_all(WaitQueue *q);
+/* One sleeper: `who` if it is on q, or (NULL) the first. For locks only:
+   poll() does not hear of it. */
+void waitqueue_wake_one(WaitQueue *q, struct Thread *who);

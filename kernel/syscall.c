@@ -1643,7 +1643,7 @@ static uint32_t proc_inode(void) {
    error: No such file or directory"). Left as it is if it cannot be done. */
 static void exe_realpath(char *path) {
     if (path[0] != '/') return;
-    char out[MAX_PATH], rest[MAX_PATH], tmp[MAX_PATH], target[MAX_PATH];
+    PATH_BUF(out); PATH_BUF(rest); PATH_BUF(tmp); PATH_BUF(target);
     uint32_t ol = 0, hops = 0;
     out[0] = 0;
     str_copy(rest, path + 1);
@@ -1667,7 +1667,7 @@ static void exe_realpath(char *path) {
         ol += n;
         out[ol] = 0;
         r += n;
-        int tl = vfs_readlink(out, target, sizeof(target) - 1);
+        int tl = vfs_readlink(out, target, MAX_PATH - 1);
         if (tl <= 0) continue;                      /* not a link: keep it */
         if (++hops > 40) return;                    /* a loop */
         target[tl] = 0;
@@ -1700,7 +1700,7 @@ static void proc_canonical(char *path) {
             if (path[k] == '/' && path[k + 1] == '.' && path[k + 2] == '.' && (path[k + 3] == '/' || !path[k + 3]))
                 dotdot = true;
         if (dotdot) return;
-        char prefix[MAX_PATH];
+        PATH_BUF(prefix);
         memcpy(prefix, path, i + 5);
         prefix[i + 5] = 0;
         VfsStat st;
@@ -1732,7 +1732,7 @@ static void proc_root_path(char *path) {
     const char *leaf = NULL;
     if (!procfs_target(path, &leaf) || !leaf) return;
     if (!(leaf[0] == 'r' && leaf[1] == 'o' && leaf[2] == 'o' && leaf[3] == 't' && (leaf[4] == 0 || leaf[4] == '/'))) return;
-    char t[MAX_PATH];
+    PATH_BUF(t);
     const char *q = leaf + 4;
     int k = 0;
     t[k++] = '/';
@@ -1749,22 +1749,24 @@ static int64_t user_path_at(int dirfd, uint64_t up, char *out) {
 }
 
 static int64_t user_path_at_raw(int dirfd, uint64_t up, char *out) {
-    char rel[MAX_PATH];
+    PATH_BUF(rel);
     if (!up) return -14;
-    int64_t n = strncpy_from_user(rel, (const void *)up, sizeof(rel));
-    if (n < 0) return -14;                    /* -EFAULT, or -ENAMETOOLONG really */
+    int64_t n = strncpy_from_user(rel, (const void *)up, MAX_PATH);
+    if (n < 0) return n;                      /* -EFAULT, -ENAMETOOLONG */
     if (!rel[0]) return -2;
     if (rel[0] == '/') { str_copy(out, rel); return 0; }
     Process *pr = sched_current()->proc;
-    char base[MAX_PATH];
+    PATH_BUF(base);
     if (dirfd == AT_FDCWD_) {
-        str_copy(base, pr->cwd[0] ? pr->cwd : "/");
+        KStr *cwd = kstr_read(&pr->cwd);
+        str_copy(base, cwd ? cwd->s : "/");
+        kstr_put(cwd);
     } else {
         if (dirfd < 0 || dirfd >= MAX_OPEN_FILES || !pr->fd_table[dirfd]) return -9;   /* -EBADF */
         VfsFile *df = pr->fd_table[dirfd];
         if (!df->node.is_dir) return -20;                                            /* -ENOTDIR */
         if (df->node.first_cluster == PROCDIR_FD) str_copy(base, df->node.name);      /* /proc/PID */
-        else if (!vfs_dir_path(df->node.first_cluster, base, sizeof(base))) {
+        else if (!vfs_dir_path(df->node.first_cluster, base, MAX_PATH)) {
             /* a directory outside our root leads nowhere -- but the system's
                /proc, opened before a pivot_root (bubblewrap's proc_fd), is
                only ever the virtual /proc */
@@ -1888,10 +1890,11 @@ static bool path_begins(const char *path, const char *with) {
 /* Why creating `path` failed: its directory is missing (-ENOENT), not a
    directory (-ENOTDIR) or not writable for the caller (-EACCES). */
 static int64_t create_errno(const char *path) {
-    char dir[MAX_PATH];
+    PATH_BUF(dir);
     int n = 0, last = 0;
     while (path[n] && n < MAX_PATH - 1) { dir[n] = path[n]; if (path[n] == '/') last = n; n++; }
     dir[last ? last : 1] = 0;
+    if (n - (last + 1) >= MAX_FILENAME) return -36;    /* -ENAMETOOLONG */
     VfsStat st;
     if (!vfs_stat(dir, &st)) return -2;
     if (!st.is_dir) return -20;
@@ -1933,9 +1936,10 @@ static int64_t open_precheck(const char *path, int linux_flags) {
 /* an opened file's path, for readlink("/proc/self/fd/N") */
 static void remember_path(VfsFile *f, const char *path) {
     uint32_t n = 0;
-    while (path[n] && n < sizeof(f->path)) n++;
-    if (n >= sizeof(f->path)) { f->path[0] = 0; return; }
-    for (uint32_t i = 0; i <= n; i++) f->path[i] = path[i];
+    while (path[n]) n++;
+    KStr *was = f->path;
+    f->path = kstr_new(path, n);
+    kstr_put(was);
 }
 
 /* readlink() for paths no mock above claimed: /proc/self/exe is the running
@@ -1983,7 +1987,7 @@ static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufs
         }
         if (*q || !pr->fd_table[fd]) return (uint64_t)-2;
         VfsFile *f = pr->fd_table[fd];
-        char t[MAX_PATH];
+        PATH_BUF(t);
         uint32_t fc = f->node.first_cluster;
 
         if (fc == PTY_FD_SLAVE) {
@@ -1995,10 +1999,10 @@ static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufs
             t[k] = 0;
         } else if (fc == PTY_FD_MASTER) {
             str_copy(t, "/dev/ptmx");
-        } else if (f->node.is_dir && fc < 0xFFFFFF00u && vfs_dir_path(fc, t, sizeof(t))) {
+        } else if (f->node.is_dir && fc < 0xFFFFFF00u && vfs_dir_path(fc, t, MAX_PATH)) {
             /* a directory: its path */
-        } else if (f->path[0]) {
-            str_copy(t, f->path);         /* a file: what it was opened as */
+        } else if (f->path) {
+            str_copy(t, f->path->s);         /* a file: what it was opened as */
         } else {
             return (uint64_t)-2;   /* names of other fds are not kept */
         }
@@ -2037,11 +2041,11 @@ static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufs
         if (pr && rest && str_compare(rest, "exe") == 0) {
             Process *me = sched_current()->proc;
             if (pr != me && me->uid != 0 && me->uid != pr->uid) return (uint64_t)-13;   /* -EACCES */
-            uint64_t len = 0;
-            while (pr->exe_path[len]) len++;
-            if (!len) return (uint64_t)-2;
-            if (len > bufsiz) len = bufsiz;
-            if (copy_to_user((void *)ubuf, pr->exe_path, len) != 0) return (uint64_t)-14;
+            KStr *exe = kstr_read(&pr->exe);
+            if (!exe) return (uint64_t)-2;
+            uint64_t len = exe->len < bufsiz ? exe->len : bufsiz;
+            if (copy_to_user((void *)ubuf, exe->s, len) != 0) len = (uint64_t)-14;
+            kstr_put(exe);
             return len;
         }
         /* the process's directory, or a file or directory in it: there,
@@ -2057,8 +2061,8 @@ static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufs
                 if (str_compare(rest, plain[k]) == 0) return (uint64_t)-22;   /* -EINVAL */
         }
     }
-    char target[MAX_PATH];
-    int n = vfs_readlink(path, target, sizeof(target));
+    PATH_BUF(target);
+    int n = vfs_readlink(path, target, MAX_PATH);
     if (n == -1) return (uint64_t)-2;                /* -ENOENT */
     if (n < 0) return (uint64_t)-22;                 /* -EINVAL: not a symlink */
     if ((uint64_t)n > bufsiz) n = (int)bufsiz;
@@ -2321,6 +2325,7 @@ static inline void pos_store(VfsFile *f) {
 static bool gpu_file(uint32_t fc) { return IS_DRM_DEV(fc) || fc == DRM_PRIME_FD || fc == DRM_SYNC_FD; }
 
 void kfile_get(VfsFile *f) {
+    kstr_get(f->path);
     f->users = 0; f->closed = false;      /* the original's, copied along */
     uint32_t fc = f->node.first_cluster;
     if (gpu_file(fc)) { lockdep_enter("drm"); lockdep_leave("drm"); }
@@ -2598,6 +2603,7 @@ void kfile_close(VfsFile *f) {
     }
     if (f->node.first_cluster < 0xFFFFFF00u && f->pos && --f->pos->refs == 0) kfree(f->pos);
     f->pos = NULL;
+    if (f->node.first_cluster >= 0xFFFFFF00u) { kstr_put(f->path); f->path = NULL; }   /* (a file's: vfs_close(), which tells inotify) */
     flock_drop(f);
     plock_drop_file(f);
     /* the slot is empty already: a lock-free reader that saw f is past
@@ -2968,7 +2974,8 @@ static int64_t sun_from_user(uint64_t uaddr, uint64_t alen, char *name, uint32_t
     /* a relative filesystem name is the working directory's: made
        absolute, so bind() and connect() from elsewhere name one socket */
     if (*nlen && name[0] && name[0] != '/') {
-        const char *cwd = sched_current()->proc->cwd[0] ? sched_current()->proc->cwd : "/";
+        KStr *kept = kstr_read(&sched_current()->proc->cwd);
+        const char *cwd = kept ? kept->s : "/";
         uint32_t rl = 0, cl = 0;
         while (rl < *nlen && name[rl]) rl++;
         while (cwd[cl]) cl++;
@@ -2980,6 +2987,7 @@ static int64_t sun_from_user(uint64_t uaddr, uint64_t alen, char *name, uint32_t
             *nlen = cl + rl;
             memcpy(name, tmp, *nlen);
         }
+        kstr_put(kept);
     }
     return 0;
 }
@@ -3646,6 +3654,9 @@ void process_teardown(Process *proc) {
         kfile_close(f);
     }
     process_files_free(proc);
+    kstr_set(&proc->cwd, NULL);
+    kstr_set(&proc->exe, NULL);
+    kstr_set(&proc->args, NULL);
 
     /* taken out of the process under the big lock and the memory's own:
        whoever looks at another process's (/proc/PID, the swap) finds it or
@@ -3673,6 +3684,20 @@ bool g_syscall_trace = false;
 
 volatile uint64_t g_last_syscall;   /* for the latency report in kernel/irq.c */
 static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, SyscallRegs *regs);
+
+/* the calls that take a path: "not there" from them says why, when the last
+   lookup knows (a name too long, a loop of links, a file where a directory
+   should be, a directory that may not be searched) */
+static bool takes_path(uint64_t num) {
+    switch (num) {
+    case 2: case 4: case 6: case 21: case 59: case 76: case 80: case 82: case 83: case 84: case 85: case 86: case 87:
+    case 88: case 89: case 90: case 92: case 94: case 132: case 137: case 161: case 165: case 166: case 235: case 254:
+    case 257: case 258: case 260: case 261: case 262: case 263: case 264: case 265: case 266: case 267: case 268:
+    case 269: case 280: case 316: case 332: case 437: case 439:
+        return true;
+    }
+    return false;
+}
 
 /* boot.cfg "strace=NAME": every syscall of the programs called NAME on
    the serial log, "[strace pid] nr(a1, a2, a3) = result" (debugging) */
@@ -3874,7 +3899,10 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
                                  num == 30 || num == 67 || num == 329) ? gate->proc->mm : NULL;
     if (num == 9 && h2) gate->mmap_phys = gpu_pin(h2, a2, regs->r9);   /* (before the memory: the driver's mutex) */
     if (mem) kmutex_lock(mem);
+    const bool named = takes_path(num);
+    if (named) gate->lookup_err = 0;
     uint64_t r = syscall_dispatch(num, a1, a2, a3, a4, a5, regs);
+    if (named && r == (uint64_t)-2 && gate->lookup_err) r = (uint64_t)(int64_t)gate->lookup_err;
     if (mem) kmutex_unlock(mem);
     if (num == 9 && gate->mmap_phys) {                                /* refused: the references back */
         for (uint64_t i = 0; i < a2; i += PAGE_SIZE) pmm_free_page((void *)(uintptr_t)(gate->mmap_phys + i));
@@ -4254,7 +4282,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 2: // SYS_open (Linux standard)
             {
-                char path_kbuf[MAX_PATH];
+                PATH_BUF(path_kbuf);
                 int64_t pe = user_path_at(AT_FDCWD_, a1, path_kbuf);
                 if (pe < 0) return (uint64_t)pe;
                 /* the files the kernel makes up are openat()'s: open() and
@@ -4974,7 +5002,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                    temp-file cleanup got -ENOSYS. A symlink goes, not its target. */
                 uint64_t up = (num == 263) ? a2 : a1;
                 bool want_dir = (num == 84) || (num == 263 && (a3 & 0x200));
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int64_t pe = user_path_at(num == 263 ? (int)a1 : AT_FDCWD_, up, path);
                 if (pe < 0) return (uint64_t)pe;
                 if (want_dir) strip_trailing_slashes(path);
@@ -4991,7 +5019,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 uint64_t uo = (num == 82) ? a1 : a2;
                 uint64_t un = (num == 82) ? a2 : a4;
-                char op[MAX_PATH], np[MAX_PATH];
+                PATH_BUF(op); PATH_BUF(np);
                 int64_t pe = user_path_at(num == 82 ? AT_FDCWD_ : (int)a1, uo, op);
                 if (pe < 0) return (uint64_t)pe;
                 pe = user_path_at(num == 82 ? AT_FDCWD_ : (int)a3, un, np);
@@ -5009,7 +5037,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 258: // SYS_mkdirat(dirfd, path, mode)
             {
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int64_t pe = user_path_at((int)a1, a2, path);
                 if (pe < 0) return (uint64_t)pe;
                 strip_trailing_slashes(path);   /* "dir/": git's mkdir of .git/hooks/ */
@@ -5528,7 +5556,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 child->sid = parent->sid;
                 memcpy(child->exe_path, parent->exe_path, sizeof(child->exe_path));
                 child->exe_inum = parent->exe_inum;
-                memcpy(child->cwd, parent->cwd, sizeof(child->cwd));
+                kstr_set(&child->cwd, kstr_read(&parent->cwd));
+                kstr_set(&child->exe, kstr_read(&parent->exe));
+                kstr_set(&child->args, kstr_read(&parent->args));
                 child->ctty = parent->ctty;
                 child->umask = parent->umask;
                 child->umask_set = parent->umask_set;
@@ -5581,7 +5611,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         child->fd_oflags[i] = parent->fd_oflags[i];
                     }
                 }
-                child->std_closed = parent->std_closed; child->oom_score_adj = parent->oom_score_adj; memcpy(child->cmdline, parent->cmdline, sizeof(child->cmdline)); child->cmdline_len = parent->cmdline_len;
+                child->std_closed = parent->std_closed; child->oom_score_adj = parent->oom_score_adj;
 
                 /* Heap copy of the parent's exact syscall-entry register
                    state -- the child resumes execution from HERE (same RIP,
@@ -5617,7 +5647,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 if (!a1) return (uint64_t)-14; /* -EFAULT */
 
-                char kernel_path[MAX_PATH];
+                PATH_BUF(kernel_path);
                 {
                     int64_t pe = user_path_at(AT_FDCWD_, a1, kernel_path);
                     if (pe < 0) return (uint64_t)pe;
@@ -5628,8 +5658,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     Process *xp = procfs_target(kernel_path, &xrest);
                     if (xp && xrest && str_compare(xrest, "exe") == 0) {
                         if (xp != proc && proc->uid != 0 && proc->uid != xp->uid) return (uint64_t)-13;
-                        if (!xp->exe_path[0]) return (uint64_t)-2;
-                        str_copy(kernel_path, xp->exe_path);
+                        KStr *exe = kstr_read(&xp->exe);
+                        if (!exe) return (uint64_t)-2;
+                        str_copy(kernel_path, exe->s);
+                        kstr_put(exe);
                     }
                 }
 
@@ -5853,12 +5885,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 regs->r13 = regs->r14 = regs->r15 = 0;
                 
                 {
-                    char rp[MAX_PATH];
+                    PATH_BUF(rp);
                     str_copy(rp, kernel_path);
                     exe_realpath(rp);
                     uint32_t k = 0;
                     while (rp[k] && k < sizeof(exec_proc->exe_path) - 1) { exec_proc->exe_path[k] = rp[k]; k++; }
                     exec_proc->exe_path[k] = 0;
+                    while (rp[k]) k++;
+                    kstr_set(&exec_proc->exe, kstr_new(rp, k));
                 }
                 sandbox_exec(exec_proc);
                 signal_exec_reset(sched_current(), exec_proc);
@@ -6148,7 +6182,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 uint64_t up = (num == 90) ? a1 : a2;
                 uint32_t mode = (uint32_t)((num == 90) ? a2 : a3);
-                char cpath[MAX_PATH];
+                PATH_BUF(cpath);
                 int64_t pe = user_path_at(num == 90 ? AT_FDCWD_ : (int)a1, up, cpath);
                 if (pe < 0) return (uint64_t)pe;
                 VfsStat cst;
@@ -6632,7 +6666,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 int adirfd = num == 21 ? AT_FDCWD_ : (int)a1;
                 if (num != 21) { a1 = a2; a2 = a3; }
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int64_t pe = user_path_at(adirfd, a1, path);
                 if (pe < 0) return (uint64_t)pe;
                 VfsStat vst;
@@ -6715,12 +6749,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 79: // SYS_getcwd (Linux standard) — get current working directory
             {
-                const char *cwd = proc->cwd[0] ? proc->cwd : "/";
-                uint64_t len = 0;
-                while (cwd[len]) len++;
-                if (!a1 || a2 < len + 1) return (uint64_t)-34; /* -ERANGE */
-                if (copy_to_user((void *)a1, cwd, len + 1) != 0) return (uint64_t)-14; /* -EFAULT */
-                return len + 1;   /* the raw syscall returns the length */
+                KStr *cwd = kstr_read(&proc->cwd);
+                uint64_t len = (cwd ? cwd->len : 1) + 1, r = len;   /* the raw syscall returns the length */
+                if (!a1 || a2 < len) r = (uint64_t)-34; /* -ERANGE */
+                else if (copy_to_user((void *)a1, cwd ? cwd->s : "/", len) != 0) r = (uint64_t)-14; /* -EFAULT */
+                kstr_put(cwd);
+                return r;
             }
 
         case 97: // SYS_getrlimit (Linux standard) — stub
@@ -7155,7 +7189,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 257: // SYS_openat (Linux standard) — open relative to dirfd
             {
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int64_t pe = user_path_at((int)a1, a2, path);
                 if (pe < 0) return (uint64_t)pe;
                 trace_str("Syscall: openat path: ");
@@ -7230,8 +7264,14 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     }
                     char *pb;
                     uint32_t pn = 0;
-                    if (tp && leaf && *leaf && (pb = (char *)kmalloc(8192))) {
-                        bool have = procfs_file(tp, leaf, pb, 8192, &pn);
+                    uint32_t pcap = 8192;
+                    if (tp && leaf && str_compare(leaf, "cmdline") == 0) {
+                        KStr *args = kstr_read(&tp->args);
+                        if (args && args->len > pcap) pcap = args->len;
+                        kstr_put(args);
+                    }
+                    if (tp && leaf && *leaf && (pb = (char *)kmalloc(pcap))) {
+                        bool have = procfs_file(tp, leaf, pb, pcap, &pn);
                         int mi = have ? memfd_new("proc") : -1;
                         if (mi >= 0) memfd_pwrite(mi, 0, pb, pn);
                         kfree(pb);
@@ -7396,13 +7436,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 262: // SYS_newfstatat (Linux standard) — fstat relative to dirfd
             {
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 struct linux_stat *user_stat = (struct linux_stat *)a3;
                 if (!a2 || !user_stat) return (uint64_t)-14;
-                if (strncpy_from_user(path, (const void *)a2, sizeof(path)) < 0 ||
-                    !user_prepare_write(a3, sizeof(*user_stat))) {
-                    return (uint64_t)-14; /* -EFAULT */
-                }
+                int64_t pl = strncpy_from_user(path, (const void *)a2, MAX_PATH);
+                if (pl < 0) return (uint64_t)pl;
+                if (!user_prepare_write(a3, sizeof(*user_stat))) return (uint64_t)-14; /* -EFAULT */
                 if (path[0]) {
                     int64_t pe = user_path_at((int)a1, a2, path);
                     if (pe < 0) return (uint64_t)pe;
@@ -7670,7 +7709,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 76: // SYS_truncate(path, length)
             {
-                char tp[MAX_PATH] = { 0 };
+                PATH_BUF(tp);
                 int64_t pe = user_path_at(AT_FDCWD_, a1, tp);
                 if (pe < 0) return (uint64_t)pe;
                 if ((int64_t)a2 < 0) return (uint64_t)-22;
@@ -8045,7 +8084,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 161: // SYS_chroot(path)
             {
-                char cpath[MAX_PATH];
+                PATH_BUF(cpath);
                 int64_t pe = user_path_at(AT_FDCWD_, a1, cpath);
                 if (pe < 0) return (uint64_t)pe;
                 return (uint64_t)sandbox_chroot(cpath);
@@ -8089,7 +8128,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 165: // SYS_mount(source, target, fstype, flags, data): bind, tmpfs (kernel/sandbox.c)
             {
-                char tgt[MAX_PATH], src[MAX_PATH], type[32];
+                PATH_BUF(tgt); PATH_BUF(src);
+                char type[32];
                 int64_t pe = user_path_at(AT_FDCWD_, a2, tgt);
                 if (pe < 0) return (uint64_t)pe;
                 const char *srcp = NULL, *typep = NULL;
@@ -8108,7 +8148,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 166: // SYS_umount2(target, flags)
             {
-                char tgt[MAX_PATH];
+                PATH_BUF(tgt);
                 int64_t pe = user_path_at(AT_FDCWD_, a1, tgt);
                 if (pe < 0) return (uint64_t)pe;
                 return (uint64_t)sandbox_umount(tgt, (int)a2);
@@ -8116,7 +8156,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 155: // SYS_pivot_root(new_root, put_old)
             {
-                char nr[MAX_PATH], po[MAX_PATH];
+                PATH_BUF(nr); PATH_BUF(po);
                 int64_t pe = user_path_at(AT_FDCWD_, a1, nr);
                 if (pe < 0) return (uint64_t)pe;
                 pe = user_path_at(AT_FDCWD_, a2, po);
@@ -8623,9 +8663,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (nlen && name[0]) {
                     /* a filesystem name is a node in the filesystem (chmod,
                        stat, unlink work on it); taken already -> EADDRINUSE */
-                    char path[MAX_PATH];
+                    PATH_BUF(path);
                     uint32_t k = 0;
-                    while (k < nlen && name[k] && k < sizeof(path) - 1) { path[k] = name[k]; k++; }
+                    while (k < nlen && name[k] && k < MAX_PATH - 1) { path[k] = name[k]; k++; }
                     path[k] = 0;
                     VfsStat bst;
                     if (vfs_lstat(path, &bst)) return (uint64_t)-98;   /* -EADDRINUSE */
@@ -9150,7 +9190,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             
         case 89: // SYS_readlink
             {
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 char *buf = (char *)a2;
                 uint64_t bufsiz = a3;
                 if (!a1 || !buf) return (uint64_t)-14;
@@ -9202,7 +9242,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 267: // SYS_readlinkat
             {
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 char *buf = (char *)a3;
                 uint64_t bufsiz = a4;
                 if (!a2 || !buf) return (uint64_t)-14;
@@ -9257,7 +9297,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 /* the working directory is kept as the physical path of the
                    directory (what getcwd() returns on Linux too) */
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 uint32_t ino;
                 if (num == 80) {
                     int64_t pe = user_path_at(AT_FDCWD_, a1, path);
@@ -9272,11 +9312,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (!fd_file(fd_table, a1)->node.is_dir) return (uint64_t)-20;
                     ino = fd_file(fd_table, a1)->node.first_cluster;
                 }
-                if (!vfs_dir_path(ino, path, sizeof(path))) return (uint64_t)-2;
-                uint64_t len = 0;
+                if (!vfs_dir_path(ino, path, MAX_PATH)) return (uint64_t)-2;
+                uint32_t len = 0;
                 while (path[len]) len++;
-                if (len >= sizeof(proc->cwd)) return (uint64_t)-36;      /* -ENAMETOOLONG */
-                memcpy(proc->cwd, path, len + 1);
+                KStr *cwd = kstr_new(path, len);
+                if (!cwd) return (uint64_t)-12;
+                kstr_set(&proc->cwd, cwd);
                 { extern void sandbox_fs_sync(Process *p); sandbox_fs_sync(proc); }   /* CLONE_FS */
                 return 0;
             }
@@ -9339,7 +9380,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 86:  // SYS_link(old, new)
         case 265: // SYS_linkat(olddirfd, old, newdirfd, new, flags)
             {
-                char op[MAX_PATH], np[MAX_PATH];
+                PATH_BUF(op); PATH_BUF(np);
                 int64_t pe = user_path_at(num == 86 ? AT_FDCWD_ : (int)a1, num == 86 ? a1 : a2, op);
                 if (pe < 0) return (uint64_t)pe;
                 pe = user_path_at(num == 86 ? AT_FDCWD_ : (int)a3, num == 86 ? a2 : a4, np);
@@ -9350,8 +9391,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 88:  // SYS_symlink(target, linkpath)
         case 266: // SYS_symlinkat(target, newdirfd, linkpath)
             {
-                char target[MAX_PATH], lp[MAX_PATH];
-                if (!a1 || strncpy_from_user(target, (const void *)a1, sizeof(target)) < 0) return (uint64_t)-14;
+                PATH_BUF(target); PATH_BUF(lp);
+                int64_t tl = a1 ? strncpy_from_user(target, (const void *)a1, MAX_PATH) : -14;
+                if (tl < 0) return (uint64_t)tl;
                 if (!target[0]) return (uint64_t)-2;
                 int64_t pe = user_path_at(num == 88 ? AT_FDCWD_ : (int)a2, num == 88 ? a2 : a3, lp);
                 if (pe < 0) return (uint64_t)pe;
@@ -9372,7 +9414,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
         case 138: // SYS_fstatfs(fd, buf)
             {
                 if (num == 137) {
-                    char path[MAX_PATH];
+                    PATH_BUF(path);
                     int64_t pe = user_path_at(AT_FDCWD_, a1, path);
                     if (pe < 0) return (uint64_t)pe;
                     VfsStat fst;
@@ -9428,7 +9470,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (f->node.first_cluster >= 0xFFFFFF00u) return 0;   /* devices, pipes: nothing to keep */
                     return (uint64_t)(int64_t)vfs_futimes(f, at, mt);
                 }
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int64_t pe = user_path_at(dirfd, up, path);
                 if (pe < 0) return (uint64_t)pe;
                 return (uint64_t)(int64_t)vfs_utimes(path, at, mt, nofollow);
@@ -9443,7 +9485,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     if (a1 >= MAX_OPEN_FILES || !fd_file(fd_table, a1)) return (uint64_t)-9;
                     return (uint64_t)(int64_t)vfs_fchown(fd_file(fd_table, a1), (uint32_t)a2, (uint32_t)a3);
                 }
-                char path[MAX_PATH];
+                PATH_BUF(path);
                 int dirfd = num == 260 ? (int)a1 : AT_FDCWD_;
                 uint64_t up = num == 260 ? a2 : a1;
                 uint32_t nu = (uint32_t)(num == 260 ? a3 : a2), ng = (uint32_t)(num == 260 ? a4 : a3);
@@ -9541,7 +9583,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (fd_file(fd_table, a1)->node.first_cluster != INOTIFY_FD) return (uint64_t)-22;
                 uint32_t mask = (uint32_t)a3;
                 if (!(mask & 0xfff)) return (uint64_t)-22;
-                char path_kbuf[MAX_PATH];
+                PATH_BUF(path_kbuf);
                 int64_t pe = user_path_at(AT_FDCWD_, a2, path_kbuf);
                 if (pe) return (uint64_t)pe;
                 VfsStat st;

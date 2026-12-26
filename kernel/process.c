@@ -346,6 +346,8 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
         int k = 0;
         while (path[k] && k < (int)sizeof(p->exe_path) - 1) { p->exe_path[k] = path[k]; k++; }
         p->exe_path[k] = 0;
+        while (path[k]) k++;
+        kstr_set(&p->exe, kstr_new(path, (uint32_t)k));
     }
     typedef struct { void *entry; void *stack; } ExecArg;
     extern void user_exec_wrapper(void *arg);

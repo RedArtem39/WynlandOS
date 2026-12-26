@@ -12,7 +12,7 @@
 #include <wynland/types.h>
 
 #define MAX_FILENAME 256
-#define MAX_PATH     512
+#include <wynland/path.h>          /* MAX_PATH, PATH_BUF */
 
 /* Open flags */
 #define VFS_O_READ    0x01
@@ -81,8 +81,8 @@ typedef struct {
     uint32_t dir_entry_sector;       /* unused under ext2 */
     uint32_t dir_entry_offset;       /* unused under ext2 */
     bool     dirty;
-    char     path[256];              /* what it was opened as (readlink /proc/self/fd/N);
-                                        "" when unknown or too long */
+    struct KStr *path;               /* what it was opened as (readlink /proc/self/fd/N), or
+                                        NULL; the wrapper holds a reference */
     VfsPos  *pos;                    /* shared position (regular files), or NULL */
     /* system calls working on this wrapper now (kernel/syscall.c
        fd_hold()), under the fd tables' lock. A close() meanwhile only

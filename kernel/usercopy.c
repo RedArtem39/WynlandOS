@@ -152,6 +152,9 @@ int64_t strncpy_from_user(char *dst, const void *usrc, uint64_t maxlen)
             if (dst[i + k] == '\0') return (int64_t)(i + k);
         i += n;
     }
+    /* maxlen - 1 bytes: all of it, when the end is the next one */
+    char end;
     dst[maxlen - 1] = '\0';
-    return -36; /* -ENAMETOOLONG */
+    if (copy_from_user(&end, (const void *)(uintptr_t)(src + i), 1) != 0) return -14;
+    return end ? -36 /* -ENAMETOOLONG */ : (int64_t)i;
 }

@@ -101,6 +101,16 @@ int64_t waitqueue_wait_ms_nointr(WaitQueue *q, uint64_t deadline_ms, uint64_t se
     return wait_common(q, SCHED_NO_DEADLINE, deadline_ms, NULL, has_seq, seq, false);
 }
 
+void waitqueue_wake_one(WaitQueue *q, Thread *who) {
+    uint64_t f = spin_lock_irqsave(&g_wq_lock);
+    for (Thread *t = q->head; t; t = t->wq_next) {
+        if ((who && t != who) || t->state != THREAD_STATE_BLOCKED || t->wq != (void *)q) continue;
+        sched_unblock(t, 0);
+        break;
+    }
+    spin_unlock_irqrestore(&g_wq_lock, f);
+}
+
 void waitqueue_wake_all(WaitQueue *q) {
     uint64_t f = spin_lock_irqsave(&g_wq_lock);
     __atomic_add_fetch(&g_wake_seq, 1, __ATOMIC_SEQ_CST);

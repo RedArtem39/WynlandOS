@@ -22,9 +22,12 @@ void kmutex_lock(KMutex *m)
         spin_unlock_irqrestore(&m->lock, f);
         return;
     }
-    uint64_t t0 = m->owner ? timer_get_ms() : 0, w0 = m->owner ? sched_clock_ns() : 0;
+    #define NOT_MINE(m) ((m)->owner || ((m)->heir && (m)->heir != me))
+    bool wait = NOT_MINE(m);
+    uint64_t t0 = wait ? timer_get_ms() : 0, w0 = wait ? sched_clock_ns() : 0;
     bool told = false;
-    while (m->owner) {
+    while (NOT_MINE(m)) {
+        if (!m->heir && sched_clock_ns() - w0 > 2000000) m->heir = me;
         /* parked before the lock goes (no lost wake-up); a dying thread
            is not parked at all -- it still needs the mutex to finish
            (its files close through it), so it waits by yielding */
@@ -37,11 +40,14 @@ void kmutex_lock(KMutex *m)
         /* long waited for: who holds it, and where both stand, on the log
            (and so on the boot stick) -- a deadlock names itself */
         me->want_mtx = m;
+        m->waiters++;
         waitqueue_wait_locked_nointr(&m->wq, timer_get_ms() + 3000, &m->lock);
         me->want_mtx = NULL;
         if (!told && timer_get_ms() - t0 >= 3000) { told = true; stuck_mutex(m, me); }
         spin_lock(&m->lock);
+        m->waiters--;
     }
+    if (m->heir == me) m->heir = NULL;
     m->owner = me;
     m->depth = 1;
     if (w0) { me->mtx_wait_ns += sched_clock_ns() - w0; me->mtx_wait_name = m->name; }
@@ -63,9 +69,11 @@ void kmutex_unlock(KMutex *m)
     }
     bool last = --m->depth == 0;
     if (last) m->owner = NULL;
+    bool wake = last && m->waiters;
+    Thread *heir = m->heir;
     if (last && __builtin_expect(g_lockdep, 0)) lockdep_drop(m->name, false);
     spin_unlock_irqrestore(&m->lock, f);
-    if (last) waitqueue_wake_all(&m->wq);
+    if (wake) waitqueue_wake_one(&m->wq, heir);
 }
 
 bool kmutex_trylock(KMutex *m)
@@ -73,7 +81,7 @@ bool kmutex_trylock(KMutex *m)
     Thread *me = sched_current();
     if (!me) return true;
     uint64_t f = spin_lock_irqsave(&m->lock);
-    bool ok = true, first = !m->owner;
+    bool ok = true, first = !m->owner && !m->heir;
     if (m->owner == me) m->depth++;
     else if (first) { m->owner = me; m->depth = 1; }
     else ok = false;

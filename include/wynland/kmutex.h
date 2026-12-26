@@ -5,7 +5,9 @@
  * disk command): a thread that finds it taken sleeps on its wait queue --
  * giving the big kernel lock back meanwhile, like any sleep -- instead of
  * spinning. The holder may take it again (depth counts); the last unlock
- * wakes the waiters. Before the scheduler runs (no current thread) it is a
+ * wakes one waiter. A free mutex goes to whoever comes first, which is
+ * fast; but once somebody has waited 2 ms, nobody else gets it next (a
+ * thread could wait for seconds beside others taking it in turns). Before the scheduler runs (no current thread) it is a
  * no-op: boot is single-threaded.
  */
 #pragma once
@@ -20,11 +22,13 @@ typedef struct KMutex {
     Spinlock lock;           /* owner/depth and the wait queue's sleep */
     struct Thread *owner;
     uint32_t depth;
+    uint32_t waiters;        /* asleep on wq, or about to be */
+    struct Thread *heir;     /* waited too long: the next owner is this one */
     WaitQueue wq;
     const char *name;
 } KMutex;
 
-#define KMUTEX_INIT(n) { SPINLOCK_INIT("kmutex"), 0, 0, { 0 }, (n) }
+#define KMUTEX_INIT(n) { SPINLOCK_INIT("kmutex"), 0, 0, 0, 0, { 0 }, (n) }
 
 void kmutex_lock(KMutex *m);
 void kmutex_unlock(KMutex *m);

@@ -321,11 +321,13 @@ static uint32_t open_client_locked(void)
         Thread *ct = (Thread *)sched_current();
         if (ct && ct->proc) {
             c->pid = (int)ct->proc->pid;
-            const char *a = ct->proc->cmdline, *b = a;
-            for (uint32_t i = 0; i < sizeof ct->proc->cmdline && a[i]; i++) if (a[i] == '/') b = a + i + 1;
+            KStr *args = kstr_read(&ct->proc->args);
+            const char *a = args ? args->s : "", *b = a;
+            for (uint32_t i = 0; a[i]; i++) if (a[i] == '/') b = a + i + 1;
             uint32_t k = 0;
             while (k < sizeof c->name - 1 && b[k]) { c->name[k] = b[k]; k++; }
             c->name[k] = 0;
+            kstr_put(args);
         }
     }
     c->ctxs[0].used = true;                           /* the default context: render, the client's VM */

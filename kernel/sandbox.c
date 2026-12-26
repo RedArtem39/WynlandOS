@@ -1013,7 +1013,7 @@ static void rm_rf(const char *path, int depth) {
         for (int k = 0; k < n; k++) memcpy(names[k], g_rm_names[k], MAX_FILENAME);
         bool removed = false;
         for (int k = 0; k < n; k++) {
-            char child[MAX_PATH];
+            PATH_BUF(child);
             uint32_t pl = 0, nl2 = 0;
             while (path[pl] && pl < MAX_PATH - 2) { child[pl] = path[pl]; pl++; }
             child[pl++] = '/';
@@ -1187,7 +1187,7 @@ static bool resolve(const char *path, uint32_t *ino, const void **ctx, uint32_t 
     *is_dir = st.is_dir;
     *ctx = sched_current()->lookup_mnt;
     if (parent) {
-        char dir[MAX_PATH];
+        PATH_BUF(dir);
         uint32_t n = 0, last = 0;
         while (path[n] && n < MAX_PATH - 1) { dir[n] = path[n]; if (path[n] == '/') last = n; n++; }
         dir[last ? last : 1] = 0;
@@ -1363,12 +1363,13 @@ uint32_t sandbox_mountinfo(char *out, uint32_t cap, bool mountinfo) {
     }
     for (int i = cnt - 1; i >= 0; i--) {
         Mount *m = order[i];
-        char where[MAX_PATH];
+        PATH_BUF(where);
         if (m->root == root) {
             where[0] = '/'; where[1] = 0;
         } else {
-            char dir[MAX_PATH], name[MAX_FILENAME];
-            if (!vfs_dir_path(m->mp_parent, dir, sizeof(dir))) continue;     /* not reachable from here */
+            PATH_BUF(dir);
+            char name[MAX_FILENAME];
+            if (!vfs_dir_path(m->mp_parent, dir, MAX_PATH)) continue;     /* not reachable from here */
             if (!vfs_name_in_dir(m->mp_parent, m->mp, name, sizeof(name))) continue;
             uint32_t k = 0, j = 0;
             while (dir[k] && k < MAX_PATH - 2) { where[k] = dir[k]; k++; }
@@ -1377,14 +1378,14 @@ uint32_t sandbox_mountinfo(char *out, uint32_t cap, bool mountinfo) {
             where[k] = 0;
         }
         /* what is mounted, as a path of the filesystem ("/" for a tmpfs) */
-        char what[MAX_PATH];
+        PATH_BUF(what);
         what[0] = '/'; what[1] = 0;
         if (!m->tmp) {
             sandbox_real_root(true);
             Process *self = p;
             MntNs *keep = self->mntns;
             self->mntns = NULL;                  /* the plain filesystem, no mounts */
-            if (!vfs_dir_path(m->root, what, sizeof(what))) { what[0] = '/'; what[1] = 0; }
+            if (!vfs_dir_path(m->root, what, MAX_PATH)) { what[0] = '/'; what[1] = 0; }
             self->mntns = keep;
             sandbox_real_root(false);
         }
@@ -1444,7 +1445,7 @@ int64_t sandbox_pivot_root(const char *new_root, const char *put_old) {
         uint32_t qr = q->root_inum ? q->root_inum : 2;
         if (qr != old_root) continue;
         q->root_inum = nino == 2 ? 0 : nino;
-        if (q == p) { q->cwd[0] = '/'; q->cwd[1] = 0; }
+        if (q == p) kstr_set(&q->cwd, NULL);
     }
     return 0;
 }
@@ -1544,7 +1545,7 @@ void sandbox_fs_sync(Process *p) {
     if (!q || q->exited || q->reaped) return;
     q->root_inum = p->root_inum;
     q->chrooted = p->chrooted;
-    memcpy(q->cwd, p->cwd, sizeof(q->cwd));
+    kstr_set(&q->cwd, kstr_read(&p->cwd));
 }
 
 int64_t sandbox_chroot(const char *kpath) {
@@ -1564,8 +1565,7 @@ int64_t sandbox_chroot(const char *kpath) {
             if (!ok) return -2;
             p->root_inum = st.first_cluster;
             p->chrooted = true;
-            p->cwd[0] = '/';
-            p->cwd[1] = 0;
+            kstr_set(&p->cwd, NULL);
             sandbox_fs_sync(p);
             return 0;
         }
@@ -1577,8 +1577,7 @@ int64_t sandbox_chroot(const char *kpath) {
     p->chrooted = p->root_inum != 0;
     /* the working directory is its "/" now (Linux leaves it outside, the
        classic way out; every sandbox follows chroot() with chdir("/")) */
-    p->cwd[0] = '/';
-    p->cwd[1] = 0;
+    kstr_set(&p->cwd, NULL);
     sandbox_fs_sync(p);
     return 0;
 }

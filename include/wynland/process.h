@@ -142,11 +142,13 @@ typedef struct Process {
     WaitQueue  vfork_wq;
     /* path of the running image (process_spawn/execve, inherited by fork):
        what readlink("/proc/self/exe") returns */
+    uint32_t   faults_said;          /* crashes its own handler took: the log has the first few */
     char       exe_path[128];
     uint32_t   exe_inum;         /* its inode: not written to while it runs (process_exe_busy) */
     /* working directory, absolute ("" = "/"): set by chdir()/fchdir(),
        inherited by fork(), kept across execve() */
-    char       cwd[256];
+    struct KStr *cwd;            /* the working directory (kstr_read()), NULL: "/" */
+    struct KStr *exe;            /* the running program's whole path; exe_path: cut, for the logs */
     uint32_t   umask;            /* umask(): remembered, not applied */
     int        ctty;             /* controlling terminal: PTY index + 1, 0 none (kernel/tty.c) */
     bool       umask_set;        /* false: never set, reads as 022 */
@@ -178,8 +180,7 @@ typedef struct Process {
     bool       nondumpable;          /* prctl(PR_SET_DUMPABLE, 0) */
     bool       exec_setid;           /* execve(), for elf_load(): the file's setuid/setgid bits count */
     int        pdeathsig;            /* prctl(PR_SET_PDEATHSIG): kept, not sent */
-    char       cmdline[256];         /* argv as /proc/self/cmdline has it ('\0' after each), cut at 256 */
-    uint16_t   cmdline_len;
+    struct KStr *args;           /* argv as /proc/PID/cmdline has it, NUL after each; or NULL */
     uint64_t   start_ms;             /* when it was made (ms since boot): /proc/PID/stat's starttime */
     int16_t    oom_score_adj;        /* /proc/PID/oom_score_adj, -1000..1000: kept,
                                         inherited, read back (no OOM killer acts

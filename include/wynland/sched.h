@@ -107,6 +107,7 @@ typedef struct Thread {
     /* what the last path lookup ended in: the mount (kernel/sandbox.c),
        and whether that mount is read-only */
     const void *lookup_mnt;
+    int      lookup_err;         /* why the last path lookup failed (-errno), 0: it did not */
     bool     lookup_ro;
     uint32_t in_syscall;      /* syscall_dispatcher() depth: >0 inside one (its own
                                  nested calls -- clone's fork -- are not filtered again) */

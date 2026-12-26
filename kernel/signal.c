@@ -704,6 +704,30 @@ void signal_irq_exit(InterruptRegisters *r)
     r->rdi = g.rdi; r->rsi = g.rsi; r->rdx = g.rdx;
 }
 
+/* A crash the program's own handler takes (a browser's crash reporter): it
+   used to leave no trace here, and "a tab died" could not be told from
+   anything else. The first three of a process; engines also fault on purpose.
+   The callers need the big lock, which a page fault holds. */
+static void tell_caught(Process *p, int sig, const InterruptRegisters *r, uint64_t cr2)
+{
+    if (__atomic_fetch_add(&p->faults_said, 1, __ATOMIC_RELAXED) >= 3) return;
+    char m[] = "[signal] caught sig=00 at 0x0000000000000000 address 0x0000000000000000 in ";
+    m[20] = (char)('0' + sig / 10);
+    m[21] = (char)('0' + sig % 10);
+    for (int k = 0; k < 16; k++) {
+        m[28 + k] = "0123456789abcdef"[(r->rip >> (60 - 4 * k)) & 0xF];
+        m[55 + k] = "0123456789abcdef"[(cr2 >> (60 - 4 * k)) & 0xF];
+    }
+    serial_write_string(m);
+    serial_write_string(p->exe_path);
+    serial_write_string("\r\n");
+    if (r->int_no != 14) return;
+    serial_write_string("  rip: ");
+    if (!vma_print_addr(p, r->rip)) serial_write_string("?");
+    serial_write_string("\r\n");
+    vma_print_stack(p, r->rsp);
+}
+
 /* A CPU exception in user code (kernel/idt.c): the signal it means goes to
    the process's handler, as on Linux -- SIGSEGV for a page fault or #GP,
    SIGILL, SIGFPE, SIGTRAP for int3 and single steps, SIGBUS. Wine lives on
@@ -749,6 +773,7 @@ bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2) {
     enter_action(t, sig, &act, &back);
     recalc(t);
     sl_unlock(t->proc, f);
+    tell_caught(t->proc, sig, r, cr2);
     Regs g = { r->r15, r->r14, r->r13, r->r12, r->r11, r->r10, r->r9, r->r8,
                r->rdx, r->rsi, r->rdi, r->rbx, r->rbp, r->rip, r->rflags, r->rsp };
     FaultCtx fc = { r->rcx, r->rax, r->int_no, r->err_code, r->int_no == 14 ? cr2 : 0, addr, true };

@@ -1123,6 +1123,117 @@ static void *sg_storm(void *a)
 }
 static void *sg_late(void *a) { usleep(300000); (void)!write((int)(intptr_t)a, "x", 1); return NULL; }
 
+/* paths up to 4095 bytes, 40 links in a row, and what is said when one is wrong */
+static int err_of(int r) { return r == -1 ? errno : 0; }
+static void test_paths(void) {
+    static char p[5000], q[5000], b[9000], big[70000];
+    struct stat st;
+    const char *D = "/tmp/ft-paths";
+    char comp[201];
+    int ok = 1, fd;
+    memset(comp, 'd', 200); comp[200] = 0;
+    mkdir(D, 0755);
+    /* down to a path of ~4000 bytes, by its whole name each time */
+    strcpy(p, D);
+    while (ok && strlen(p) + 201 < 4000) { strcat(p, "/"); strcat(p, comp); ok = mkdir(p, 0755) == 0; }
+    size_t deep = strlen(p);
+    snprintf(q, sizeof q, "%s/file", p);
+    fd = open(q, O_CREAT | O_RDWR, 0644);
+    ok = ok && deep > 3700 && fd >= 0 && write(fd, "deep", 4) == 4 && stat(q, &st) == 0 && st.st_size == 4;
+    check(ok, "a path of 3900 bytes: mkdir, open, stat");
+    char fdn[64];
+    snprintf(fdn, sizeof fdn, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(fdn, b, sizeof b - 1);
+    check(n == (ssize_t)strlen(q) && !memcmp(b, q, n), "/proc/self/fd says all of it");
+    if (fd >= 0) close(fd);
+    char *was = getcwd(NULL, 0);
+    ok = chdir(p) == 0 && getcwd(b, sizeof b) && !strcmp(b, p) && stat("file", &st) == 0;
+    pid_t c = fork();
+    if (!c) _exit(!(getcwd(b, sizeof b) && !strcmp(b, p) && access("file", R_OK) == 0));
+    int s = 1;
+    waitpid(c, &s, 0);
+    ok = ok && s == 0 && chdir("..") == 0 && getcwd(b, sizeof b) && strlen(b) == deep - 201;
+    if (chdir(was ? was : "/")) ok = 0;
+    check(ok, "a working directory that deep, a child's too");
+    char l1[64];
+    snprintf(l1, sizeof l1, "%s/long", D);
+    ok = symlink(p, l1) == 0 && readlink(l1, b, sizeof b) == (ssize_t)deep && !memcmp(b, p, deep);
+    snprintf(q, sizeof q, "%s/file", l1);
+    check(ok && stat(q, &st) == 0 && st.st_size == 4, "a symlink that long, and through it");
+
+    /* too long: said so, nothing cut */
+    memset(b, 'n', 300); b[300] = 0;
+    snprintf(q, sizeof q, "%s/%s", D, b);
+    ok = err_of(open(q, O_CREAT | O_WRONLY, 0644)) == ENAMETOOLONG && err_of(mkdir(q, 0755)) == ENAMETOOLONG &&
+         err_of(stat(q, &st)) == ENAMETOOLONG && err_of(rename(l1, q)) == ENAMETOOLONG;
+    q[strlen(D) + 1 + 255] = 0;
+    ok = ok && mkdir(q, 0755) == 0 && stat(q, &st) == 0 && rmdir(q) == 0;
+    memset(b, '/', 4200); b[4200] = 0;
+    ok = ok && err_of(stat(b, &st)) == ENAMETOOLONG && err_of(open(b, O_RDONLY)) == ENAMETOOLONG;
+    b[4095] = 0;
+    check(ok && stat(b, &st) == 0, "255 and 4095 bytes are in, more is ENAMETOOLONG");
+
+    /* links */
+    snprintf(q, sizeof q, "%s/l0", D);
+    fd = open(q, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) close(fd);
+    for (int i = 1; i <= 41; i++) {
+        char to[16];
+        snprintf(to, sizeof to, "l%d", i - 1);
+        snprintf(q, sizeof q, "%s/l%d", D, i);
+        if (symlink(to, q)) ok = 0;
+    }
+    ok = ok && err_of(stat(q, &st)) == ELOOP;
+    snprintf(q, sizeof q, "%s/l40", D);
+    ok = ok && stat(q, &st) == 0 && S_ISREG(st.st_mode);
+    snprintf(q, sizeof q, "%s/round", D);
+    ok = ok && symlink("round/x", q) == 0 && err_of(open(q, O_RDONLY)) == ELOOP && lstat(q, &st) == 0;
+    check(ok, "40 symlinks in a row, 41 and a circle are ELOOP");
+    /* a link in the middle, "..", a relative one with more after it */
+    snprintf(q, sizeof q, "%s/a", D); mkdir(q, 0755);
+    snprintf(q, sizeof q, "%s/a/b", D); mkdir(q, 0755);
+    snprintf(q, sizeof q, "%s/a/b/up", D);
+    ok = symlink("../../a/b/../b", q) == 0;
+    snprintf(q, sizeof q, "%s/a/b/up/up/up/up/../../l0", D);
+    check(ok && stat(q, &st) == 0 && S_ISREG(st.st_mode), "links within links, and \"..\" after them");
+
+    snprintf(q, sizeof q, "%s/l0/x", D);
+    ok = err_of(stat(q, &st)) == ENOTDIR && err_of(open(q, O_CREAT | O_WRONLY, 0644)) == ENOTDIR;
+    snprintf(q, sizeof q, "%s/none/x", D);
+    ok = ok && err_of(stat(q, &st)) == ENOENT && err_of(open(q, O_CREAT | O_WRONLY, 0644)) == ENOENT;
+    if (getuid() == 0) {
+        snprintf(q, sizeof q, "%s/a", D); chmod(q, 0700);
+        snprintf(q, sizeof q, "%s/a/b", D);
+        if (!(c = fork())) _exit(setuid(12345) || err_of(stat(q, &st)) != EACCES || err_of(chdir(q)) != EACCES);
+        s = 1; waitpid(c, &s, 0);
+        ok = ok && s == 0;
+    }
+    check(ok, "ENOTDIR, ENOENT and EACCES each for its own reason");
+
+    /* a program under a long name, and with long arguments */
+    snprintf(q, sizeof q, "%s/prog", p);
+    snprintf(b, sizeof b, "cp /proc/self/exe %s 2>/dev/null; cp /bin/cat %s", q, q);
+    ok = system(b) == 0;
+    int o[2];
+    memset(big, 'z', sizeof big - 1);
+    if (pipe(o)) ok = 0;
+    if (!(c = fork())) { dup2(o[1], 1); close(o[0]); close(o[1]); execl(q, "cat", "/proc/self/cmdline", big, (char *)0); _exit(9); }
+    close(o[1]);
+    size_t got = 0;
+    int all = 1;
+    static char buf[80000];
+    while ((n = read(o[0], buf + got, sizeof buf - got)) > 0) got += n;
+    close(o[0]);
+    waitpid(c, &s, 0);
+    size_t head = 4 + strlen("/proc/self/cmdline") + 1;
+    if (got < head + sizeof big || memcmp(buf, "cat\0/proc/self/cmdline", head) || memcmp(buf + head, big, sizeof big)) all = 0;
+    if (!ok || !all) fprintf(stderr, "[forktest]   copy %d, %zu bytes of the command line\n", ok, got);
+    check(ok && all, "a program with a path of 3900 bytes, its 70 KB of arguments in /proc");
+    snprintf(q, sizeof q, "rm -r %s", D);
+    check(system(q) == 0 && stat(D, &st) == -1, "rm -r of all that");
+    free(was);
+}
+
 /* names: big directories, rename in one step, O_EXCL, sizes seen by others */
 static volatile int g_fn_stop, g_fn_missing, g_fn_wins;
 static void *fn_reader(void *a) {
@@ -2948,6 +3059,7 @@ int main(int argc, char **argv)
     test_vfork_killed();
     test_pipe_and_reserve();
     test_rt_epoll();
+    test_paths();
     test_names();
     test_symlink_blocks();
     test_signals();

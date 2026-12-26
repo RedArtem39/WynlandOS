@@ -41,6 +41,7 @@ VmaFile *vma_file_memfd(const void *f)
     VmaFile *vf = (VmaFile *)kmalloc(sizeof(VmaFile));
     if (!vf) return NULL;
     memcpy(vf->vf, f, sizeof(VfsFile));
+    ((VfsFile *)vf->vf)->path = NULL;       /* the fd's, not ours */
     vf->refs = 0;
     memfd_ref((int)((const VfsFile *)f)->current_cluster);
     return vf;
@@ -59,6 +60,7 @@ VmaFile *vma_file_new(const void *f)
     VmaFile *vf = (VmaFile *)kmalloc(sizeof(VmaFile));
     if (!vf) { ext2_unpin_inode(((const VfsFile *)f)->node.first_cluster); return NULL; }
     memcpy(vf->vf, f, sizeof(VfsFile));
+    ((VfsFile *)vf->vf)->path = NULL;       /* the fd's, not ours */
     vf->refs = 0;
     return vf;
 }
