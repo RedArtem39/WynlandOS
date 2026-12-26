@@ -104,6 +104,15 @@ ZClient::ZClient(int id, QObject *xdgSurface, QObject *parent)
         // the client asks: full screen or back (F11 in a browser, a video)
         connect(top, &QWaylandXdgToplevel::setFullscreen, this, [this] { emit fullscreenRequested(this, true); });
         connect(top, &QWaylandXdgToplevel::unsetFullscreen, this, [this] { emit fullscreenRequested(this, false); });
+        // Qt's own ShellSurfaceItem answers these with the whole screen's
+        // size (Chromium asks to be maximized when it was last time: its
+        // window stayed 1920x1080 in half a screen, cut off). Ours has the
+        // last word, after Qt's handler
+        const auto again = [this] { wlConfigure(); };
+        connect(top, &QWaylandXdgToplevel::setMaximized, this, again, Qt::QueuedConnection);
+        connect(top, &QWaylandXdgToplevel::unsetMaximized, this, again, Qt::QueuedConnection);
+        connect(top, &QWaylandXdgToplevel::setFullscreen, this, again, Qt::QueuedConnection);
+        connect(top, &QWaylandXdgToplevel::unsetFullscreen, this, again, Qt::QueuedConnection);
     }
     // the buffer's format, at every frame: XRGB8888 shm (Wine, most shm
     // clients) -> xrgb. Qt calls a surface opaque only when the client set
