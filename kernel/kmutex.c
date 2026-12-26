@@ -4,9 +4,26 @@
 #include <wynland/kmutex.h>
 #include <wynland/sched.h>
 #include <wynland/lockdep.h>
+#include <wynland/smp.h>
 
 extern uint64_t timer_get_ms(void);
 extern void stuck_mutex(KMutex *m, Thread *waiter);   /* kernel/stallwatch.c */
+
+/* until it is free, as long as its owner runs on another core; 50 us at most */
+static void spin_for(KMutex *m)
+{
+    const uint64_t t0 = sched_clock_ns();
+    for (;;) {
+        for (int i = 0; i < 32; i++) {
+            if (!__atomic_load_n(&m->owner, __ATOMIC_RELAXED)) return;
+            __asm__ volatile("pause");
+        }
+        const struct Thread *o = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+        bool runs = !o;
+        for (uint32_t c = 0; c < g_cpu_count && !runs; c++) runs = g_cpus[c].current == o;
+        if (!runs || m->heir || sched_clock_ns() - t0 > 50000) return;
+    }
+}
 
 void kmutex_lock(KMutex *m)
 {
@@ -23,6 +40,13 @@ void kmutex_lock(KMutex *m)
         return;
     }
     #define NOT_MINE(m) ((m)->owner || ((m)->heir && (m)->heir != me))
+    /* most are held for microseconds: going to sleep and being woken costs
+       more than that. Not with the big lock (its owner may want it). */
+    if (NOT_MINE(m) && !m->heir && g_cpu_count > 1 && g_bkl_owner != (int32_t)this_cpu()->id && !sched_dying()) {
+        spin_unlock_irqrestore(&m->lock, f);
+        spin_for(m);
+        f = spin_lock_irqsave(&m->lock);
+    }
     bool wait = NOT_MINE(m);
     uint64_t t0 = wait ? timer_get_ms() : 0, w0 = wait ? sched_clock_ns() : 0;
     bool told = false;

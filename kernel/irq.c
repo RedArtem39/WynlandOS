@@ -233,6 +233,31 @@ static void ps2_drain(void)
     }
 }
 
+/* The clock's device work (keys, network, sound) more than 100 ms late: the
+   kernel lock was held that long, or interrupts were off. It lands on the
+   culprit: its system call and program. Counted where the work is done, by
+   whoever does it: only the boot core's own ticks were, and with the lock
+   busy they leave the work to its holder -- seconds of "latency" with the
+   work done every millisecond. */
+static void latency_note(void)
+{
+    static uint64_t last;
+    extern uint64_t sched_clock_ns(void);
+    uint64_t now = sched_clock_ns(), was = last;     /* (not the bare TSC: the cores' may be 200 ms apart) */
+    last = now;
+    if (!was || now < was || now - was <= 100000000ull) return;
+    extern volatile uint64_t g_last_syscall;
+    extern void uint_to_str(uint64_t v, char *b);
+    char b[32];
+    serial_write_string("LATENCY: ");
+    uint_to_str((now - was) / 1000000, b); serial_write_string(b);
+    serial_write_string(" ms, syscall ");
+    uint_to_str(g_last_syscall, b); serial_write_string(b);
+    Thread *lt = sched_current();
+    if (lt && lt->proc) { serial_write_string(" in "); serial_write_string(lt->proc->exe_path); }
+    serial_write_string("\r\n");
+}
+
 /* The timer's device work, under the kernel lock: virtio-gpu
    housekeeping (pending cursor update, TSC calibration, re-sending frame
    areas a stalled host missed), the network every millisecond (on the
@@ -244,6 +269,7 @@ static uint64_t g_hda_last_tick;
 uint64_t g_dump_every_ms;          /* boot.cfg "dumpevery=N" (kernel/main.c) */
 static void timer_device_work(void)
 {
+    latency_note();
     /* every 10 s a line on the log (the stick keeps it): the CPU's
        temperature, whether it throttles, the GPU's clock -- a laptop that
        switches itself off leaves the reason behind (an IdeaPad 15ITL6 did,
@@ -414,30 +440,6 @@ static void irq_dispatch(InterruptRegisters *regs)
         __atomic_store_n(&g_deferred_due, 0, __ATOMIC_RELAXED);
         timer_device_work();
 
-        if (ten) {   /* Latency report: timer ticks more than 100 ms apart mean the
-               kernel ran that long with interrupts off (or held the kernel
-               lock). The first tick after it lands on the culprit: its
-               syscall and process. */
-            static uint64_t last_tsc;
-            uint32_t lo, hi;
-            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-            uint64_t now = ((uint64_t)hi << 32) | lo;
-            extern uint64_t net_tsc_ms(void);
-            uint64_t per = net_tsc_ms();
-            if (last_tsc && per && (now - last_tsc) / per > 100) {
-                extern volatile uint64_t g_last_syscall;
-                extern void uint_to_str(uint64_t v, char *b);
-                char b[32];
-                serial_write_string("LATENCY: ");
-                uint_to_str((now - last_tsc) / per, b); serial_write_string(b);
-                serial_write_string(" ms, syscall ");
-                uint_to_str(g_last_syscall, b); serial_write_string(b);
-                Thread *lt = sched_current();
-                if (lt && lt->proc) { serial_write_string(" in "); serial_write_string(lt->proc->exe_path); }
-                serial_write_string("\r\n");
-            }
-            last_tsc = now;
-        }
         /* 1ms preemption: sched_schedule()'s deadline pass is also
            what wakes millisecond sleepers (sched_sleep_ms()). */
         if (may_preempt(took, regs)) sched_preempt_tick();

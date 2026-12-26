@@ -2311,6 +2311,7 @@ void kfile_share_pos(VfsFile *f) {
     f->pos = p;
 }
 
+static inline void kmutex_unlock_at(KMutex **m) { kmutex_unlock(*m); }
 static inline void pos_load(VfsFile *f) {
     if (f->node.first_cluster < 0xFFFFFF00u && f->pos) f->offset = f->pos->pos;
 }
@@ -3493,10 +3494,9 @@ static int64_t usock_recvmsg(int idx, uint32_t oflags, uint64_t umh, int flags) 
     return r;
 }
 
-/* read()/write() on an ext2 file: through a kernel buffer. The filesystem's
-   mutex is held for each piece's disk work, and the disk commands may give
-   the big lock back (Thread.fs_unlocked): the filesystem then touches no
-   user memory, nothing else of the big lock's. The copies to and from the
+/* read()/write() on an ext2 file: through a kernel buffer, outside the big
+   lock. The filesystem's mutex is held for each piece's disk work: it
+   touches no user memory there. The copies to and from the
    user are made outside the mutex: one may fault, and a fault that waits
    for another lock of the process's (its memory) while everybody else
    waits for the disk is a deadlock. The file stays: fd_hold(). */
@@ -3518,9 +3518,16 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
     if (!kb || !w) { if (kb) kfree(kb); if (w && w != f) kfree(w); return -12; }
     Thread *t = sched_current();
     int64_t total = 0;
+    const bool had = disk && bkl_drop();
+    uint64_t since = sched_clock_ns();
     while ((uint64_t)total < len) {
         uint32_t n = (uint32_t)(len - (uint64_t)total < cap ? len - (uint64_t)total : cap);
         int r;
+        if (total && !had && disk) {          /* system calls run with interrupts off: a long one lets others in */
+            __asm__ volatile("sti; nop; cli" ::: "memory");
+            if (sched_clock_ns() - since > 4000000) { sched_yield(); since = sched_clock_ns(); }
+            if (sched_dying()) break;
+        }
         if (is_write && copy_from_user(kb, (const void *)(ubuf + (uint64_t)total), n) != 0) { if (!total) total = -14; break; }
         if (disk) kmutex_lock(&g_fs_mutex);
         if (w == f) pos_load(f);              /* the open file's position (another process may have moved it) */
@@ -3538,6 +3545,7 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
     }
     if (w != f) kfree(w);
     kfree(kb);
+    bkl_retake(had);
     return total;
 }
 static int64_t file_rw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len) { return file_io(f, is_write, ubuf, len, AT_POS); }
@@ -3545,6 +3553,79 @@ static int64_t file_prw(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, 
 
 /* for the big lock's profile: what a read()/write() is on (Thread.prof_sub) */
 static bool std_console(Process *p, uint64_t fd);
+/* The file of a system call's fd, when it is one on the disk: what is done
+   to it needs the filesystem's mutex, not the big lock. NULL: the usual way. */
+static VfsFile *disk_file(uint64_t fd) {
+    Thread *t = sched_current();
+    if (!t->held_n || t->held_no[0] != fd) return NULL;
+    VfsFile *f = t->held_file[0];
+    return f && f->node.first_cluster && f->node.first_cluster < 0xFFFFFF00u ? f : NULL;
+}
+
+/* getrandom(), read() of /dev/urandom: the kernel's CSPRNG (kernel/random.c,
+   its own lock), outside the big lock */
+static int64_t random_to_user(uint64_t ubuf, uint64_t len) {
+    if (len > 0x7FFFF000ull) len = 0x7FFFF000ull;
+    uint8_t few[256], *kb = few;
+    uint64_t cap = sizeof few, done = 0;
+    if (len > cap) {
+        kb = (uint8_t *)kmalloc(16384);
+        if (kb) cap = 16384; else kb = few;
+    }
+    const bool had = bkl_drop();
+    uint64_t since = sched_clock_ns();
+    while (done < len) {
+        uint64_t n = len - done < cap ? len - done : cap;
+        random_bytes(kb, n);
+        if (copy_to_user((void *)(ubuf + done), kb, n) != 0) { if (!done) done = (uint64_t)-14; break; }
+        done += n;
+        if (done >= len) break;
+        __asm__ volatile("sti; nop; cli" ::: "memory");      /* (interrupts are off in a system call) */
+        if (sched_clock_ns() - since > 4000000) { sched_yield(); since = sched_clock_ns(); }
+        if (sleep_interrupted()) break;                      /* a signal: what there is */
+    }
+    memset(kb, 0, len < cap ? len : cap);
+    if (kb != few) kfree(kb);
+    bkl_retake(had);
+    return (int64_t)done;
+}
+static bool random_fast(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
+    Thread *t = sched_current();
+    if (!t->held_n || t->held_no[0] != fd) return false;
+    const VfsFile *f = t->held_file[0];
+    if (!f || f->node.first_cluster != DEV_URANDOM) return false;
+    *out = random_to_user(ubuf, len);
+    return true;
+}
+
+static bool file_fast(bool is_write, uint64_t fd, uint64_t ubuf, uint64_t len, uint64_t at, int64_t *out) {
+    VfsFile *f = disk_file(fd);
+    if (!f) return false;
+    if (!is_write && f->node.is_dir) *out = -21;            /* -EISDIR */
+    else *out = file_io(f, is_write, ubuf, len, at);
+    return true;
+}
+
+/* readv, writev: the pieces one after another, to the first short one */
+static bool file_fast_v(bool is_write, uint64_t fd, uint64_t uvec, uint64_t cnt, int64_t *out) {
+    if (!disk_file(fd)) return false;
+    if ((int)cnt < 0 || (int)cnt > 1024) { *out = -22; return true; }
+    int64_t total = 0;
+    for (uint64_t i = 0; i < cnt; i++) {
+        struct { uint64_t base, len; } v;
+        int64_t r = -14;
+        if (copy_from_user(&v, (const void *)(uvec + i * 16), 16) == 0) {
+            if (!v.base || !v.len) continue;
+            file_fast(is_write, fd, v.base, v.len, AT_POS, &r);
+        }
+        if (r < 0) { if (!total) total = r; break; }
+        total += r;
+        if ((uint64_t)r < v.len) break;
+    }
+    *out = total;
+    return true;
+}
+
 static uint8_t rw_kind(Process *p, uint64_t fd) {
     if (fd <= 2 && std_console(p, fd)) return 1;
     if (fd >= MAX_OPEN_FILES || !p->fd_table[fd]) return 5;
@@ -3817,6 +3898,9 @@ static void lockfree_init(void)
         45,   /*   recvmsg on other sockets */
         46,
         47,
+        5, 8, 17, 18, 19, 20, 262,   /* fstat, lseek, pread, pwrite, readv, writev, newfstatat(fd, ""): on a file */
+        318,          /* getrandom */
+        74, 75, 306,  /*   (disk_file()), as read and write; fsync, fdatasync, syncfs */
         228,  /* clock_gettime */
         229,  /* clock_getres */
         230,  /* clock_nanosleep */
@@ -4031,6 +4115,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (pipe_fast(false, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(0, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
                 if (timer_read_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
+                if (file_fast(false, a1, a2, a3, AT_POS, &pr)) return (uint64_t)pr;
+                if (random_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
                 bkl_lock();
                 sched_current()->prof_sub = rw_kind(proc, a1);
             }
@@ -4131,6 +4217,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (pipe_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(1, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
                 if (dsp_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
+                if (file_fast(true, a1, a2, a3, AT_POS, &pr)) return (uint64_t)pr;
                 bkl_lock();
                 sched_current()->prof_sub = rw_kind(proc, a1);
             }
@@ -4195,6 +4282,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 20: // SYS_writev (Linux standard)
             {
+                int64_t fr;
+                if (file_fast_v(true, a1, a2, a3, &fr)) return (uint64_t)fr;
+                bkl_lock();
                 /* up to Linux's 1024 entries: sixty-four at a time */
                 if ((int)a3 > IOV_MAX_LOCAL && (int)a3 <= 1024) {
                     uint64_t total = 0;
@@ -4448,6 +4538,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 8: // SYS_lseek (Linux standard)
+            if (!disk_file(a1)) bkl_lock();
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-9; /* -EBADF */
             }
@@ -4470,7 +4561,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 /* the new offset is the result (vfs_seek says only ok or
                    not): programs check lseek(fd, off, SEEK_SET) == off */
-                VfsFile *f = fd_file(fd_table, a1);
+                extern KMutex g_fs_mutex;
+                VfsFile *f = disk_file(a1) ? disk_file(a1) : fd_file(fd_table, a1);
+                __attribute__((cleanup(kmutex_unlock_at))) KMutex *fm = &g_fs_mutex;   /* (the position is its) */
+                kmutex_lock(fm);
                 pos_load(f);
                 int64_t size = a3 >= 2 ? file_size_now(f) : 0, cur = (int64_t)f->offset, off = (int64_t)a2, pos;
                 switch (a3) {
@@ -5219,6 +5313,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return signal_rt_return(regs);
 
         case 17: // SYS_pread64 (Linux standard)
+            { int64_t fr; if (file_fast(false, a1, a2, a3, a4 == AT_POS ? AT_POS - 1 : a4, &fr)) return (uint64_t)fr; }
+            bkl_lock();
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) {
                 return (uint64_t)-9; /* -EBADF */
             }
@@ -6340,6 +6436,12 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 5: // SYS_fstat (Linux standard) — get file status by fd
+            if (disk_file(a1)) {
+                struct linux_stat st;
+                fill_stat_from_fd(&st, disk_file(a1));
+                return copy_to_user((void *)a2, &st, sizeof st) == 0 ? 0 : (uint64_t)-14;
+            }
+            bkl_lock();
             {
                 uint64_t fd = a1;
                 struct linux_stat *user_stat = (struct linux_stat *)a2;
@@ -6598,6 +6700,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 19: // SYS_readv (Linux standard) — scatter read
             {
+                int64_t fr;
+                if (file_fast_v(false, a1, a2, a3, &fr)) return (uint64_t)fr;
+                bkl_lock();
                 /* up to Linux's 1024 entries: sixty-four at a time */
                 if ((int)a3 > IOV_MAX_LOCAL && (int)a3 <= 1024) {
                     uint64_t total = 0;
@@ -7436,6 +7541,10 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 262: // SYS_newfstatat (Linux standard) — fstat relative to dirfd
             {
+                char c1;                 /* (fd, "", AT_EMPTY_PATH): fstat(), and glibc's is this */
+                if ((a4 & 0x1000) && disk_file(a1) && copy_from_user(&c1, (const void *)a2, 1) == 0 && !c1)
+                    return syscall_dispatcher(5, a1, a3, 0, 0, 0, regs);
+                bkl_lock();
                 PATH_BUF(path);
                 struct linux_stat *user_stat = (struct linux_stat *)a3;
                 if (!a2 || !user_stat) return (uint64_t)-14;
@@ -7748,6 +7857,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             return (uint64_t)-95; /* -EOPNOTSUPP */
 
         case 18: // SYS_pwrite64(fd, buf, count, offset)
+            { int64_t fr; if (file_fast(true, a1, a2, a3, a4 == AT_POS ? AT_POS - 1 : a4, &fr)) return (uint64_t)fr; }
+            bkl_lock();
             if (a1 >= MAX_OPEN_FILES || fd_file(fd_table, a1) == NULL) return (uint64_t)-9; /* -EBADF */
             if (a3 != 0 && !user_check_read(a2, a3)) return (uint64_t)-14; /* -EFAULT */
             if (fd_file(fd_table, a1)->node.first_cluster == MEMFD_FD) {
@@ -9031,17 +9142,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
 
         case 318: // SYS_getrandom (Linux standard)
             {
-                uint8_t *buf = (uint8_t *)a1;
-                uint64_t len = a2;
-                if (len != 0 && !user_prepare_write(a1, len)) return (uint64_t)-14; /* -EFAULT */
-                /* kernel CSPRNG (kernel/random.c) -- these used to be raw
-                   TSC readings, i.e. predictable TLS keys */
-                for (uint64_t done = 0; done < len; ) {
-                    uint64_t n = len - done < 256 ? len - done : 256;
-                    random_bytes(buf + done, n);
-                    done += n;
-                }
-                return len;
+                return (uint64_t)random_to_user(a1, a2);
             }
 
         case 162: // SYS_sync
@@ -9052,9 +9153,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 /* the write-back cache, all of it, on the disk now (one
                    filesystem: fsync of one file flushes everything) */
                 extern bool ext2_flush(void);
-                sched_current()->fs_unlocked = true;    /* the block cache only */
+                const bool had = bkl_drop();
+                sched_current()->fs_unlocked = true;
                 bool ok = ext2_flush();
                 sched_current()->fs_unlocked = false;
+                bkl_retake(had);
                 return ok ? 0 : (uint64_t)-5;   /* -EIO: not all of it reached the disk */
             }
 

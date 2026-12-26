@@ -5,9 +5,10 @@
  * everything that made keys from them -- TLS session keys in curl's
  * LibreSSL, glibc's stack guard, hash seeds -- was predictable.
  *
- * A hash DRBG over SHA-256: out = H(key || counter || fresh), and after
- * every request the key is replaced by H(key || "rekey" || ...), so
- * output already handed out can't be recomputed from a later state.
+ * A DRBG over SHA-256: each request gets H(key || counter || fresh) --
+ * stretched by ChaCha20 when it wants more than 32 bytes -- and the key is
+ * replaced by H(key || "rekey" || ...), so output already handed out can't
+ * be recomputed from a later state.
  * "fresh" mixes in the CPU's hardware generator (RDSEED/RDRAND, present
  * on every x86-64 CPU of the last decade and in QEMU with -cpu host) and
  * the TSC on every call, so the state keeps gaining entropy.
@@ -15,7 +16,9 @@
 #include <wynland/random.h>
 #include <wynland/sha256.h>
 #include <wynland/rtc.h>
+#include <wynland/spinlock.h>
 
+static Spinlock g_random_lock = SPINLOCK_INIT("random");   /* the state below */
 static uint8_t  g_key[32];
 static uint64_t g_counter;
 static bool     g_seeded;
@@ -86,38 +89,68 @@ static void seed(void)
     g_seeded = true;
 }
 
-void random_bytes(void *buf, uint64_t len)
+/* CHACHA-BEGIN: ChaCha20 (RFC 8439), one block of its stream */
+#define ROTL(v, n) (((v) << (n)) | ((v) >> (32 - (n))))
+#define QR(a, b, c, d) do { \
+        a += b; d = ROTL(d ^ a, 16); c += d; b = ROTL(b ^ c, 12); \
+        a += b; d = ROTL(d ^ a, 8);  c += d; b = ROTL(b ^ c, 7); } while (0)
+static void chacha_block(const uint32_t st[16], uint32_t out[16])
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-
-    if (!g_seeded) seed();
-    uint8_t *out = (uint8_t *)buf;
-    uint8_t block[32];
-    while (len > 0) {
-        Sha256 c;
-        sha256_init(&c);
-        sha256_update(&c, g_key, sizeof(g_key));
-        sha256_update(&c, &g_counter, sizeof(g_counter));
-        fresh(&c);
-        sha256_final(&c, block);
-        g_counter++;
-        uint64_t n = len < sizeof(block) ? len : sizeof(block);
-        for (uint64_t i = 0; i < n; i++) out[i] = block[i];
-        out += n;
-        len -= n;
+    uint32_t x[16];
+    for (int i = 0; i < 16; i++) x[i] = st[i];
+    for (int r = 0; r < 10; r++) {
+        QR(x[0], x[4], x[8],  x[12]); QR(x[1], x[5], x[9],  x[13]);
+        QR(x[2], x[6], x[10], x[14]); QR(x[3], x[7], x[11], x[15]);
+        QR(x[0], x[5], x[10], x[15]); QR(x[1], x[6], x[11], x[12]);
+        QR(x[2], x[7], x[8],  x[13]); QR(x[3], x[4], x[9],  x[14]);
     }
-    /* rekey: what was returned can't be recomputed from the new state */
+    for (int i = 0; i < 16; i++) out[i] = x[i] + st[i];
+}
+/* CHACHA-END */
+
+/* A key for this call alone, out of the state and fresh input, and the state
+   moved on: what was returned can't be computed again from it. */
+static void take_key(uint8_t key[32])
+{
+    uint64_t f = spin_lock_irqsave(&g_random_lock);
+    if (!g_seeded) seed();
     Sha256 c;
+    sha256_init(&c);
+    sha256_update(&c, g_key, sizeof(g_key));
+    sha256_update(&c, &g_counter, sizeof(g_counter));
+    fresh(&c);
+    sha256_final(&c, key);
+    g_counter++;
     sha256_init(&c);
     sha256_update(&c, g_key, sizeof(g_key));
     sha256_update(&c, "rekey", 5);
     sha256_update(&c, &g_counter, sizeof(g_counter));
     fresh(&c);
     sha256_final(&c, g_key);
-    for (int i = 0; i < 32; i++) block[i] = 0;
+    spin_unlock_irqrestore(&g_random_lock, f);
+}
 
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+/* Up to 32 bytes: the key itself. More: ChaCha20's stream under it, as Linux
+   does (every 32 bytes were a hash of their own: a megabyte took a third of
+   a second). */
+void random_bytes(void *buf, uint64_t len)
+{
+    uint8_t *out = (uint8_t *)buf;
+    uint32_t st[16] = { 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 }, ks[16];
+    take_key((uint8_t *)&st[4]);
+    if (len <= 32) {
+        for (uint64_t i = 0; i < len; i++) out[i] = ((const uint8_t *)&st[4])[i];
+        len = 0;
+    }
+    while (len > 0) {
+        chacha_block(st, ks);
+        if (++st[12] == 0) st[13]++;
+        uint64_t n = len < sizeof ks ? len : sizeof ks;
+        for (uint64_t i = 0; i < n; i++) out[i] = ((const uint8_t *)ks)[i];
+        out += n;
+        len -= n;
+    }
+    for (int i = 0; i < 16; i++) ((volatile uint32_t *)st)[i] = ((volatile uint32_t *)ks)[i] = 0;
 }
 
 uint32_t random_u32(void)

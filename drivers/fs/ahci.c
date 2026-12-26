@@ -248,13 +248,15 @@ static volatile bool g_ahci_irq_ok;
 volatile uint64_t g_disk_cyc, g_disk_cmds;
 static uint64_t g_disk_t0;
 
-/* returns whether the big lock was given back (ahci_wait_end() retakes it) */
+/* True: a wait others run beside -- the big lock given back if it was held
+   (disk_wait_end() retakes it then), or never taken */
+static bool g_disk_had;       /* (one command at a time: the filesystem's mutex) */
 bool disk_wait_begin(void)
 {
     Thread *t = sched_current();
     g_disk_t0 = __builtin_ia32_rdtsc();
     g_ahci_irq_ok = true;
-    if (t && t->fs_unlocked && bkl_drop()) return true;
+    if (t && t->fs_unlocked) { g_disk_had = bkl_drop(); return true; }
     if (t) t->no_preempt++;
     return false;
 }
@@ -264,7 +266,7 @@ void disk_wait_end(bool dropped)
     g_disk_cyc += __builtin_ia32_rdtsc() - g_disk_t0;
     g_disk_cmds++;
     g_ahci_irq_ok = false;
-    if (dropped) bkl_retake(true);
+    if (dropped) bkl_retake(g_disk_had);
     else if (t) t->no_preempt--;
 }
 void disk_wait_step(void)

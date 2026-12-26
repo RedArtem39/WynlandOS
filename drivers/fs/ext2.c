@@ -61,6 +61,7 @@ extern void serial_write_char(char c);
    wants the filesystem sleeps on the mutex, one that wants anything else
    goes on. */
 #include <wynland/kmutex.h>
+#include <wynland/smp.h>
 KMutex g_fs_mutex = KMUTEX_INIT("filesystem");
 static inline int fs_guard_begin(void) { kmutex_lock(&g_fs_mutex); return 0; }
 static inline void fs_guard_end(int *x) { (void)x; kmutex_unlock(&g_fs_mutex); }
@@ -402,6 +403,8 @@ static BCacheSlot g_bcache[BCACHE_SLOTS];
 static uint64_t g_bcache_hits, g_bcache_misses;
 static volatile uint32_t g_dirty_blocks;
 static volatile bool g_sb_dirty;
+static bool g_gdt_dirty;       /* the group descriptors: rewritten once a flush, not once a block */
+static void ext2_write_gdt(void);
 
 static BCacheSlot *bcache_slot(uint32_t block) {
     return &g_bcache[(block * 2654435761u) % BCACHE_SLOTS];
@@ -496,6 +499,20 @@ static bool ext2_read_cached_bytes(uint32_t block, uint32_t off, void *out, uint
     return hit;
 }
 
+/* The same for a write: false when the block is not cached (read it first) */
+static bool ext2_write_cached_bytes(uint32_t block, uint32_t off, const void *in, uint32_t len) {
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
+    BCacheSlot *e = bcache_slot(block);
+    bool hit = BCACHE_ON && e->valid && e->block == block && e->data;
+    if (hit) {
+        memcpy(e->data + off, in, len);
+        if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
+    }
+    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+    return hit;
+}
+
 static bool ext2_write_block(uint32_t block, const void *buf) {
     if (block_bad(block, "write from", (uint32_t)(uintptr_t)__builtin_return_address(0), NULL)) return false;
     uint64_t rflags;
@@ -520,6 +537,23 @@ static bool ext2_write_block(uint32_t block, const void *buf) {
     return ok;
 }
 
+/* A block in the cache itself, to look at and change in place (a bitmap: it
+   was copied out and in for every block given or freed). Good until the next
+   block is asked for; the caller says when it changed it. */
+static uint8_t *bcache_data(uint32_t block) {
+    BCacheSlot *e = bcache_slot(block);
+    if (!e->valid || e->block != block || !e->data) {
+        static uint8_t *tmp;
+        if (!tmp && !(tmp = (uint8_t *)kmalloc(g_block_size))) return NULL;
+        if (!ext2_read_block(block, tmp) || !e->valid || e->block != block) return NULL;
+    }
+    return e->data;
+}
+static void bcache_changed(uint32_t block) {
+    BCacheSlot *e = bcache_slot(block);
+    if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
+}
+
 /* The superblock copy (free counts etc.) goes out with the next flush. */
 static bool ext2_write_sb(void) {
     g_sb_dirty = true;
@@ -537,6 +571,7 @@ bool ext2_flush(void) {
     uint8_t *tmp = (uint8_t *)kmalloc((uint64_t)FLUSH_RUN * g_block_size);
     if (!tmp) return false;
     bool all_ok = true;
+    { FS_GUARD(); if (g_gdt_dirty) { g_gdt_dirty = false; ext2_write_gdt(); } }
     for (uint32_t i = 0; i < BCACHE_SLOTS && g_dirty_blocks; ) {
         FS_GUARD();
         for (int cmds = 0; i < BCACHE_SLOTS && cmds < 4; i++) {
@@ -564,7 +599,7 @@ bool ext2_flush(void) {
     return all_ok;
 }
 
-bool ext2_has_dirty(void) { return g_dirty_blocks || g_sb_dirty; }
+bool ext2_has_dirty(void) { return g_dirty_blocks || g_sb_dirty || g_gdt_dirty; }
 
 /* the flusher kernel thread */
 static void ext2_reap_orphans(void);
@@ -773,6 +808,8 @@ bool ext2_write_inode(uint32_t inum, const Ext2Inode *in) {
     uint32_t block = g_group_desc[group].bg_inode_table + index / g_inodes_per_block;
     uint32_t off   = (index % g_inodes_per_block) * g_inode_size;
 
+    if (ext2_write_cached_bytes(block, off, in, sizeof(Ext2Inode))) return true;
+
     /* Read-modify-write: an inode block holds g_inodes_per_block live
        inodes, never scribble the neighbors. */
     uint8_t *buf = (uint8_t *)kmalloc(g_block_size);
@@ -794,21 +831,12 @@ bool ext2_write_inode(uint32_t inum, const Ext2Inode *in) {
 
 static bool ext2_bitmap_test_and_set(uint32_t bit, uint32_t bitmap_block,
                                      uint32_t total_bits, bool set_it) {
-    uint8_t *bm = (uint8_t *)kmalloc(g_block_size);
-    if (!bm) return false;
-    if (!ext2_read_block(bitmap_block, bm)) { kfree(bm); return false; }
-
-    if (bit >= total_bits) { kfree(bm); return false; }
-
+    uint8_t *bm = bcache_data(bitmap_block);
+    if (!bm || bit >= total_bits) return false;
     bool was = (bm[bit >> 3] >> (bit & 7)) & 1;
-    if (set_it && !was) {
-        bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
-        if (!ext2_write_block(bitmap_block, bm)) { kfree(bm); return false; }
-    } else if (!set_it && was) {
-        bm[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
-        if (!ext2_write_block(bitmap_block, bm)) { kfree(bm); return false; }
-    }
-    kfree(bm);
+    if (was == set_it) return was;
+    bm[bit >> 3] ^= (uint8_t)(1u << (bit & 7));
+    bcache_changed(bitmap_block);
     return was;
 }
 
@@ -820,22 +848,19 @@ static bool ext2_bitmap_test_and_set(uint32_t bit, uint32_t bitmap_block,
    write() of a growing file). */
 static int64_t bitmap_claim_first(uint32_t bitmap_block, uint32_t first, uint32_t nbits)
 {
-    uint8_t *bm = (uint8_t *)kmalloc(g_block_size);
+    uint8_t *bm = bcache_data(bitmap_block);
     if (!bm) return -1;
-    if (!ext2_read_block(bitmap_block, bm)) { kfree(bm); return -1; }
     if (nbits > g_block_size * 8) nbits = g_block_size * 8;
-    int64_t found = -1;
     for (uint32_t bit = first; bit < nbits; ) {
-        if ((bit & 7) == 0 && bit + 8 <= nbits && bm[bit >> 3] == 0xFF) { bit += 8; continue; }
-        if (!((bm[bit >> 3] >> (bit & 7)) & 1)) { found = bit; break; }
+        if ((bit & 63) == 0 && bit + 64 <= nbits && *(const uint64_t *)(const void *)(bm + (bit >> 3)) == ~0ULL) { bit += 64; continue; }
+        if (!((bm[bit >> 3] >> (bit & 7)) & 1)) {
+            bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
+            bcache_changed(bitmap_block);
+            return bit;
+        }
         bit++;
     }
-    if (found >= 0) {
-        bm[found >> 3] |= (uint8_t)(1u << (found & 7));
-        if (!ext2_write_block(bitmap_block, bm)) found = -1;
-    }
-    kfree(bm);
-    return found;
+    return -1;
 }
 
 uint32_t ext2_alloc_block(void) {
@@ -863,7 +888,7 @@ uint32_t ext2_alloc_block(void) {
             g_group_desc[g].bg_free_blocks_count--;
         if (g_sb.s_free_blocks_count > 0)
             g_sb.s_free_blocks_count--;
-        ext2_write_gdt();
+        g_gdt_dirty = true;
         ext2_write_sb();
         return blk;
     }
@@ -887,7 +912,7 @@ void ext2_free_block(uint32_t block) {
     }
     g_group_desc[g].bg_free_blocks_count++;
     g_sb.s_free_blocks_count++;
-    ext2_write_gdt();
+    g_gdt_dirty = true;
     ext2_write_sb();
 }
 
@@ -909,7 +934,7 @@ uint32_t ext2_alloc_inode(void) {
             g_group_desc[g].bg_free_inodes_count--;
         if (g_sb.s_free_inodes_count > 0)
             g_sb.s_free_inodes_count--;
-        ext2_write_gdt();
+        g_gdt_dirty = true;
         ext2_write_sb();
         return inum;
     }
@@ -932,7 +957,7 @@ void ext2_free_inode(uint32_t inum) {
     }
     g_group_desc[g].bg_free_inodes_count++;
     g_sb.s_free_inodes_count++;
-    ext2_write_gdt();
+    g_gdt_dirty = true;
     ext2_write_sb();
 }
 
@@ -1100,21 +1125,18 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
         g_run_cap = g_run_buf ? bytes : 0;
     }
 
+    /* the pointer blocks and one of data: kept, they are the mutex's (five
+       allocations a read otherwise, and cores reading at once queued for
+       the heap) */
+    static uint8_t *work;
+    if (!work && !(work = (uint8_t *)kmalloc(5 * (uint64_t)g_block_size))) return 0;
     Ext2MapCache mc;
     memset(&mc, 0, sizeof(mc));
-    mc.l1 = (uint32_t *)kmalloc(g_block_size);
-    mc.dind = (uint32_t *)kmalloc(g_block_size);
-    mc.l2 = (uint32_t *)kmalloc(g_block_size);
-    mc.tind = (uint32_t *)kmalloc(g_block_size);
-    uint8_t *block_buf = (uint8_t *)kmalloc(g_block_size);
-    if (!mc.l1 || !mc.dind || !mc.l2 || !mc.tind || !block_buf) {
-        if (mc.tind) kfree(mc.tind);
-        if (mc.l1) kfree(mc.l1);
-        if (mc.dind) kfree(mc.dind);
-        if (mc.l2) kfree(mc.l2);
-        if (block_buf) kfree(block_buf);
-        return 0;
-    }
+    mc.l1 = (uint32_t *)work;
+    mc.dind = (uint32_t *)(work + g_block_size);
+    mc.l2 = (uint32_t *)(work + 2 * g_block_size);
+    mc.tind = (uint32_t *)(work + 3 * g_block_size);
+    uint8_t *block_buf = work + 4 * g_block_size;
 
     uint8_t *out = (uint8_t *)buf;
     uint32_t bytes_read = 0;
@@ -1169,16 +1191,12 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
             }
         }
 
-        if (!ext2_read_block(phys_block, block_buf)) break;
-
-        for (uint32_t i = 0; i < chunk; i++) out[bytes_read + i] = block_buf[block_offset + i];
+        if (!ext2_read_cached_bytes(phys_block, block_offset, out + bytes_read, chunk)) {
+            if (!ext2_read_block(phys_block, block_buf)) break;
+            memcpy(out + bytes_read, block_buf + block_offset, chunk);
+        }
         bytes_read += chunk;
     }
-    kfree(block_buf);
-    kfree(mc.l1);
-    kfree(mc.dind);
-    kfree(mc.l2);
-    kfree(mc.tind);
 
     return bytes_read;
 }
@@ -1203,8 +1221,8 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, 
     pcache_drop_inode(inum);   /* mapped copies of the old contents (kernel/vma.c) */
     const uint8_t *in = (const uint8_t *)buf;
     uint32_t bytes_written = 0;
-    uint8_t *block_buf = (uint8_t *)kmalloc(g_block_size);
-    if (!block_buf) return 0;
+    static uint8_t *block_buf;             /* kept: the mutex's */
+    if (!block_buf && !(block_buf = (uint8_t *)kmalloc(g_block_size))) return 0;
 
     while (bytes_written < len) {
         uint64_t abs_pos = offset + bytes_written;
@@ -1220,15 +1238,18 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, 
         uint32_t phys_block = ext2_resolve_block(inode, logical_block, true);
         if (phys_block == 0) break; /* out of space */
 
-        if (chunk != g_block_size) {
-            if (fresh || !ext2_read_block(phys_block, block_buf)) memset(block_buf, 0, g_block_size);
+        if (fresh || !ext2_write_cached_bytes(phys_block, block_offset, in + bytes_written, chunk)) {
+            const uint8_t *whole = in + bytes_written;
+            if (chunk != g_block_size) {
+                if (fresh || !ext2_read_block(phys_block, block_buf)) memset(block_buf, 0, g_block_size);
+                memcpy(block_buf + block_offset, whole, chunk);
+                whole = block_buf;
+            }
+            ext2_write_block(phys_block, whole);
         }
-        for (uint32_t i = 0; i < chunk; i++) block_buf[block_offset + i] = in[bytes_written + i];
-        ext2_write_block(phys_block, block_buf);
 
         bytes_written += chunk;
     }
-    kfree(block_buf);
 
     uint64_t new_end = offset + bytes_written;
     if (bytes_written && new_end > isize(inode)) isize_set(inode, new_end);
@@ -1650,7 +1671,7 @@ bool ext2_mkdir(uint32_t parent_inum, Ext2Inode *parent, const char *name) {
 
     uint32_t new_inode_group = (new_inum - 1) / g_sb.s_inodes_per_group;
     g_group_desc[new_inode_group].bg_used_dirs_count++;
-    ext2_write_gdt();
+    g_gdt_dirty = true;
 
     return true;
 }
@@ -1896,7 +1917,7 @@ static void drop_link(uint32_t inum, Ext2Inode *ip) {
         ip->i_links_count = 0;
         uint32_t g = (inum - 1) / g_sb.s_inodes_per_group;
         if (g_group_desc[g].bg_used_dirs_count > 0) g_group_desc[g].bg_used_dirs_count--;
-        ext2_write_gdt();
+        g_gdt_dirty = true;
     }
     if (ip->i_links_count == 0) {
         Pin *p = *pin_slot(inum);
@@ -3931,7 +3952,10 @@ static void in_file(VfsFile *f, uint32_t mask) {
         name = b;
         if (!f->dir_entry_sector) {
             InWhere w;
+            bool had = g_bkl_owner == (int32_t)this_cpu()->id;
+            bkl_lock();                  /* (looking up names is still the big lock's) */
             if (in_where(f->path->s, true, &w) && w.inum == inum) f->dir_entry_sector = w.dir;
+            if (!had) bkl_drop();
         }
     }
     char nm[MAX_FILENAME];

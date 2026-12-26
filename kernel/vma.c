@@ -8,6 +8,7 @@
 #include <wynland/vmm.h>
 #include <wynland/vfs.h>
 #include <wynland/swap.h>
+#include <wynland/spinlock.h>
 #include <wynland/kmutex.h>
 #include <wynland/sched.h>
 #include <wynland/lockdep.h>
@@ -243,6 +244,10 @@ typedef struct PCInode {
 static PCEntry *g_pcache[PCACHE_BUCKETS];
 static PCInode *g_pcinodes[PCACHE_INODES];
 static uint32_t g_pcache_pages;
+/* the lists above: a write() drops its file's pages outside the big lock.
+   (A frame found stays: finding and dropping both hold the filesystem's
+   mutex, giving unused ones back and mapping them the big lock.) */
+static Spinlock g_pcache_lock = SPINLOCK_INIT("pcache");
 
 static unsigned pcache_bucket(uint32_t inum, uint32_t index)
 {
@@ -259,9 +264,12 @@ static PCInode **pcache_inode_slot(uint32_t inum)
 
 static void *pcache_get(uint32_t inum, uint32_t index)
 {
+    void *frame = NULL;
+    uint64_t f = spin_lock_irqsave(&g_pcache_lock);
     for (PCEntry *e = g_pcache[pcache_bucket(inum, index)]; e; e = e->next)
-        if (e->inum == inum && e->index == index) return e->frame;
-    return NULL;
+        if (e->inum == inum && e->index == index) { frame = e->frame; break; }
+    spin_unlock_irqrestore(&g_pcache_lock, f);
+    return frame;
 }
 
 /* off both lists, the frame's reference dropped, the entry freed */
@@ -290,6 +298,8 @@ static void pcache_shrink(uint32_t want)
     uint32_t freed = 0;
     for (unsigned n = 0; n < PCACHE_BUCKETS && freed < want; n++) {
         unsigned b = (cursor + n) & (PCACHE_BUCKETS - 1);
+        if (!__atomic_load_n(&g_pcache[b], __ATOMIC_RELAXED)) continue;
+        uint64_t f = spin_lock_irqsave(&g_pcache_lock);
         PCEntry *e = g_pcache[b];
         while (e && freed < want) {
             PCEntry *next = e->next;
@@ -301,6 +311,7 @@ static void pcache_shrink(uint32_t want)
             }
             e = next;
         }
+        spin_unlock_irqrestore(&g_pcache_lock, f);
         if (freed >= want) { cursor = b; break; }
     }
 }
@@ -320,17 +331,18 @@ static void pcache_put(uint32_t inum, uint32_t index, void *frame)
         if (g_pcache_pages == before) { skip = 4096; return; }
     }
     if (pmm_page_refcount(frame) >= 60000) return;             /* near the 16-bit count's top */
+    PCEntry *e = (PCEntry *)kmalloc(sizeof(PCEntry));
+    if (!e) return;
+    uint64_t f = spin_lock_irqsave(&g_pcache_lock);
     PCInode **slot = pcache_inode_slot(inum);
     if (!*slot) {
         PCInode *n = (PCInode *)kmalloc(sizeof(PCInode));
-        if (!n) return;
+        if (!n) { spin_unlock_irqrestore(&g_pcache_lock, f); kfree(e); return; }
         n->inum = inum;
         n->pages = NULL;
         n->next = NULL;
         *slot = n;
     }
-    PCEntry *e = (PCEntry *)kmalloc(sizeof(PCEntry));
-    if (!e) return;
     e->inum = inum;
     e->index = index;
     e->frame = frame;
@@ -346,6 +358,7 @@ static void pcache_put(uint32_t inum, uint32_t index, void *frame)
     if (*ihead) (*ihead)->ipprev = &e->inext;
     *ihead = e;
     g_pcache_pages++;
+    spin_unlock_irqrestore(&g_pcache_lock, f);
 }
 
 uint32_t pcache_pages(void) { return g_pcache_pages; }
@@ -362,11 +375,13 @@ uint32_t pcache_unused_pages(void)
         when = now ? now : 1;
         part_all = part_unused = 0;
         from = (from + 1) & 63;
+        uint64_t f = spin_lock_irqsave(&g_pcache_lock);
         for (unsigned b = from; b < PCACHE_BUCKETS; b += 64)
             for (PCEntry *e = g_pcache[b]; e; e = e->next) {
                 part_all++;
                 if (pmm_page_refcount(e->frame) <= 1) part_unused++;
             }
+        spin_unlock_irqrestore(&g_pcache_lock, f);
     }
     return part_all ? (uint32_t)((uint64_t)g_pcache_pages * part_unused / part_all) : 0;
 }
@@ -497,16 +512,21 @@ void memd_thread(void *arg)
 
 void pcache_drop_inode(uint32_t inum)
 {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
-    PCInode **slot = pcache_inode_slot(inum);
-    if (*slot) {                 /* most writes: a file never mapped -- nothing here */
-        while ((*slot)->pages) pcache_remove((*slot)->pages);
-        PCInode *n = *slot;
-        *slot = n->next;
-        kfree(n);
+    for (bool more = true; more; ) {     /* (a big file's: the lock let go now and then) */
+        more = false;
+        uint64_t f = spin_lock_irqsave(&g_pcache_lock);
+        PCInode **slot = pcache_inode_slot(inum);
+        if (*slot) {                 /* most writes: a file never mapped -- nothing here */
+            for (int n = 0; (*slot)->pages && n < 256; n++) pcache_remove((*slot)->pages);
+            if ((*slot)->pages) more = true;
+            else {
+                PCInode *n = *slot;
+                *slot = n->next;
+                kfree(n);
+            }
+        }
+        spin_unlock_irqrestore(&g_pcache_lock, f);
     }
-    if (rflags & 0x200) __asm__ volatile("sti");
 }
 
 /* PTE flags for a cached frame: never writable in place; copy on write
