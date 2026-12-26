@@ -135,7 +135,7 @@ USB, NVMe, Realtek 2.5GbE.
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/brand/mascot.png">
-    <img src="docs/brand/mascot.gif" alt="the WynlandOS manul" width="192">
+    <img src="docs/brand/mascot-idle.gif" alt="the WynlandOS manul" width="192">
   </picture>
 </p>
 

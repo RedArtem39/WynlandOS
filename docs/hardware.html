@@ -15,8 +15,8 @@
   if (t === 'light' || t === 'dark') d.dataset.theme = t;
 })();
 </script>
-<link rel="stylesheet" href="theme.css?v=13">
-<link rel="stylesheet" href="styles.css?v=13">
+<link rel="stylesheet" href="theme.css?v=14">
+<link rel="stylesheet" href="styles.css?v=14">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -47,29 +47,42 @@
   <section class="pagehero">
     <div>
       <h1 class="display-m split"><span data-l="ru">Где работает и как собрать</span><span data-l="en">Where it runs and how to build it</span></h1>
-      <p class="lede rise"><span data-l="ru">Разработка идёт в QEMU: он эмулирует ПК (процессор x86_64, GPU, диск, USB), и на нём автотесты загружают ОС. Ноутбук ASUS VivoBook 15 (Intel i3-1115G4) — настоящее железо: система загружается с USB-флешки и работает на его собственных деталях.</span><span data-l="en">Development happens in QEMU, which emulates a PC (x86_64 CPU, GPU, disk, USB). Automatic tests boot the OS there. The ASUS VivoBook 15 (Intel i3-1115G4) is real hardware: the system boots from a USB stick and runs on the laptop's own parts.</span></p>
+      <p class="lede rise"><span data-l="ru">Система загружается с USB-флешки на двух настоящих машинах: ноутбуке ASUS VivoBook 15 и настольном ПК с Ryzen 5 7600X. Разработка идёт в QEMU, виртуальной машине, где автотесты загружают ОС и проверяют программы.</span><span data-l="en">The system boots from a USB stick on two real machines: an ASUS VivoBook 15 laptop and a desktop PC with a Ryzen 5 7600X. Development happens in QEMU, a virtual machine where automatic tests boot the OS and check the programs.</span></p>
     </div>
     <span class="mark" aria-hidden="true"><span data-shape="sunny verysunny sunny clover8" data-dwell="3800" data-spring="slow"></span><span class="ms">memory</span></span>
     <span class="deco c" data-shape="cookie12" aria-hidden="true"></span>
   </section>
 
   <section class="sec">
-    <h2 class="reveal"><span data-l="ru">QEMU и ноутбук</span><span data-l="en">QEMU and the laptop</span></h2>
-    <div class="tbl reveal">
+    <h2 class="reveal"><span data-l="ru">Ноутбук, ПК и QEMU</span><span data-l="en">Laptop, PC and QEMU</span></h2>
+    <div class="tbl reveal" tabindex="0">
       <table>
-        <thead><tr><th><span data-l="ru">Часть</span><span data-l="en">Part</span></th><th>QEMU</th><th>ASUS VivoBook 15</th></tr></thead>
+        <thead><tr><th><span data-l="ru">Часть</span><span data-l="en">Part</span></th><th>ASUS VivoBook 15<small>Intel i3-1115G4</small></th><th><span data-l="ru">Настольный ПК</span><span data-l="en">Desktop PC</span><small>Ryzen 5 7600X, B650</small></th><th>QEMU<small><span data-l="ru">виртуальная машина</span><span data-l="en">virtual machine</span></small></th></tr></thead>
         <tbody>
-          <tr><td><span data-l="ru">Загрузка</span><span data-l="en">Boot</span></td><td><span data-l="ru">OVMF, образ диска</span><span data-l="en">OVMF, disk image</span></td><td><span data-l="ru">флешка USB; вся система работает из RAM</span><span data-l="en">USB stick; the whole system runs from RAM</span></td></tr>
-          <tr><td>GPU</td><td>virtio-gpu, virgl (OpenGL)</td><td><span data-l="ru">Intel Gen12: драйвер, совместимый с i915; Mesa iris (OpenGL ES 3.2) и anv (Vulkan)</span><span data-l="en">Intel Gen12: i915-compatible driver; Mesa iris (OpenGL ES 3.2) and anv (Vulkan)</span></td></tr>
-          <tr><td><span data-l="ru">Накопители</span><span data-l="en">Storage</span></td><td>AHCI, NVMe</td><td><span data-l="ru">не нужны: NVMe за Intel VMD, драйвера для него нет</span><span data-l="en">none needed: the NVMe sits behind Intel VMD, which has no driver</span></td></tr>
-          <tr><td>USB</td><td><span data-l="ru">xHCI: клавиатура, мышь, флешка</span><span data-l="en">xHCI: keyboard, mouse, stick</span></td><td><span data-l="ru">xHCI: клавиатура, мышь (колеса пока нет), флешка</span><span data-l="en">xHCI: keyboard, mouse (no wheel yet), stick</span></td></tr>
-          <tr><td><span data-l="ru">Сеть</span><span data-l="en">Network</span></td><td>virtio-net</td><td><span data-l="ru">USB-модем телефона (RNDIS), пока единственный интернет</span><span data-l="en">phone USB tethering (RNDIS), for now the only internet</span></td></tr>
-          <tr><td><span data-l="ru">Звук</span><span data-l="en">Sound</span></td><td>Intel HD Audio</td><td><span data-l="ru">пока не проверяли</span><span data-l="en">not checked yet</span></td></tr>
-          <tr><td><span data-l="ru">Питание</span><span data-l="en">Power</span></td><td><span data-l="ru">ACPI: выключение и перезагрузка</span><span data-l="en">ACPI power-off and reset</span></td><td><span data-l="ru">ACPI: выключение и перезагрузка</span><span data-l="en">ACPI power-off and reset</span></td></tr>
+          <tr><td><span data-l="ru">Загрузка с флешки</span><span data-l="en">Boot from a stick</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">образ диска</span><span data-l="en">disk image</span></td></tr>
+          <tr><td><span data-l="ru">Экран</span><span data-l="en">Screen</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает, без ускорения</span><span data-l="en">works, no acceleration</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td></tr>
+          <tr><td><span data-l="ru">3D-ускорение</span><span data-l="en">3D acceleration</span></td><td><span data-l="ru">Intel: OpenGL ES 3.2 и Vulkan</span><span data-l="en">Intel: OpenGL ES 3.2 and Vulkan</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td><td><span data-l="ru">OpenGL через virgl</span><span data-l="en">OpenGL through virgl</span></td></tr>
+          <tr><td><span data-l="ru">USB: клавиатура, мышь, флешка</span><span data-l="en">USB: keyboard, mouse, stick</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td></tr>
+          <tr><td>Wi-Fi</td><td><span data-l="ru">Intel AX201, 2.4 и 5 ГГц, WPA2</span><span data-l="en">Intel AX201, 2.4 and 5 GHz, WPA2</span></td><td><span data-l="ru">не проверялся</span><span data-l="en">not tried</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td></tr>
+          <tr><td><span data-l="ru">Проводная сеть</span><span data-l="en">Wired network</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td><td><span data-l="ru">Realtek RTL8125B, 2.5 Гбит/с</span><span data-l="en">Realtek RTL8125B, 2.5 Gbit/s</span></td><td>virtio-net</td></tr>
+          <tr><td><span data-l="ru">Интернет через USB-модем телефона</span><span data-l="en">Internet through a phone's USB modem</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">не проверялся</span><span data-l="en">not tried</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td></tr>
+          <tr><td><span data-l="ru">Звук</span><span data-l="en">Sound</span></td><td><span data-l="ru">работает, Intel HD Audio</span><span data-l="en">works, Intel HD Audio</span></td><td><span data-l="ru">не проверялся</span><span data-l="en">not tried</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td></tr>
+          <tr><td><span data-l="ru">Батарея, крышка, кнопка питания, клавиши Fn</span><span data-l="en">Battery, lid, power button, Fn keys</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">не нужно</span><span data-l="en">not needed</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td></tr>
+          <tr><td><span data-l="ru">Диски SATA и NVMe</span><span data-l="en">SATA and NVMe disks</span></td><td><span data-l="ru">внутренний диск не поддерживается</span><span data-l="en">the internal disk is not supported</span></td><td><span data-l="ru">не проверялись</span><span data-l="en">not tried</span></td><td><span data-l="ru">работают</span><span data-l="en">work</span></td></tr>
         </tbody>
       </table>
     </div>
-    <div class="note reveal"><span class="ms" aria-hidden="true">info</span><p><span data-l="ru">Пока не работает: Wi-Fi, Bluetooth, карты Ethernet, тачпад, сон, статус батареи, IPv6, GPU AMD и NVIDIA. На других настоящих машинах не проверялось.</span><span data-l="en">Not yet: Wi-Fi, Bluetooth, Ethernet cards, touchpads, sleep, battery status, IPv6, AMD and NVIDIA GPUs. Not tried on other real machines.</span></p></div>
+  </section>
+
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Чего пока нет</span><span data-l="en">What is missing so far</span></h2>
+    <div class="list reveal">
+    <div class="spec"><div><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></div><div><span data-l="ru">сон (в планах), Bluetooth, тачпад</span><span data-l="en">sleep (planned), Bluetooth, the touchpad</span></div></div>
+    <div class="spec"><div><span data-l="ru">Видеокарты</span><span data-l="en">Graphics cards</span></div><div><span data-l="ru">ускорение на NVIDIA (в планах) и AMD</span><span data-l="en">acceleration on NVIDIA (planned) and AMD</span></div></div>
+    <div class="spec"><div><span data-l="ru">Диск</span><span data-l="en">Disk</span></div><div><span data-l="ru">установка на внутренний диск</span><span data-l="en">installing to the internal disk</span></div></div>
+    <div class="spec"><div><span data-l="ru">Сеть</span><span data-l="en">Network</span></div><div>IPv6</div></div>
+    <div class="spec"><div><span data-l="ru">Программы</span><span data-l="en">Programs</span></div><div><span data-l="ru">32-битные программы. Игры Windows через Wine: только после драйвера NVIDIA</span><span data-l="en">32-bit programs. Windows games through Wine: only after the NVIDIA driver</span></div></div>
+    </div>
   </section>
 
   <section class="sec">
@@ -112,6 +125,6 @@ make live</code></pre><button type="button" class="icon-btn copy rip" data-copy 
     <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-<script src="site.js?v=13"></script>
+<script src="site.js?v=14"></script>
 </body>
 </html>

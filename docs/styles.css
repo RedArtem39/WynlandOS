@@ -203,12 +203,22 @@ main { padding-bottom: 24px; }
 .spec > div:first-child { color: var(--md-primary); font-weight: 650; }
 .spec > div:last-child { min-width: 0; }
 
+/* where a thing has been checked */
+.tags { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
+.spec .tags { margin-left: 0; }
+.tag { height: 24px; padding: 0 10px; border-radius: var(--r-sm); background: var(--md-secondary-container); color: var(--md-on-secondary-container); font-size: 12px; line-height: 24px; font-weight: 650; }
+.tag.virt { background: none; color: var(--md-on-surface-variant); box-shadow: inset 0 0 0 1px var(--md-outline-variant); }
+.legend { padding-top: 32px; }
+.legend p { margin: 0; color: var(--md-on-surface-variant); }
+.legend .tags { margin-right: 6px; }
+
 .tbl { overflow-x: auto; border-radius: var(--r-xl); background: var(--md-surface-container); }
-table { width: 100%; border-collapse: collapse; min-width: 640px; }
+table { width: 100%; border-collapse: collapse; min-width: 760px; }
 th, td { text-align: left; padding: 16px 20px; vertical-align: top; }
 th { font-size: 14px; font-weight: 650; color: var(--md-on-surface-variant); background: var(--md-surface-container-high); }
+th small { display: block; font-size: 12px; font-weight: 500; }
 td { border-top: 1px solid var(--md-outline-variant); }
-td:first-child { color: var(--md-primary); font-weight: 650; white-space: nowrap; }
+td:first-child { color: var(--md-primary); font-weight: 650; width: 28%; }
 tbody tr { transition: background-color var(--effects-dur) var(--effects); }
 tbody tr:hover { background: var(--md-surface-container-high); }
 .note { display: flex; gap: 14px; align-items: flex-start; margin-top: 12px; padding: 18px 22px; background: var(--md-tertiary-container); color: var(--md-on-tertiary-container); border-radius: var(--r-lgi); max-width: 84ch; }
@@ -270,6 +280,21 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .cards > :last-child, .links > :last-child { --bl: var(--out); --br: var(--out); }
   .spec { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .pagehero .mark { display: none; }
+  /* the hardware table: a block per part, a line per machine */
+  table { min-width: 0; }
+  table, tbody, tr, td { display: block; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); display: block; }
+  tr { padding: 14px 20px; }
+  tr + tr { border-top: 1px solid var(--md-outline-variant); }
+  td { padding: 2px 0; border: 0; }
+  td:first-child { width: auto; padding-bottom: 4px; }
+  td:not(:first-child) { display: grid; grid-template-columns: 96px minmax(0, 1fr); }
+  td:not(:first-child)::before { color: var(--md-on-surface-variant); }
+  td:nth-child(2)::before { content: "Ноутбук"; }
+  td:nth-child(3)::before { content: "ПК"; }
+  html[data-lang="en"] td:nth-child(2)::before { content: "Laptop"; }
+  html[data-lang="en"] td:nth-child(3)::before { content: "PC"; }
+  td:nth-child(4)::before { content: "QEMU"; }
   footer { padding-bottom: 104px; }
 }
 @media (max-width: 420px) { .cgroup button { padding: 0 10px; } }

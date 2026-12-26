@@ -15,8 +15,8 @@
   if (t === 'light' || t === 'dark') d.dataset.theme = t;
 })();
 </script>
-<link rel="stylesheet" href="theme.css?v=13">
-<link rel="stylesheet" href="styles.css?v=13">
+<link rel="stylesheet" href="theme.css?v=14">
+<link rel="stylesheet" href="styles.css?v=14">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -47,54 +47,89 @@
   <section class="pagehero">
     <div>
       <h1 class="display-m split"><span data-l="ru">Что работает сейчас</span><span data-l="en">What works today</span></h1>
-      <p class="lede rise"><span data-l="ru">Рабочий стол, оболочки, учётные записи, браузер с видео, звук, инструменты и ядро, которое запускает программы Linux без изменений.</span><span data-l="en">A desktop, shells, accounts, a browser that plays video, sound, tools, and a kernel that runs Linux programs unmodified.</span></p>
+      <p class="lede rise"><span data-l="ru">Рабочий стол на видеокарте, оболочки, учётные записи, Chromium и Firefox, Wi-Fi, звук и ядро, которое запускает программы Linux без изменений.</span><span data-l="en">A desktop drawn on the GPU, shells, accounts, Chromium and Firefox, Wi-Fi, sound, and a kernel that runs Linux programs unmodified.</span></p>
     </div>
     <span class="mark" aria-hidden="true"><span data-shape="cookie9 cookie12 cookie7" data-dwell="3800" data-spring="slow"></span><span class="ms">bolt</span></span>
     <span class="deco c" data-shape="cookie12" aria-hidden="true"></span>
   </section>
 
+  <section class="sec legend">
+    <p class="reveal"><span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span><span class="tag"><span data-l="ru">ПК</span><span data-l="en">PC</span></span><span class="tag virt">QEMU</span></span> <span data-l="ru">Метки показывают, где это проверено: на ноутбуке ASUS VivoBook 15, на настольном ПК с Ryzen 5 7600X или пока только в виртуальной машине QEMU.</span><span data-l="en">The tags say where a thing has been checked: on an ASUS VivoBook 15 laptop, on a desktop PC with a Ryzen 5 7600X, or so far only in the QEMU virtual machine.</span></p>
+  </section>
+
   <section class="sec">
-    <h2 class="reveal"><span data-l="ru">Рабочий стол</span><span data-l="en">Desktop</span></h2>
-    <p class="lede reveal"><span data-l="ru">Zerp 2.0 рисует только окна. Панели, запуск программ и уведомления рисует оболочка. Окна раскладываются плиткой или на бесконечном холсте для каждого рабочего стола (Alt+G).</span><span data-l="en">Zerp 2.0 draws only windows. Panels, launchers and notices are drawn by the shell. Windows tile, or sit on an infinite canvas per workspace (Alt+G).</span></p>
+    <h2 class="reveal"><span data-l="ru">Рабочий стол: Zerp 2.0</span><span data-l="en">Desktop: Zerp 2.0</span></h2>
+    <p class="lede reveal"><span data-l="ru">Zerp 2.0 рисует только окна. Панели, меню программ и уведомления рисует оболочка.</span><span data-l="en">Zerp 2.0 draws only windows. Panels, launchers and notifications are drawn by the shell.</span></p>
     <div class="list reveal">
-    <div class="spec"><div><span data-l="ru">Протоколы</span><span data-l="en">Protocols</span></div><div><span data-l="ru">xdg-shell, layer-shell, linux-dmabuf, глобальные горячие клавиши</span><span data-l="en">xdg-shell, layer-shell, linux-dmabuf, global shortcuts</span></div></div>
-    <div class="spec"><div>X11</div><div><span data-l="ru">через Xwayland: <code>xrun xterm</code></span><span data-l="en">via Xwayland: <code>xrun xterm</code></span></div></div>
-    <div class="spec"><div>IPC</div><div><span data-l="ru">отвечает на IPC Hyprland, поэтому оболочки для Hyprland могут работать</span><span data-l="en">answers Hyprland's IPC, so Hyprland shells can run</span></div></div>
-    <div class="spec"><div><span data-l="ru">Графика</span><span data-l="en">Graphics</span></div><div><span data-l="ru">virtio-gpu с virgl в QEMU; Intel GPU на ноутбуке</span><span data-l="en">virtio-gpu with virgl in QEMU; Intel GPU on the laptop</span></div></div>
-    <div class="spec"><div><span data-l="ru">Анимации</span><span data-l="en">Motion</span></div><div><span data-l="ru">появление и исчезновение окон по кривой Hyprland, скруглённые углы, тени, градиентная рамка активного окна</span><span data-l="en">windows animate in and out on Hyprland's curve; rounded corners, shadows, gradient border on the focused window</span></div></div>
+    <div class="spec"><div><span data-l="ru">Композитор</span><span data-l="en">Compositor</span></div><div><span data-l="ru">свой композитор Wayland на Qt Quick, рисует на видеокарте. Протоколы: xdg-shell, layer-shell, linux-dmabuf, глобальные горячие клавиши</span><span data-l="en">our own Wayland compositor in Qt Quick, drawn on the GPU. Protocols: xdg-shell, layer-shell, linux-dmabuf, global shortcuts</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Окна</span><span data-l="en">Windows</span></div><div><span data-l="ru">тайлинг: окна сами делят экран. 10 рабочих столов, полный экран, горячие клавиши в формате Hyprland</span><span data-l="en">tiling: windows share the screen by themselves. 10 workspaces, fullscreen, key bindings in Hyprland's format</span></div></div>
+    <div class="spec"><div><span data-l="ru">Холст</span><span data-l="en">Canvas</span></div><div><span data-l="ru">бесконечный холст на рабочем столе (Alt+G): окна можно таскать и бросать, вид двигать и приближать</span><span data-l="en">an infinite canvas on a workspace (Alt+G): drag and throw windows, pan and zoom the view</span></div></div>
+    <div class="spec"><div><span data-l="ru">Анимации</span><span data-l="en">Motion</span></div><div><span data-l="ru">открытие и закрытие окон, скруглённые углы, тени, цветная рамка у активного окна</span><span data-l="en">windows animate open and closed; rounded corners, shadows, a coloured border on the focused window</span></div></div>
+    <div class="spec"><div>X11</div><div><span data-l="ru">программы X11 через Xwayland: <code>xrun xterm</code></span><span data-l="en">X11 programs through Xwayland: <code>xrun xterm</code></span></div></div>
+    <div class="spec"><div>IPC</div><div><span data-l="ru">понимает команды Hyprland, поэтому на нём работают оболочки, сделанные для Hyprland</span><span data-l="en">understands Hyprland's commands, so shells made for Hyprland run on it</span></div></div>
+    <div class="spec"><div><span data-l="ru">Мелочи</span><span data-l="en">Extras</span></div><div><span data-l="ru">снимки экрана, ночной режим, выбор разрешения, раскладки клавиатуры</span><span data-l="en">screenshots, night light, choice of resolution, keyboard layouts</span></div></div>
     </div>
   </section>
 
   <section class="sec">
-    <h2 class="reveal"><span data-l="ru">Оболочки и вход</span><span data-l="en">Shells and accounts</span></h2>
+    <h2 class="reveal"><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h2>
     <div class="list reveal">
-    <div class="spec"><div>xvlet</div><div><span data-l="ru">панель, док, запуск, дашборд, быстрые настройки, уведомления, обои с динамическими цветами, виджеты, экран блокировки. Исходники: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span><span data-l="en">bar, dock, launcher, dashboard, quick settings, notifications, wallpapers with dynamic colours, widgets, lock screen. Source: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span></div></div>
-    <div class="spec"><div>Caelestia</div><div><span data-l="ru">Linux-оболочка, портированная на WynlandOS; работает на Zerp</span><span data-l="en">Linux shell ported to WynlandOS; runs on Zerp</span></div></div>
-    <div class="spec"><div>wynlogin</div><div><span data-l="ru">вход в систему: настоящие учётные записи в <code>/etc/passwd</code>, хеши yescrypt, скины в <code>/etc/wynland/login.conf</code></span><span data-l="en">login: real accounts in <code>/etc/passwd</code>, yescrypt hashes, skins in <code>/etc/wynland/login.conf</code></span></div></div>
-    <div class="spec"><div>ary</div><div><span data-l="ru">члены группы <code>wheel</code> становятся root по своему паролю; экраны блокировки проверяют его через <code>chkpwd</code></span><span data-l="en">members of the <code>wheel</code> group become root with their own password; lock screens check it with <code>chkpwd</code></span></div></div>
+    <div class="spec"><div>xvlet</div><div><span data-l="ru">Material 3 Expressive: панель, док, меню программ, быстрые настройки, уведомления. Исходники: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span><span data-l="en">Material 3 Expressive: bar, dock, launcher, quick settings, notifications. Source: <a href="https://github.com/RedArtem39/xvlet-shell">xvlet-shell</a></span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Вид xvlet</span><span data-l="en">xvlet's look</span></div><div><span data-l="ru">цвета подстраиваются под обои, светлая и тёмная тема, прозрачность и размытие, стиль «жидкое стекло» по желанию</span><span data-l="en">colours follow the wallpaper, light and dark themes, transparency and blur, an optional liquid glass style</span></div></div>
+    <div class="spec"><div><span data-l="ru">В составе xvlet</span><span data-l="en">Inside xvlet</span></div><div><span data-l="ru">виджеты на рабочем столе, плеер, системный монитор, экран блокировки, страница Wi-Fi, страница батареи и профилей питания</span><span data-l="en">desktop widgets, a player, a system monitor, a lock screen, a Wi-Fi page, a battery and power profiles page</span></div></div>
+    <div class="spec"><div>Caelestia</div><div><span data-l="ru">вторая оболочка на выбор, портированная с Linux</span><span data-l="en">a second shell to choose, ported from Linux</span> <span class="tags"><span class="tag virt">QEMU</span></span></div></div>
     </div>
   </section>
 
   <section class="sec">
-    <h2 class="reveal"><span data-l="ru">Браузер, звук, инструменты</span><span data-l="en">Browser, sound, tools</span></h2>
+    <h2 class="reveal"><span data-l="ru">Вход и аккаунты</span><span data-l="en">Login and accounts</span></h2>
     <div class="list reveal">
-    <div class="spec"><div><span data-l="ru">Браузер</span><span data-l="en">Browser</span></div><div><span data-l="ru">WPE WebKit 2.54 с JIT JavaScriptCore в оболочке на Qt Quick: вертикальные вкладки, HTTPS, YouTube с видео (H.264 через GStreamer)</span><span data-l="en">WPE WebKit 2.54 with the JavaScriptCore JIT in a Qt Quick shell: vertical tabs, HTTPS, YouTube video (H.264 through GStreamer)</span></div></div>
-    <div class="spec"><div><span data-l="ru">Звук</span><span data-l="en">Sound</span></div><div><span data-l="ru">PipeWire 1.6 с WirePlumber и pipewire-pulse на нашем драйвере Intel HD Audio; GStreamer 1.28</span><span data-l="en">PipeWire 1.6 with WirePlumber and pipewire-pulse on our Intel HD Audio driver; GStreamer 1.28</span></div></div>
-    <div class="spec"><div><span data-l="ru">Оболочка</span><span data-l="en">Shell</span></div><div><span data-l="ru">fish 4.2 по умолчанию, dash как <code>/bin/sh</code>, GNU coreutils, текстовая консоль <code>wynvt</code></span><span data-l="en">fish 4.2 by default, dash as <code>/bin/sh</code>, GNU coreutils, the <code>wynvt</code> text console</span></div></div>
-    <div class="spec"><div><span data-l="ru">Разработка</span><span data-l="en">Development</span></div><div><span data-l="ru">Python 3.14 с pip и venv, Node.js 22 с npm, clang, make, CMake, git, curl, nano</span><span data-l="en">Python 3.14 with pip and venv, Node.js 22 with npm, clang, make, CMake, git, curl, nano</span></div></div>
-    <div class="spec"><div>leaf</div><div><span data-l="ru">установка программ из архива Ubuntu с проверкой подписей и контрольных сумм: <code>leaf install htop</code></span><span data-l="en">installs programs from Ubuntu's archive with signatures and checksums verified: <code>leaf install htop</code></span></div></div>
+    <div class="spec"><div>wynlogin</div><div><span data-l="ru">экран входа с темами. Первый аккаунт создаётся при первой загрузке</span><span data-l="en">a login screen with themes. The first account is created on the first boot</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Аккаунты</span><span data-l="en">Accounts</span></div><div><span data-l="ru">обычные пользователи и администраторы в <code>/etc/passwd</code>, пароли хранятся в виде хешей yescrypt</span><span data-l="en">ordinary users and administrators in <code>/etc/passwd</code>; passwords are kept as yescrypt hashes</span></div></div>
+    <div class="spec"><div>ary</div><div><span data-l="ru">запуск от имени администратора со своим паролем, как sudo. Доступен группе <code>wheel</code></span><span data-l="en">runs a program as administrator with your own password, like sudo. Open to the <code>wheel</code> group</span></div></div>
     </div>
   </section>
 
   <section class="sec">
-    <h2 class="reveal"><span data-l="ru">Ядро</span><span data-l="en">Kernel</span></h2>
+    <h2 class="reveal"><span data-l="ru">Программы</span><span data-l="en">Programs</span></h2>
     <div class="list reveal">
-    <div class="spec"><div><span data-l="ru">Загрузка</span><span data-l="en">Boot</span></div><div><span data-l="ru">UEFI через собственный загрузчик, higher-half ядро, SMP на всех ядрах с планировщиком EEVDF</span><span data-l="en">UEFI through our own loader, higher-half kernel, SMP on every core with an EEVDF scheduler</span></div></div>
-    <div class="spec"><div><span data-l="ru">Память</span><span data-l="en">Memory</span></div><div><span data-l="ru">demand paging, copy-on-write <code>fork()</code>, общие и файловые <code>mmap</code>, кэш страниц, swap, W^X с исключением для JIT</span><span data-l="en">demand paging, copy-on-write <code>fork()</code>, shared and file-backed <code>mmap</code>, page cache, swap, W^X with an opt-in for JITs</span></div></div>
-    <div class="spec"><div><span data-l="ru">Процессы</span><span data-l="en">Processes</span></div><div><span data-l="ru">потоки, futex с наследованием приоритета, сигналы POSIX, группы и сессии, PTY с настоящей дисциплиной линии, <code>/proc</code> для процессов</span><span data-l="en">threads, futexes with priority inheritance, POSIX signals, process groups and sessions, PTYs with a real line discipline, <code>/proc</code> per process</span></div></div>
-    <div class="spec"><div><span data-l="ru">Файлы и песочница</span><span data-l="en">Files and sandbox</span></div><div><span data-l="ru">ext2 с кэшем записи. Песочница как у браузеров: seccomp-bpf, capabilities, chroot и пространства имён, поэтому работает bubblewrap из Ubuntu</span><span data-l="en">ext2 with a write-back cache. Browser-style sandboxing: seccomp-bpf, capabilities, chroot and namespaces, so Ubuntu's bubblewrap runs</span></div></div>
-    <div class="spec"><div><span data-l="ru">Сеть</span><span data-l="en">Network</span></div><div><span data-l="ru">IPv4, TCP, UDP, DHCP, DNS, Unix-сокеты с передачей fd, <code>epoll</code>, <code>eventfd</code>, <code>timerfd</code>, <code>memfd</code></span><span data-l="en">IPv4, TCP, UDP, DHCP, DNS, Unix sockets with fd passing, <code>epoll</code>, <code>eventfd</code>, <code>timerfd</code>, <code>memfd</code></span></div></div>
-    <div class="spec"><div><span data-l="ru">Модули и init</span><span data-l="en">Modules and init</span></div><div><span data-l="ru">загружаемые модули (<code>insmod</code>, <code>rmmod</code>, <code>lsmod</code>); <code>wynrc</code> — init в стиле OpenRC с наблюдением за сервисами</span><span data-l="en">loadable modules (<code>insmod</code>, <code>rmmod</code>, <code>lsmod</code>); <code>wynrc</code> is an OpenRC-style init with supervision</span></div></div>
+    <div class="spec"><div>Chromium</div><div><span data-l="ru">запускается без изменений</span><span data-l="en">runs unmodified</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span><span class="tag"><span data-l="ru">ПК</span><span data-l="en">PC</span></span></span></div></div>
+    <div class="spec"><div>Firefox</div><div><span data-l="ru">запускается без изменений</span><span data-l="en">runs unmodified</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Свой браузер</span><span data-l="en">Our own browser</span></div><div><span data-l="ru">на WPE WebKit: вертикальные вкладки, HTTPS, видео на YouTube</span><span data-l="en">built on WPE WebKit: vertical tabs, HTTPS, YouTube video</span></div></div>
+    <div class="spec"><div><span data-l="ru">Свои программы</span><span data-l="en">Our own programs</span></div><div><span data-l="ru">терминал, файловый менеджер, музыкальный плеер</span><span data-l="en">a terminal, a file manager, a music player</span></div></div>
+    <div class="spec"><div><span data-l="ru">Программы из Ubuntu</span><span data-l="en">Programs from Ubuntu</span></div><div><span data-l="ru">на Qt и GTK: KCalc, VLC, GNOME Text Editor, Mousepad</span><span data-l="en">Qt and GTK ones: KCalc, VLC, GNOME Text Editor, Mousepad</span> <span class="tags"><span class="tag virt">QEMU</span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Разработка</span><span data-l="en">Development</span></div><div>Python 3.14, Node.js 22, npm, clang, make, CMake, git, curl, nano</div></div>
+    <div class="spec"><div><span data-l="ru">Командная строка</span><span data-l="en">Command line</span></div><div><span data-l="ru">fish 4.2 по умолчанию, dash как <code>/bin/sh</code>, GNU coreutils, текстовая консоль <code>wynvt</code></span><span data-l="en">fish 4.2 by default, dash as <code>/bin/sh</code>, GNU coreutils, the <code>wynvt</code> text console</span></div></div>
+    <div class="spec"><div><span data-l="ru">Звук</span><span data-l="en">Sound</span></div><div><span data-l="ru">PipeWire с WirePlumber на своём драйвере Intel HD Audio; GStreamer</span><span data-l="en">PipeWire with WirePlumber on our own Intel HD Audio driver; GStreamer</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span><span class="tag virt">QEMU</span></span></div></div>
+    <div class="spec"><div>Wine</div><div><span data-l="ru">ранняя стадия: Блокнот Windows и простые программы DirectX 11 через DXVK</span><span data-l="en">at an early stage: Windows Notepad and simple DirectX 11 programs through DXVK</span> <span class="tags"><span class="tag virt">QEMU</span></span></div></div>
+    <div class="spec"><div>leaf</div><div><span data-l="ru">ставит программы из архива Ubuntu одной командой, проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">installs programs from Ubuntu's archive with one command and checks signatures and checksums: <code>leaf install htop</code></span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span><span class="tag"><span data-l="ru">ПК</span><span data-l="en">PC</span></span></span></div></div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></h2>
+    <p class="lede reveal"><span data-l="ru">Написано с нуля. Это не Linux, но ядро понимает его системные вызовы.</span><span data-l="en">Written from scratch. It is not Linux, but it understands the Linux system calls.</span></p>
+    <div class="list reveal">
+    <div class="spec"><div><span data-l="ru">Процессор</span><span data-l="en">Processor</span></div><div><span data-l="ru">работает на всех ядрах процессора, планировщик EEVDF, приоритеты реального времени</span><span data-l="en">runs on every CPU core, EEVDF scheduler, real-time priorities</span></div></div>
+    <div class="spec"><div><span data-l="ru">Параллельность</span><span data-l="en">Parallelism</span></div><div><span data-l="ru">файлы, сигналы, сеть, звук и запуск процессов уже работают параллельно на разных ядрах. Остальное ядро переводится на это сейчас</span><span data-l="en">files, signals, networking, sound and process start already run in parallel on different cores. The rest of the kernel is being moved to this now</span></div></div>
+    <div class="spec"><div><span data-l="ru">Память</span><span data-l="en">Memory</span></div><div><span data-l="ru">виртуальные адресные пространства, подкачка, экономный <code>fork()</code> (copy-on-write), файловые <code>mmap</code>, W^X с исключением для JIT</span><span data-l="en">virtual address spaces, swap, copy-on-write <code>fork()</code>, file-backed <code>mmap</code>, W^X with an opt-in for JITs</span></div></div>
+    <div class="spec"><div><span data-l="ru">Процессы</span><span data-l="en">Processes</span></div><div><span data-l="ru">потоки, futex с наследованием приоритета, сигналы POSIX, группы и сессии, PTY, <code>/proc</code></span><span data-l="en">threads, futexes with priority inheritance, POSIX signals, process groups and sessions, PTYs, <code>/proc</code></span></div></div>
+    <div class="spec"><div><span data-l="ru">Песочницы</span><span data-l="en">Sandboxes</span></div><div><span data-l="ru">как у браузеров: seccomp, пространства имён, bubblewrap</span><span data-l="en">the kind browsers use: seccomp, namespaces, bubblewrap</span></div></div>
+    <div class="spec"><div><span data-l="ru">Ограничения</span><span data-l="en">Limits</span></div><div><span data-l="ru">как в Linux: пути до 4096 символов, файлы больше 4 ГБ, тысячи открытых файлов и соединений</span><span data-l="en">as in Linux: paths up to 4096 characters, files over 4 GB, thousands of open files and connections</span></div></div>
+    <div class="spec"><div><span data-l="ru">Сеть</span><span data-l="en">Network</span></div><div><span data-l="ru">IPv4, TCP, UDP, DHCP, DNS, Unix-сокеты с передачей fd, <code>epoll</code></span><span data-l="en">IPv4, TCP, UDP, DHCP, DNS, Unix sockets with fd passing, <code>epoll</code></span></div></div>
+    <div class="spec"><div><span data-l="ru">Модули</span><span data-l="en">Modules</span></div><div><span data-l="ru">загружаемые модули ядра: <code>insmod</code>, <code>rmmod</code>, <code>lsmod</code></span><span data-l="en">loadable kernel modules: <code>insmod</code>, <code>rmmod</code>, <code>lsmod</code></span></div></div>
+    <div class="spec"><div><span data-l="ru">Журнал</span><span data-l="en">Log</span></div><div><span data-l="ru">сохраняется на флешку, если система упала</span><span data-l="en">saved to the USB stick if the system crashes</span></div></div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2 class="reveal"><span data-l="ru">Система</span><span data-l="en">System</span></h2>
+    <div class="list reveal">
+    <div class="spec"><div><span data-l="ru">Загрузка</span><span data-l="en">Boot</span></div><div><span data-l="ru">UEFI через собственный загрузчик</span><span data-l="en">UEFI through our own bootloader</span></div></div>
+    <div class="spec"><div><span data-l="ru">Работа с флешки</span><span data-l="en">Running from a stick</span></div><div><span data-l="ru">система целиком работает из оперативной памяти, на диск ничего ставить не нужно</span><span data-l="en">the whole system runs from RAM; nothing has to be installed on the disk</span> <span class="tags"><span class="tag"><span data-l="ru">Ноутбук</span><span data-l="en">Laptop</span></span><span class="tag"><span data-l="ru">ПК</span><span data-l="en">PC</span></span></span></div></div>
+    <div class="spec"><div><span data-l="ru">Сохранение</span><span data-l="en">What is kept</span></div><div><span data-l="ru">файлы, аккаунты, сети Wi-Fi и поставленные программы сохраняются на флешке между загрузками</span><span data-l="en">files, accounts, Wi-Fi networks and installed programs stay on the stick between boots</span></div></div>
+    <div class="spec"><div>wynrc</div><div><span data-l="ru">своя система запуска: службы, параллельный запуск, перезапуск упавших</span><span data-l="en">our own init: services, parallel start, restart of the ones that crash</span></div></div>
+    <div class="spec"><div><span data-l="ru">Файловая система</span><span data-l="en">File system</span></div><div>ext2</div></div>
     </div>
   </section>
 </main>
@@ -108,6 +143,6 @@
     <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-<script src="site.js?v=13"></script>
+<script src="site.js?v=14"></script>
 </body>
 </html>

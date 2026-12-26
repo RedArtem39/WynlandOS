@@ -15,8 +15,8 @@
   if (t === 'light' || t === 'dark') d.dataset.theme = t;
 })();
 </script>
-<link rel="stylesheet" href="theme.css?v=13">
-<link rel="stylesheet" href="styles.css?v=13">
+<link rel="stylesheet" href="theme.css?v=14">
+<link rel="stylesheet" href="styles.css?v=14">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -48,13 +48,13 @@
     <div>
       <span class="chip rise"><span class="loader" aria-hidden="true"><i></i></span><span data-l="ru">x86_64 · написана с нуля</span><span data-l="en">x86_64 · written from scratch</span></span>
       <h1 class="display split"><span data-l="ru">Своё ядро. Программы Linux без изменений.</span><span data-l="en">Its own kernel. Linux programs, unmodified.</span></h1>
-      <p class="lead body-l rise"><span data-l="ru">Свой загрузчик UEFI, своё ядро Canopy, свой init и свой GPU-рабочий стол. Программы из Ubuntu и Debian запускаются без изменений, вместе с glibc.</span><span data-l="en">Its own UEFI bootloader, Canopy kernel, init and GPU desktop. Programs from Ubuntu and Debian run unmodified, glibc and all.</span></p>
+      <p class="lead body-l rise"><span data-l="ru">Свой загрузчик UEFI, своё ядро Canopy, своя система запуска и рабочий стол на видеокарте. Программы из Ubuntu и Debian запускаются без изменений, в том числе Chromium и Firefox.</span><span data-l="en">Its own UEFI bootloader, Canopy kernel, init and GPU desktop. Programs from Ubuntu and Debian run unmodified, Chromium and Firefox included.</span></p>
       <div class="btns rise">
         <a class="btn on-hero rip" href="https://github.com/RedArtem39/WynlandOS"><span class="ms" aria-hidden="true">code</span><span data-l="ru">Исходники на GitHub</span><span data-l="en">Source on GitHub</span></a>
         <a class="btn on-hero ghost rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a>
       </div>
     </div>
-    <div class="mascot" data-shape="cookie9 cookie12 cookie7 sunny" data-hover="circle" data-hover-host=".mascot" data-dwell="4200" data-spring="slow" data-press="1" title="WynlandOS"><picture><source media="(prefers-reduced-motion: reduce)" srcset="mascot.png?v=13"><img src="mascot.gif?v=12" alt="WynlandOS mascot: a pixel-art Pallas's cat in a blue scarf" width="64" height="64"></picture></div>
+    <div class="mascot" data-shape="cookie9 cookie12 cookie7 sunny" data-hover="circle" data-hover-host=".mascot" data-dwell="4200" data-spring="slow" data-press="1" title="WynlandOS"><picture><source media="(prefers-reduced-motion: reduce)" srcset="mascot.png?v=14"><img src="mascot.gif?v=12" alt="WynlandOS mascot: a pixel-art Pallas's cat in a blue scarf" width="64" height="64"></picture></div>
     <span class="deco a" data-shape="sunny" aria-hidden="true"></span>
     <span class="deco b" data-shape="clover4" aria-hidden="true"></span>
     <span class="deco c" data-shape="cookie12" aria-hidden="true"></span>
@@ -62,18 +62,20 @@
 
   <section class="sec">
     <h2 class="reveal"><span data-l="ru">Ядро Canopy, а не Linux</span><span data-l="en">The Canopy kernel, not Linux</span></h2>
-    <p class="lede reveal"><span data-l="ru">Ядро Canopy написано с нуля и понимает системные вызовы Linux x86_64, поэтому готовые программы из Ubuntu и Debian работают без пересборки. Автотесты запускают систему в QEMU, виртуальной машине, и проверяют программы. Загружается и на ноутбуке ASUS с USB-флешки.</span><span data-l="en">The Canopy kernel is written from scratch and understands the Linux x86_64 system calls, so prebuilt programs from Ubuntu and Debian run without rebuilding. Automatic tests run the system in QEMU, a virtual machine, and check the programs. It also boots on an ASUS laptop from a USB stick.</span></p>
+    <p class="lede reveal"><span data-l="ru">Ядро Canopy написано с нуля и понимает системные вызовы Linux x86_64, поэтому готовые программы из Ubuntu и Debian работают без пересборки. Система запускается с флешки на ноутбуке и на настольном ПК, ставить её на диск не нужно. Файлы, аккаунты и программы сохраняются на флешке.</span><span data-l="en">The Canopy kernel is written from scratch and understands the Linux x86_64 system calls, so prebuilt programs from Ubuntu and Debian run without rebuilding. The system starts from a USB stick on a laptop and on a desktop PC, with nothing to install on the disk. Files, accounts and programs are kept on the stick.</span></p>
     <div class="cards">
-      <article class="card c1 reveal" data-hover-host><span class="badge"><span data-shape="cookie9" data-hover="cookie12" data-hover-host=".card"></span><span class="ms" aria-hidden="true">deployed_code</span></span><h3>Canopy</h3><p><span data-l="ru">Ядро: SMP, планировщик EEVDF, адресные пространства процессов.</span><span data-l="en">Kernel: SMP, EEVDF scheduler, per-process address spaces.</span></p></article>
-      <article class="card c2 reveal"><span class="badge"><span data-shape="sunny" data-hover="verysunny" data-hover-host=".card"></span><span class="ms" aria-hidden="true">grid_view</span></span><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick. Как Hyprland, рисует только окна.</span><span data-l="en">Tiling Wayland compositor in Qt Quick. Like Hyprland, it draws only windows.</span></p></article>
+      <article class="card c1 reveal" data-hover-host><span class="badge"><span data-shape="cookie9" data-hover="cookie12" data-hover-host=".card"></span><span class="ms" aria-hidden="true">deployed_code</span></span><h3>Canopy</h3><p><span data-l="ru">Ядро: работает на всех ядрах процессора, планировщик EEVDF, песочницы для браузеров.</span><span data-l="en">Kernel: runs on every CPU core, EEVDF scheduler, sandboxes for browsers.</span></p></article>
+      <article class="card c2 reveal"><span class="badge"><span data-shape="sunny" data-hover="verysunny" data-hover-host=".card"></span><span class="ms" aria-hidden="true">grid_view</span></span><h3>Zerp 2.0</h3><p><span data-l="ru">Тайловый композитор Wayland на Qt Quick с бесконечным холстом. Понимает команды Hyprland.</span><span data-l="en">Tiling Wayland compositor in Qt Quick with an infinite canvas. Understands Hyprland's commands.</span></p></article>
       <article class="card c3 reveal"><span class="badge"><span data-shape="clover4" data-hover="cookie4" data-hover-host=".card"></span><span class="ms" aria-hidden="true">palette</span></span><h3><span data-l="ru">Оболочки</span><span data-l="en">Shells</span></h3><p><span data-l="ru">xvlet (Material 3 Expressive) и Caelestia, Linux-оболочка, портированная на WynlandOS.</span><span data-l="en">xvlet (Material 3 Expressive) and Caelestia, a Linux shell ported to WynlandOS.</span></p></article>
-      <article class="card c4 reveal"><span class="badge"><span data-shape="pentagon" data-hover="gem" data-hover-host=".card"></span><span class="ms" aria-hidden="true">package_2</span></span><h3>leaf</h3><p><span data-l="ru">Ставит пакеты из архива Ubuntu и проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">Installs packages from Ubuntu's archive and checks signatures and checksums: <code>leaf install htop</code></span></p></article>
+      <article class="card c4 reveal"><span class="badge"><span data-shape="pentagon" data-hover="gem" data-hover-host=".card"></span><span class="ms" aria-hidden="true">package_2</span></span><h3>leaf</h3><p><span data-l="ru">Ставит программы из архива Ubuntu и проверяет подписи и контрольные суммы: <code>leaf install htop</code></span><span data-l="en">Installs programs from Ubuntu's archive and checks signatures and checksums: <code>leaf install htop</code></span></p></article>
+      <article class="card c2 reveal"><span class="badge"><span data-shape="cookie7" data-hover="cookie9" data-hover-host=".card"></span><span class="ms" aria-hidden="true">language</span></span><h3><span data-l="ru">Браузеры</span><span data-l="en">Browsers</span></h3><p><span data-l="ru">Chromium и Firefox без изменений. И свой браузер на WebKit с видео на YouTube.</span><span data-l="en">Chromium and Firefox, unmodified. And our own WebKit browser that plays YouTube.</span></p></article>
+      <article class="card c1 reveal"><span class="badge"><span data-shape="cookie4" data-hover="clover4" data-hover-host=".card"></span><span class="ms" aria-hidden="true">wifi</span></span><h3><span data-l="ru">Железо</span><span data-l="en">Hardware</span></h3><p><span data-l="ru">Wi-Fi, звук, 3D на видеокарте Intel, батарея, крышка и клавиши Fn на ноутбуке.</span><span data-l="en">Wi-Fi, sound, 3D on Intel graphics, the battery, lid and Fn keys on the laptop.</span></p></article>
     </div>
   </section>
 
   <section class="sec">
     <h2 class="reveal"><span data-l="ru">Ноутбук ASUS VivoBook 15</span><span data-l="en">ASUS VivoBook 15</span></h2>
-    <p class="lede reveal"><span data-l="ru">Снимки с ноутбука Intel i3-1115G4. Интернет пока работает только через USB-модем телефона.</span><span data-l="en">Photos from an Intel i3-1115G4 laptop. For now the internet works only through a phone's USB modem.</span></p>
+    <p class="lede reveal"><span data-l="ru">Снимки с ноутбука Intel i3-1115G4. Интернет работает по встроенному Wi-Fi (Intel AX201, 2.4 и 5 ГГц) или через USB-модем телефона.</span><span data-l="en">Photos from an Intel i3-1115G4 laptop. The internet works over its built-in Wi-Fi (Intel AX201, 2.4 and 5 GHz) or a phone's USB modem.</span></p>
     <div class="carousel reveal" data-carousel tabindex="0" role="region" aria-roledescription="carousel" aria-label="Screenshots">
       <div class="track">
         <figure class="item"><div class="frame"><img src="shot2.jpg" alt="The xvlet shell on an ASUS VivoBook 15" width="1140" height="610" draggable="false"><figcaption><span data-l="ru">Оболочка xvlet на ASUS VivoBook 15 (фото с телефона)</span><span data-l="en">The xvlet shell on an ASUS VivoBook 15 (phone photo)</span></figcaption></div></figure>
@@ -91,8 +93,8 @@
 
   <section class="sec">
     <div class="links">
-      <a class="linkcard rip reveal" href="features.html"><div><h3><span data-l="ru">Возможности</span><span data-l="en">Features</span></h3><p><span data-l="ru">Рабочий стол, оболочки, учётные записи, браузер с видео, звук, инструменты и ядро.</span><span data-l="en">A desktop, shells, accounts, a browser that plays video, sound, tools and the kernel.</span></p></div><span class="go"><span data-shape="cookie9" data-hover="circle" data-hover-host=".linkcard" data-spring="fast"></span><span class="ms" aria-hidden="true">arrow_forward</span></span></a>
-      <a class="linkcard rip reveal" href="hardware.html"><div><h3><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></h3><p><span data-l="ru">Что работает в QEMU и на ноутбуке, как собрать образ и запустить тесты.</span><span data-l="en">What works in QEMU and on the laptop, how to build the image and run the tests.</span></p></div><span class="go"><span data-shape="sunny" data-hover="circle" data-hover-host=".linkcard" data-spring="fast"></span><span class="ms" aria-hidden="true">arrow_forward</span></span></a>
+      <a class="linkcard rip reveal" href="features.html"><div><h3><span data-l="ru">Возможности</span><span data-l="en">Features</span></h3><p><span data-l="ru">Рабочий стол, оболочки, аккаунты, программы и ядро: что есть и где проверено.</span><span data-l="en">The desktop, shells, accounts, programs and kernel: what there is and where it was checked.</span></p></div><span class="go"><span data-shape="cookie9" data-hover="circle" data-hover-host=".linkcard" data-spring="fast"></span><span class="ms" aria-hidden="true">arrow_forward</span></span></a>
+      <a class="linkcard rip reveal" href="hardware.html"><div><h3><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></h3><p><span data-l="ru">Что работает на ноутбуке, на ПК и в QEMU, чего пока нет и как собрать образ.</span><span data-l="en">What works on the laptop, on the PC and in QEMU, what is missing and how to build the image.</span></p></div><span class="go"><span data-shape="sunny" data-hover="circle" data-hover-host=".linkcard" data-spring="fast"></span><span class="ms" aria-hidden="true">arrow_forward</span></span></a>
     </div>
   </section>
 </main>
@@ -106,6 +108,6 @@
     <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-<script src="site.js?v=13"></script>
+<script src="site.js?v=14"></script>
 </body>
 </html>
