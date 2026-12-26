@@ -1962,6 +1962,442 @@ static long mem_kb(const char *key) {
     if (f) fclose(f);
     return v;
 }
+/* ---- the address space from many threads at once ---- */
+static volatile int g_ms_stop, g_ms_bad;
+static volatile unsigned long g_ms_n[8];
+static char *g_ms_hole;                 /* mapped and unmapped all the time */
+#define MS_HOLE (8 * 4096)
+
+static void *ms_anon(void *a) {         /* every page its own mark: a frame given away early shows */
+    long id = (long)a;
+    for (unsigned long k = 0; !g_ms_stop; k++) {
+        size_t len = 4096 * (1 + (k % 40));
+        unsigned long *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { g_ms_bad = 1; break; }
+        for (size_t i = 0; i < len / 8; i += 512) { if (m[i]) g_ms_bad = 2; m[i] = k * 1000003 + i + (unsigned long)id; }
+        if (mprotect(m, len, PROT_READ)) g_ms_bad = 3;
+        for (size_t i = 0; i < len / 8; i += 512) if (m[i] != k * 1000003 + i + (unsigned long)id) g_ms_bad = 4;
+        if (k & 1) {
+            if (mprotect(m, len, PROT_READ | PROT_WRITE) || madvise(m, len, MADV_DONTNEED)) g_ms_bad = 5;
+            for (size_t i = 0; i < len / 8; i += 512) if (m[i]) g_ms_bad = 6;
+        }
+        if (munmap(m, len)) g_ms_bad = 7;
+        __sync_fetch_and_add(&g_ms_n[0], 1);
+    }
+    return NULL;
+}
+
+static void *ms_file(void *a) {         /* a file's pages, private and shared, against read() */
+    const char *path = a;
+    static char want[2][65536];
+    static volatile int slots;
+    char *w = want[__sync_fetch_and_add(&slots, 1) & 1];
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, w, 65536);
+    if (n < 4096) { if (fd >= 0) close(fd); g_ms_bad = 10; return NULL; }
+    for (unsigned long k = 0; !g_ms_stop; k++) {
+        char *m = mmap(NULL, (size_t)n, PROT_READ | ((k & 1) ? 0 : PROT_WRITE), (k & 1) ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) { g_ms_bad = 11; break; }
+        if (memcmp(m, w, (size_t)n)) g_ms_bad = 12;
+        if (!(k & 1)) { m[k % (unsigned long)n] ^= 1; if (m[k % (unsigned long)n] == w[k % (unsigned long)n]) g_ms_bad = 13; }
+        munmap(m, (size_t)n);
+        __sync_fetch_and_add(&g_ms_n[1], 1);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *ms_memfd(void *a) {        /* one memfd: written through one view, read through another and read() */
+    (void)a;
+    for (unsigned long k = 0; !g_ms_stop; k++) {
+        int fd = (int)syscall(319, "ms", 1);
+        size_t len = 4096 * (2 + k % 16);
+        if (fd < 0 || ftruncate(fd, (off_t)len)) { g_ms_bad = 20; break; }
+        unsigned long *x = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        unsigned long *y = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0), v = 0;
+        if (x == MAP_FAILED || y == MAP_FAILED) { g_ms_bad = 21; break; }
+        for (size_t i = 0; i < len / 8; i += 512) x[i] = k + i + 1;
+        for (size_t i = 0; i < len / 8; i += 512) if (y[i] != k + i + 1) g_ms_bad = 22;
+        if (pread(fd, &v, 8, (off_t)len - 4096) != 8 || v != k + (len - 4096) / 8 + 1) g_ms_bad = 23;
+        unsigned long *z = ftruncate(fd, (off_t)len * 2) ? MAP_FAILED : mremap(x, len, len * 2, MREMAP_MAYMOVE);
+        if (z == MAP_FAILED) { g_ms_bad = 24; break; }
+        z[len / 8] = 77;
+        if (z[0] != k + 1 || pread(fd, &v, 8, (off_t)len) != 8 || v != 77) g_ms_bad = 25;
+        munmap(z, len * 2); munmap(y, len); close(fd);
+        __sync_fetch_and_add(&g_ms_n[2], 1);
+    }
+    return NULL;
+}
+
+static void *ms_hole(void *a) {         /* the buffer the calls below write to comes and goes */
+    (void)a;
+    while (!g_ms_stop) {
+        if (mmap(g_ms_hole, MS_HOLE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != g_ms_hole) g_ms_bad = 30;
+        for (volatile int i = 0; i < 300; i++) {}
+        munmap(g_ms_hole, MS_HOLE);
+        __sync_fetch_and_add(&g_ms_n[3], 1);
+    }
+    return NULL;
+}
+
+static void *ms_calls(void *a) {        /* EFAULT or done, whatever happens to the buffer */
+    (void)a;
+    int p[2], sv[2], dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY), bin = open("/bin", O_RDONLY | O_DIRECTORY);
+    int nul = open("/dev/null", O_RDWR);
+    char junk[8192];
+    memset(junk, 1, sizeof junk);
+    if (pipe(p) || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { g_ms_bad = 40; return NULL; }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(sv[0], F_SETFL, O_NONBLOCK);
+    char *h = g_ms_hole;
+    for (unsigned long k = 0; !g_ms_stop; k++) {
+        long r = 0;
+        switch (k % 16) {
+        case 0:  r = syscall(SYS_uname, h + 4000); break;
+        case 1:  r = syscall(SYS_fstat, 0, h + 4050); break;
+        case 2:  lseek(dir, 0, SEEK_SET); r = syscall(SYS_getdents64, dir, h, 8192); break;
+        case 3:  lseek(bin, 0, SEEK_SET); r = syscall(SYS_getdents64, bin, h, 16384); break;
+        case 4:  if (write(p[1], junk, 4096) < 0) break; r = syscall(SYS_read, p[0], h + 100, 8192); break;
+        case 5:  if (write(sv[1], junk, 4096) < 0) break; r = syscall(SYS_recvfrom, sv[0], h + 100, 8192, 0, NULL, NULL); break;
+        case 6:  r = syscall(SYS_prlimit64, 0, 7, NULL, h + 4090); break;
+        case 7:  r = syscall(SYS_sysinfo, h + 4060); break;
+        case 8:  r = syscall(SYS_write, nul, h, MS_HOLE); break;
+        case 9:  { int q = open("/dev/urandom", O_RDONLY); r = syscall(SYS_read, q, h + 10, 20000); close(q); break; }
+        case 10: { int q = open("/bin/sh", O_RDONLY); r = syscall(SYS_read, q, h + 10, 20000); close(q); break; }
+        case 11: r = syscall(SYS_poll, h + 4092, 2, 0); break;
+        case 12: r = syscall(SYS_mincore, h, MS_HOLE, h + 8000); break;
+        case 13: r = syscall(SYS_futex, junk, 5, 1, 1, h + 4096, (0 << 28) | (1 << 12)); break;     /* WAKE_OP */
+        case 14: { int q = open("/proc/self/maps", O_RDONLY); r = syscall(SYS_read, q, h, 16000); close(q); break; }
+        case 15: r = syscall(SYS_gettimeofday, h + 4090, NULL); break;
+        }
+        if (r < 0 && errno != EFAULT && errno != EAGAIN && errno != ENOMEM && errno != EMFILE) g_ms_bad = 100 + (int)(k % 16);
+        __sync_fetch_and_add(&g_ms_n[4], 1);
+    }
+    close(p[0]); close(p[1]); close(sv[0]); close(sv[1]); close(dir); close(bin); close(nul);
+    return NULL;
+}
+
+/* mmap, a touch, munmap, by n processes for 300 ms: how many in all */
+static unsigned long map_rate(int n) {
+    unsigned long *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < n; i++)
+        if (!fork()) {
+            long t0 = now_ms();
+            while (now_ms() - t0 < 300)
+                for (int k = 0; k < 20; k++) {
+                    char *m = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    m[0] = m[40000] = 1;
+                    munmap(m, 65536);
+                    c[i]++;
+                }
+            _exit(0);
+        }
+    unsigned long sum = 0;
+    for (int i = 0; i < n; i++) wait(NULL);
+    for (int i = 0; i < n; i++) sum += c[i];
+    munmap(c, 4096);
+    return sum;
+}
+
+static void test_memory_at_once(void) {
+    static const struct { void *(*f)(void *); void *a; } what[] = {
+        { ms_anon, (void *)1 }, { ms_anon, (void *)2 }, { ms_file, (void *)"/bin/sh" }, { ms_file, (void *)"/forktest.elf" },
+        { ms_memfd, NULL }, { ms_hole, NULL }, { ms_calls, NULL }, { ms_calls, NULL },
+    };
+    pthread_t th[8];
+    g_ms_hole = mmap(NULL, MS_HOLE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 8; i++) pthread_create(&th[i], NULL, what[i].f, what[i].a);
+    long t0 = now_ms();
+    int forks = 0;
+    while (now_ms() - t0 < 3000) {                 /* and all of it copied meanwhile */
+        pid_t p = fork();
+        if (!p) _exit(0);
+        int st = 0;
+        if (p > 0 && waitpid(p, &st, 0) == p && !st) forks++;
+        nap_ms(20);
+    }
+    g_ms_stop = 1;
+    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+    printf("[forktest]   memory at once: %lu anonymous, %lu file, %lu memfd, %lu holes, %lu calls, %d forks, bad %d\n",
+           g_ms_n[0], g_ms_n[1], g_ms_n[2], g_ms_n[3], g_ms_n[4], forks, g_ms_bad);
+    check(!g_ms_bad && g_ms_n[0] && g_ms_n[1] && g_ms_n[2] && g_ms_n[4] && forks > 0,
+          "memory mapped, protected, given back, read and copied by eight threads at once");
+
+    unsigned long one = map_rate(1), four = map_rate(4);
+    printf("[forktest]   mmap+munmap in 300 ms: 1 program %lu, 4 programs %lu\n", one, four);
+
+    char *m = mmap(NULL, 16 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char v[16] = { 0 };
+    int in = 0;
+    check(mlock(m + 100, 8 * 4096 - 100) == 0 && mincore(m, 16 * 4096, v) == 0, "mlock");
+    for (int i = 0; i < 16; i++) in += v[i] & 1;
+    check(in == 8, "mlock brings its pages in, and only them");
+    check(munlock(m, 8 * 4096) == 0 && munmap(m + 4 * 4096, 4096) == 0 && mlock(m, 8 * 4096) == -1 && errno == ENOMEM,
+          "munlock; mlock over a hole: ENOMEM");
+    munmap(m, 16 * 4096);
+    check(mlockall(0) == -1 && errno == EINVAL && mlockall(MCL_FUTURE) == 0 && munlockall() == 0, "mlockall, munlockall");
+}
+
+/* ---- processes made, ended, waited for and looked at from every side ---- */
+static int g_pr_stop, g_pr_bad, g_pr_made, g_pr_execs;
+static void pr_bad(const char *what) {
+    if (__atomic_add_fetch(&g_pr_bad, 1, __ATOMIC_RELAXED) <= 4) fprintf(stderr, "[forktest]   processes: %s (errno %d)\n", what, errno);
+}
+#define PR_ON (!__atomic_load_n(&g_pr_stop, __ATOMIC_RELAXED))
+static void *pr_forks(void *a) {
+    for (int k = (int)(intptr_t)a; PR_ON; k++) {
+        pid_t c = fork();
+        if (c == 0) _exit(k & 63);
+        int st = 0;
+        if (c < 0) pr_bad("fork");
+        else if (waitpid(c, &st, 0) != c) pr_bad("waitpid");
+        else if (!WIFEXITED(st) || WEXITSTATUS(st) != (k & 63)) pr_bad("exit status");
+        __atomic_add_fetch(&g_pr_made, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *pr_spawns(void *a) {           /* the program started finds no descriptor that was close-on-exec */
+    (void)a;
+    while (PR_ON) {
+        char *av[] = { "/forktest.elf", "--fds", NULL };
+        pid_t c;
+        int st = 0;
+        if (posix_spawn(&c, av[0], NULL, NULL, av, environ)) { pr_bad("posix_spawn"); continue; }
+        if (waitpid(c, &st, 0) != c) pr_bad("waitpid of a spawned one");
+        else if (st) pr_bad("a close-on-exec descriptor came along");
+        __atomic_add_fetch(&g_pr_execs, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *pr_fds(void *a) {
+    (void)a;
+    while (PR_ON) {
+        int p[2], s[2], n = open("/etc/passwd", O_RDONLY | O_CLOEXEC), e = eventfd(0, EFD_CLOEXEC), o = epoll_create1(EPOLL_CLOEXEC);
+        if (n < 0 || e < 0 || o < 0 || pipe2(p, O_CLOEXEC) || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s)) { pr_bad("descriptors"); break; }
+        int d = fcntl(n, F_DUPFD_CLOEXEC, 100);
+        close(d); close(n); close(e); close(o); close(p[0]); close(p[1]); close(s[0]); close(s[1]);
+    }
+    return NULL;
+}
+static void *pr_looks(void *a) {            /* what ps and top read, while the processes come and go */
+    (void)a;
+    static const char *const leaf[] = { "stat", "status", "cmdline", "statm" };
+    char p[300], b[4096];
+    for (int k = 0; PR_ON; k++) {
+        DIR *d = opendir("/proc");
+        int n = 0;
+        for (struct dirent *e; d && (e = readdir(d)); ) {
+            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+            n++;
+            snprintf(p, sizeof p, "/proc/%s/%s", e->d_name, leaf[k & 3]);
+            int fd = open(p, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) { if (read(fd, b, sizeof b) < 0) pr_bad("read of /proc"); close(fd); }
+            snprintf(p, sizeof p, "/proc/%s/fd", e->d_name);
+            DIR *f = opendir(p);
+            if (f) { while (readdir(f)) { } closedir(f); }
+        }
+        if (!d || n < 2) pr_bad("/proc without processes");
+        if (d) closedir(d);
+    }
+    return NULL;
+}
+static void *pr_threads(void *a) {
+    while (PR_ON) {
+        pthread_t t;
+        void *r = NULL;
+        if (pthread_create(&t, NULL, task_nothing, a)) { pr_bad("pthread_create"); continue; }
+        pthread_join(t, &r);
+        if (r != a) pr_bad("a thread's result");
+    }
+    return NULL;
+}
+static void *pr_makes(void *a) {            /* threads without end, for a process that is to be ended meanwhile */
+    for (;;) { pthread_t t; if (pthread_create(&t, NULL, task_nothing, a) == 0) pthread_detach(t); }
+    return NULL;
+}
+static void *pr_execs(void *a) {
+    char *av[] = { "/forktest.elf", "--alone", NULL };
+    usleep((useconds_t)(intptr_t)a);
+    execv(av[0], av);
+    _exit(99);
+}
+static int pr_alone(void) {                 /* the program an exec of one of many threads started */
+    int n = 0;
+    DIR *d = opendir("/proc/self/task");
+    for (struct dirent *e; d && (e = readdir(d)); ) if (e->d_name[0] != '.') n++;
+    usleep(2000);
+    return getpid() == (pid_t)syscall(SYS_gettid) && n == 1 ? 9 : 10;
+}
+/* the ends of a pipe closed at the same moment, a poll() on one closed under
+   it, an epoll set that loses other files while it waits */
+static void *th_poll_close(void *a) { usleep(300); close(((int *)a)[0]); close(((int *)a)[1]); return NULL; }
+static int g_cl_fd[2], g_cl_go, g_cl_done, g_cl_set, g_cl_ev;
+static void *cl_close(void *a) {
+    int k = (int)(intptr_t)a;
+    for (int n = 1; ; n++) {
+        while (__atomic_load_n(&g_cl_go, __ATOMIC_ACQUIRE) < n) if (!PR_ON) return NULL;
+        close(g_cl_fd[k]);
+        __atomic_add_fetch(&g_cl_done, 1, __ATOMIC_ACQ_REL);
+    }
+}
+static void *cl_poll(void *a) {
+    (void)a;
+    while (PR_ON) {
+        int p[2];
+        if (pipe(p)) { pr_bad("pipe"); break; }
+        pthread_t t;
+        struct pollfd pf = { p[0], POLLIN, 0 };
+        pthread_create(&t, NULL, th_poll_close, p);
+        poll(&pf, 1, 20);
+        pthread_join(t, NULL);
+    }
+    return NULL;
+}
+static void *cl_churn(void *a) {            /* files come to the set and are closed, by another thread than the waiter */
+    (void)a;
+    while (PR_ON) {
+        int e[6];
+        struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.u64 = 7 };
+        for (int i = 0; i < 6; i++) {
+            e[i] = eventfd(i & 1, EFD_CLOEXEC);
+            if (epoll_ctl(g_cl_set, EPOLL_CTL_ADD, e[i], &ev)) pr_bad("epoll add");
+        }
+        for (int i = 0; i < 6; i++) close(e[(i * 5 + 1) % 6]);
+    }
+    return NULL;
+}
+/* two threads close the two ends of one pipe at the same instant, over and
+   over, while others take and give back the memory a pipe leaves */
+static struct { int fd[2]; int turn[2]; } g_ends[2] __attribute__((aligned(64)));
+static int g_ends_n;
+static void *cl_ends(void *a) {
+    int g = (int)(intptr_t)a >> 1, me = (int)(intptr_t)a & 1;
+    for (int n = 1; PR_ON; n++) {
+        if (!me) {
+            while (__atomic_load_n(&g_ends[g].turn[1], __ATOMIC_ACQUIRE) != n - 1) if (!PR_ON) return NULL;
+            if (pipe(g_ends[g].fd)) { pr_bad("pipe"); return NULL; }
+            __atomic_store_n(&g_ends[g].turn[0], n, __ATOMIC_RELEASE);
+        } else while (__atomic_load_n(&g_ends[g].turn[0], __ATOMIC_ACQUIRE) != n) if (!PR_ON) return NULL;
+        close(g_ends[g].fd[me]);
+        if (me) { __atomic_store_n(&g_ends[g].turn[1], n, __ATOMIC_RELEASE); __atomic_add_fetch(&g_ends_n, 1, __ATOMIC_RELAXED); }
+    }
+    return NULL;
+}
+static void *cl_memory(void *a) {
+    int s[2];
+    static char big[40000];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, s)) return a;
+    while (PR_ON) {
+        for (int i = 0; i < 24; i++) (void)!write(s[0], big, i & 1 ? 40 : sizeof big);
+        while (read(s[1], (char[64]){0}, 64) > 0) { }
+    }
+    close(s[0]); close(s[1]);
+    return NULL;
+}
+static void test_ends_at_once(int ms) {
+    pthread_t th[6];
+    g_pr_stop = g_pr_bad = g_ends_n = 0;
+    memset(g_ends, 0, sizeof g_ends);
+    for (int i = 0; i < 6; i++) pthread_create(&th[i], NULL, i < 4 ? cl_ends : cl_memory, (void *)(intptr_t)i);
+    nap_ms(ms);
+    __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 6; i++) pthread_join(th[i], NULL);
+    printf("[forktest]   both ends of a pipe closed at once: %d times\n", g_ends_n);
+    check(!g_pr_bad && g_ends_n > 20, "both ends of a pipe closed at once");
+}
+static void test_closes_at_once(void) {
+    pthread_t th[5];
+    g_pr_stop = g_pr_bad = g_cl_go = g_cl_done = 0;
+    g_cl_set = epoll_create1(EPOLL_CLOEXEC);
+    g_cl_ev = eventfd(0, EFD_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLONESHOT, .data.u64 = 1 }, got[8];
+    epoll_ctl(g_cl_set, EPOLL_CTL_ADD, g_cl_ev, &ev);
+    for (int i = 0; i < 2; i++) pthread_create(&th[i], NULL, cl_close, (void *)(intptr_t)i);
+    pthread_create(&th[2], NULL, cl_poll, NULL);
+    pthread_create(&th[3], NULL, cl_churn, NULL);
+    int rounds = 0, lost = 0, told = 0;
+    for (long t0 = now_ms(); now_ms() - t0 < 2500 && lost < 3; rounds++) {
+        if (rounds & 1 ? socketpair(AF_UNIX, SOCK_STREAM, 0, g_cl_fd) : pipe(g_cl_fd)) { pr_bad("pipe"); break; }
+        __atomic_add_fetch(&g_cl_go, 1, __ATOMIC_ACQ_REL);
+        uint64_t v = 1;
+        if (write(g_cl_ev, &v, 8) != 8) pr_bad("eventfd");
+        bool mine = false;                  /* (the others' events in between) */
+        for (long t1 = now_ms(); !mine && now_ms() - t1 < 1000; )
+            for (int i = 0, n = epoll_wait(g_cl_set, got, 8, 100); i < n; i++) if (got[i].data.u64 == 1) mine = true;
+        if (mine) told++; else lost++;
+        if (read(g_cl_ev, &v, 8) != 8) pr_bad("eventfd read");
+        if (epoll_ctl(g_cl_set, EPOLL_CTL_MOD, g_cl_ev, &ev)) pr_bad("epoll mod");
+        while (__atomic_load_n(&g_cl_done, __ATOMIC_ACQUIRE) < 2 * (rounds + 1)) usleep(10);
+    }
+    __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    close(g_cl_set); close(g_cl_ev);
+    printf("[forktest]   closes at once: %d rounds, %d told, %d lost, %d wrong\n", rounds, told, lost, g_pr_bad);
+    check(!lost && !g_pr_bad && rounds > 50, "files closed under those who wait for them");
+}
+static double pr_rate(int progs, int ms) {
+    int *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0), sum = 0;
+    for (int i = 0; i < progs; i++)
+        if (!fork()) {
+            for (long t0 = now_ms(); now_ms() - t0 < ms; c[i]++) { pid_t x = fork(); if (!x) _exit(0); waitpid(x, NULL, 0); }
+            _exit(0);
+        }
+    for (int i = 0; i < progs; i++) wait(NULL);
+    for (int i = 0; i < progs; i++) sum += c[i];
+    munmap(c, 4096);
+    return sum * 1000.0 / ms;
+}
+static void test_processes_at_once(void) {
+    for (int i = 3; i < 1024; i++) if (fcntl(i, F_GETFD) >= 0) fcntl(i, F_SETFD, FD_CLOEXEC);
+    static void *(*const what[])(void *) = { pr_forks, pr_forks, pr_spawns, pr_spawns, pr_fds, pr_fds, pr_looks, pr_threads };
+    pthread_t th[8];
+    g_pr_stop = 0;
+    for (int i = 0; i < 8; i++) pthread_create(&th[i], NULL, what[i], (void *)(intptr_t)(i * 7));
+    nap_ms(2500);
+    __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+    printf("[forktest]   processes at once: %d forks, %d programs started, %d wrong\n", g_pr_made, g_pr_execs, g_pr_bad);
+    check(!g_pr_bad && g_pr_made > 20 && g_pr_execs > 5, "processes made, ended and looked at all at once");
+    int bad = 0;
+    for (int k = 0; k < 30; k++) {              /* ended while threads are being made: nobody is left over */
+        pid_t c = fork();
+        if (c == 0) {
+            for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, pr_makes, NULL);
+            usleep((useconds_t)(k * 300));
+            if (k & 1) _exit(3);
+            pause();
+        }
+        usleep((useconds_t)(1000 + k * 200));
+        if (!(k & 1)) kill(c, SIGKILL);
+        int st = -1;
+        long t0 = now_ms();
+        while (waitpid(c, &st, WNOHANG) == 0 && now_ms() - t0 < 5000) usleep(500);
+        if (k & 1 ? !WIFEXITED(st) || WEXITSTATUS(st) != 3 : !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) bad++;
+        if (kill(c, 0) == 0) bad++;
+    }
+    check(!bad, "a process ended while it makes threads ends whole");
+    bad = 0;
+    for (int k = 0; k < 16; k++) {              /* execve() from any thread: the others end, it is the first */
+        pid_t c = fork();
+        if (c == 0) {
+            int q[2];
+            if (pipe2(q, O_CLOEXEC)) _exit(98);
+            static struct spinner sp;
+            pthread_create(&th[0], NULL, spinner, &sp);
+            pthread_create(&th[1], NULL, th_read, &q[0]);
+            if (k & 2) pthread_create(&th[2], NULL, pr_makes, NULL);
+            pthread_create(&th[3], NULL, pr_execs, (void *)(intptr_t)(k * 100));
+            if (k & 4) pr_execs((void *)(intptr_t)(k * 100));
+            pause();
+        }
+        int st = wait_for(c, 8000);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 9) { bad++; fprintf(stderr, "[forktest]   exec from a thread, round %d: status %x\n", k, st); }
+    }
+    check(!bad, "execve() from a thread leaves it alone in the new program");
+    double one = pr_rate(1, 500), four = pr_rate(4, 500);
+    printf("[forktest]   fork+exit+wait: %.0f a second by one program, %.0f by four together\n", one, four);
+}
+
 static void test_out_of_memory(void) {
     long total = mem_kb("MemTotal:"), before = mem_kb("MemAvailable:");
     if (total <= 0 || total > 3 << 20) return;             /* small machines only: quick */
@@ -2003,6 +2439,18 @@ int main(int argc, char **argv)
         for (char **e = environ; *e; e++) vars++;
         printf("%d %lu %lu %s\n", argc, bytes, vars, argv[argc - 1]);
         return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--fds") == 0) {
+        for (int i = 3; i < 1024; i++) if (fcntl(i, F_GETFD) >= 0) { fprintf(stderr, "[forktest]   descriptor %d came along\n", i); return 1; }
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--alone") == 0) return pr_alone();
+    if (argc > 1 && strcmp(argv[1], "--ends") == 0) { test_ends_at_once(argc > 2 ? atoi(argv[2]) : 1500); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--closes") == 0) { for (int i = argc > 2 ? atoi(argv[2]) : 1; i > 0; i--) test_closes_at_once(); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--procs") == 0) { test_processes_at_once(); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--oom") == 0) {              /* after so many processes */
+        for (int i = argc > 2 ? atoi(argv[2]) : 0; i > 0; i--) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, NULL, 0); }
+        test_out_of_memory(); return g_fail;
     }
     if (argc > 1 && strcmp(argv[1], "--files") == 0) { test_files_at_once(); return 0; }
     if (argc > 1 && strcmp(argv[1], "--rates") == 0) { mn_rates(); mn_rates(); return 0; }
@@ -3331,6 +3779,10 @@ int main(int argc, char **argv)
     test_more_of_all();
     test_big_numbers();
     race_tests();
+    test_memory_at_once();
+    test_processes_at_once();
+    test_closes_at_once();
+    test_ends_at_once(1500);
     test_out_of_memory();
     mm_tests();
     task_tests();

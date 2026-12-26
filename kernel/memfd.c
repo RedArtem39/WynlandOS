@@ -60,6 +60,10 @@ typedef struct {
 } MemFd;
 
 static MemFd *g_memfd[MEMFD_SLOTS];
+/* the slots, the counts and what is in each. Whoever names a slot holds a
+   reference on it (an open fd, a mapping), so it stays; a page is given out
+   with a reference of its own, so a shrink beside a copy frees nothing. */
+static Spinlock g_memfd_lock = SPINLOCK_INIT("memfd");
 
 static MemFd *mslot(int idx) {
     if (idx < 0 || idx >= MEMFD_SLOTS) return NULL;
@@ -67,36 +71,47 @@ static MemFd *mslot(int idx) {
 }
 
 int memfd_new(const char *name) {
-    for (int i = 0; i < MEMFD_SLOTS; i++) {
+    MemFd *m = (MemFd *)kmalloc(sizeof(MemFd));
+    if (!m) return -ENOMEM;
+    memset(m, 0, sizeof(MemFd));
+    m->refs = 1;
+    m->seals = SEAL_SEAL;   /* no sealing unless memfd_create(MFD_ALLOW_SEALING) */
+    int k = 0;
+    if (name) while (name[k] && k < (int)sizeof(m->name) - 1) { m->name[k] = name[k]; k++; }
+    m->name[k] = '\0';
+    static int s_from;
+    uint64_t f = spin_lock_irqsave(&g_memfd_lock);
+    for (int n = 0; n < MEMFD_SLOTS; n++) {
+        int i = (s_from + n) % MEMFD_SLOTS;
         if (g_memfd[i]) continue;
-        MemFd *m = (MemFd *)kmalloc(sizeof(MemFd));
-        if (!m) return -ENOMEM;
-        memset(m, 0, sizeof(MemFd));
-        m->refs = 1;
-        m->seals = SEAL_SEAL;   /* no sealing unless memfd_create(MFD_ALLOW_SEALING) */
-        int k = 0;
-        if (name) while (name[k] && k < (int)sizeof(m->name) - 1) { m->name[k] = name[k]; k++; }
-        m->name[k] = '\0';
         g_memfd[i] = m;
+        s_from = i + 1;
+        spin_unlock_irqrestore(&g_memfd_lock, f);
         return i;
     }
+    spin_unlock_irqrestore(&g_memfd_lock, f);
+    kfree(m);
     return -ENFILE;
 }
 
 void memfd_ref(int idx) {
+    uint64_t f = spin_lock_irqsave(&g_memfd_lock);
     MemFd *m = mslot(idx);
     if (m) m->refs++;
+    spin_unlock_irqrestore(&g_memfd_lock, f);
 }
 
 void memfd_unref(int idx) {
+    uint64_t f = spin_lock_irqsave(&g_memfd_lock);
     MemFd *m = mslot(idx);
-    if (!m) return;
-    if (--m->refs > 0) return;
+    const bool last = m && --m->refs <= 0;
+    if (last) g_memfd[idx] = NULL;
+    spin_unlock_irqrestore(&g_memfd_lock, f);
+    if (!last) return;
     for (uint32_t i = 0; i < m->npages; i++)
         if (m->pages[i]) pmm_free_page((void *)(uintptr_t)m->pages[i]);
     if (m->pages) kfree(m->pages);
     kfree(m);
-    g_memfd[idx] = NULL;
 }
 
 /* Firefox maps another process's shared memory only when it can no longer
@@ -104,16 +119,17 @@ void memfd_unref(int idx) {
    PlatformHandle is not safe to map" without seals */
 void memfd_allow_sealing(int idx) {
     MemFd *m = mslot(idx);
-    if (m) m->seals &= ~(uint32_t)SEAL_SEAL;
+    if (m) __atomic_and_fetch(&m->seals, ~(uint32_t)SEAL_SEAL, __ATOMIC_ACQ_REL);
 }
 
 int64_t memfd_add_seals(int idx, uint32_t seals) {
-    MemFd *m = mslot(idx);
-    if (!m) return -EINVAL;
     if (seals & ~(uint32_t)(SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE)) return -EINVAL;
-    if (m->seals & SEAL_SEAL) return -EPERM;
-    m->seals |= seals;
-    return 0;
+    uint64_t f = spin_lock_irqsave(&g_memfd_lock);
+    MemFd *m = mslot(idx);
+    int64_t r = !m ? -EINVAL : (m->seals & SEAL_SEAL) ? -EPERM : 0;
+    if (!r) m->seals |= seals;
+    spin_unlock_irqrestore(&g_memfd_lock, f);
+    return r;
 }
 
 int64_t memfd_get_seals(int idx) {
@@ -126,8 +142,6 @@ bool memfd_writable(int idx) {
     MemFd *m = mslot(idx);
     return m && !(m->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE));
 }
-
-static Spinlock g_memfd_lock = SPINLOCK_INIT("memfd");   /* pages[] against a fault on another core */
 
 /* one line to the kernel log: what, how big (MB), whose */
 static void memfd_say(const char *what, uint64_t size) {
@@ -147,30 +161,40 @@ static void memfd_say(const char *what, uint64_t size) {
 int64_t memfd_truncate(int idx, uint64_t size) {
     MemFd *m = mslot(idx);
     if (!m) return -EINVAL;
-    if ((size < m->size && (m->seals & SEAL_SHRINK)) || (size > m->size && (m->seals & SEAL_GROW))) return -EPERM;
     uint64_t want = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (want > MEMFD_MAX_PAGES) return -EFBIG;
 
-    if (want > m->cap) {
-        uint32_t ncap = m->cap ? m->cap : 16;
-        while (ncap < want) ncap *= 2;
-        uint64_t *np = (uint64_t *)kmalloc((size_t)ncap * sizeof(uint64_t));
-        if (!np) return -ENOMEM;
-        uint64_t lf = spin_lock_irqsave(&g_memfd_lock);
-        for (uint32_t i = 0; i < m->npages; i++) np[i] = m->pages[i];
-        uint64_t *old = m->pages;
-        m->pages = np;
-        m->cap = ncap;
+    uint64_t *np = NULL, lf;
+    uint32_t ncap = 0;
+    for (;;) {                        /* room for the pages' addresses, made outside the lock */
+        lf = spin_lock_irqsave(&g_memfd_lock);
+        if ((size < m->size && (m->seals & SEAL_SHRINK)) || (size > m->size && (m->seals & SEAL_GROW))) {
+            spin_unlock_irqrestore(&g_memfd_lock, lf);
+            if (np) kfree(np);
+            return -EPERM;
+        }
+        if (want <= m->cap) break;
+        if (np && ncap > m->cap) {
+            for (uint32_t i = 0; i < m->npages; i++) np[i] = m->pages[i];
+            uint64_t *old = m->pages;
+            m->pages = np;
+            m->cap = ncap;
+            np = old;
+            break;
+        }
+        ncap = m->cap ? m->cap : 16;
         spin_unlock_irqrestore(&g_memfd_lock, lf);
-        if (old) kfree(old);
+        if (np) kfree(np);
+        while (ncap < want) ncap *= 2;
+        np = (uint64_t *)kmalloc((size_t)ncap * sizeof(uint64_t));
+        if (!np) return -ENOMEM;
     }
-    if (size >= (256ull << 20) && m->size < (256ull << 20)) memfd_say("memfd: a big one, ", size);
+    const bool big = size >= (256ull << 20) && m->size < (256ull << 20);
     /* as on Linux, no page is taken here: each one is, zeroed, when it is
        first written, read through a mapping or mapped (memfd_page_get) --
        the pages used to be taken (and zeroed) all at once, and a program
        that sized a memfd "for later" took all the RAM: the kernel had none
        left for page tables and died (laptop, 2026-11-15) */
-    uint64_t lf = spin_lock_irqsave(&g_memfd_lock);
     for (uint32_t i = m->npages; i < want; i++) m->pages[i] = 0;
     while (m->npages > want) {
         uint64_t ph = m->pages[--m->npages];
@@ -182,8 +206,10 @@ int64_t memfd_truncate(int idx, uint64_t size) {
         uint8_t *last = (uint8_t *)P2V(m->pages[m->npages - 1]);
         memset(last + size % PAGE_SIZE, 0, PAGE_SIZE - size % PAGE_SIZE);
     }
-    spin_unlock_irqrestore(&g_memfd_lock, lf);
     m->size = size;
+    spin_unlock_irqrestore(&g_memfd_lock, lf);
+    if (np) kfree(np);
+    if (big) memfd_say("memfd: a big one, ", size);
     return 0;
 }
 
@@ -192,20 +218,28 @@ uint64_t memfd_size(int idx) {
     return m ? m->size : 0;
 }
 
-/* the frame of page `page_index`, taken (zeroed) on its first use; 0 past
-   the end, or when there is no RAM to spare */
+/* the frame of page `page_index` as it is, with a reference for the caller;
+   0: not touched yet, or past the end */
+static uint64_t page_now(MemFd *m, uint64_t page_index) {
+    uint64_t f = spin_lock_irqsave(&g_memfd_lock);
+    uint64_t ph = page_index < m->npages ? m->pages[page_index] : 0;
+    if (ph) pmm_page_incref((void *)(uintptr_t)ph);
+    spin_unlock_irqrestore(&g_memfd_lock, f);
+    return ph;
+}
+
+/* the same, the frame taken (zeroed) on its first use; 0 past the end, or
+   when there is no RAM to spare. The reference is the caller's to drop. */
 uint64_t memfd_page_get(int idx, uint64_t page_index) {
     MemFd *m = mslot(idx);
-    if (!m || page_index >= m->npages) return 0;
-    uint64_t ph = m->pages[page_index];
-    if (ph) return ph;
+    if (!m) return 0;
+    uint64_t ph = page_now(m, page_index);
+    if (ph || page_index >= m->npages) return ph;
     void *p = pmm_alloc_user_page();
     if (!p) {
         extern bool mem_wait(void);           /* the file cache first, then a wait for the reclaim thread */
         do p = pmm_alloc_user_page(); while (!p && mem_wait());
         if (!p) { memfd_say("memfd: no RAM for a page of ", m->size); return 0; }
-        m = mslot(idx);                       /* (it may have slept) */
-        if (!m || page_index >= m->npages) { pmm_free_page(p); return 0; }
     }
     memset(P2V((uint64_t)(uintptr_t)p), 0, PAGE_SIZE);
     uint64_t lf = spin_lock_irqsave(&g_memfd_lock);
@@ -214,40 +248,29 @@ uint64_t memfd_page_get(int idx, uint64_t page_index) {
         p = NULL;
     }
     ph = page_index < m->npages ? m->pages[page_index] : 0;
+    if (ph) pmm_page_incref((void *)(uintptr_t)ph);
     spin_unlock_irqrestore(&g_memfd_lock, lf);
     if (p) pmm_free_page(p);              /* another core took it first, or it shrank */
     return ph;
 }
 
-uint64_t memfd_page_phys(int idx, uint64_t page_index) {
-    return memfd_page_get(idx, page_index);
-}
-
-bool memfd_find_phys(uint64_t phys, int *idx, uint64_t *page_index) {
-    for (int i = 0; i < MEMFD_SLOTS; i++) {
-        MemFd *m = g_memfd[i];
-        if (!m) continue;
-        for (uint32_t p = 0; p < m->npages; p++)
-            if (m->pages[p] && m->pages[p] == phys) { *idx = i; *page_index = p; return true; }
-    }
-    return false;
-}
-
 int64_t memfd_pread(int idx, uint64_t off, void *buf, uint64_t len) {
     MemFd *m = mslot(idx);
     if (!m) return -EINVAL;
-    if (off >= m->size) return 0;
-    if (len > m->size - off) len = m->size - off;
+    const uint64_t size = __atomic_load_n(&m->size, __ATOMIC_ACQUIRE);
+    if (off >= size) return 0;
+    if (len > size - off) len = size - off;
     uint64_t done = 0;
     while (done < len) {
         uint64_t pos = off + done;
         uint64_t in = pos % PAGE_SIZE;
         uint64_t take = PAGE_SIZE - in;
         if (take > len - done) take = len - done;
-        uint64_t ph = m->pages[pos / PAGE_SIZE];
+        uint64_t ph = page_now(m, pos / PAGE_SIZE);
         static const uint8_t zeros[PAGE_SIZE];                   /* not touched yet: zeros */
-        if (copy_out_any((uint8_t *)buf + done, ph ? (uint8_t *)P2V(ph) + in : zeros, take) != 0)
-            return done ? (int64_t)done : -14;                   /* -EFAULT */
+        int bad = copy_out_any((uint8_t *)buf + done, ph ? (uint8_t *)P2V(ph) + in : zeros, take);
+        if (ph) pmm_free_page((void *)(uintptr_t)ph);
+        if (bad) return done ? (int64_t)done : -14;              /* -EFAULT */
         done += take;
     }
     return (int64_t)done;
@@ -270,8 +293,9 @@ int64_t memfd_pwrite(int idx, uint64_t off, const void *buf, uint64_t len) {
         if (take > len - done) take = len - done;
         uint64_t ph = memfd_page_get(idx, pos / PAGE_SIZE);
         if (!ph) return done ? (int64_t)done : -ENOSPC;   /* no RAM for the page (Linux shmem: ENOSPC) */
-        if (copy_in_any((uint8_t *)P2V(ph) + in, (const uint8_t *)buf + done, take) != 0)
-            return done ? (int64_t)done : -14;             /* -EFAULT */
+        int bad = copy_in_any((uint8_t *)P2V(ph) + in, (const uint8_t *)buf + done, take);
+        pmm_free_page((void *)(uintptr_t)ph);
+        if (bad) return done ? (int64_t)done : -14;        /* -EFAULT */
         done += take;
     }
     return (int64_t)done;

@@ -585,9 +585,6 @@ bool elf_load(const char *path, uint64_t *out_entry, uint64_t *out_stack_top, Pa
     uint64_t entry_point = hdr.e_entry + load_offset;
 
     if (has_interp) {
-        serial_write_string("ELF: opening interp=[");
-        serial_write_string(interp_path);
-        serial_write_string("]\r\n");
         VfsFile *interp_f = vfs_open(interp_path);
         if (!interp_f) {
             serial_write_string("ELF Loader Error: Dynamic linker not found: ");

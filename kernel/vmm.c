@@ -57,20 +57,24 @@ void vmm_load_cr3(PageTable *pml4)
    end instead of an IPI round trip per page. The frames such a batch
    frees wait for it too (vmm_free_page_after_flush()): until the other
    cores have flushed, a stale translation could still write into them. */
-static uint32_t g_tlb_batch;
-static bool g_tlb_dirty, g_tlb_all;
-static PageTable *g_tlb_target;
+/* A batch is its core's: interrupts are off and nothing in one sleeps. */
 #define TLB_DEFER_MAX 256
-static void *g_tlb_defer[TLB_DEFER_MAX];
-static uint32_t g_tlb_defer_n;
+typedef struct {
+    uint32_t   depth, defer_n;
+    bool       dirty, all;
+    PageTable *target;
+    void      *defer[TLB_DEFER_MAX];
+} TlbBatch;
+static TlbBatch g_tlb[MAX_CPUS];
+static inline TlbBatch *tlb_mine(void) { return &g_tlb[this_cpu()->id]; }
 
-static void tlb_batch_flush(void)
+static void tlb_batch_flush(TlbBatch *b)
 {
-    if (g_tlb_dirty) tlb_shootdown(g_tlb_all ? NULL : g_tlb_target);
-    g_tlb_dirty = g_tlb_all = false;
-    g_tlb_target = NULL;
-    for (uint32_t i = 0; i < g_tlb_defer_n; i++) pmm_free_page(g_tlb_defer[i]);
-    g_tlb_defer_n = 0;
+    if (b->dirty) tlb_shootdown(b->all ? NULL : b->target);
+    b->dirty = b->all = false;
+    b->target = NULL;
+    for (uint32_t i = 0; i < b->defer_n; i++) pmm_free_page(b->defer[i]);
+    b->defer_n = 0;
 }
 
 static void tlb_remote(PageTable *pml4, uint64_t virt)
@@ -79,32 +83,33 @@ static void tlb_remote(PageTable *pml4, uint64_t virt)
     uint64_t i4 = PML4_INDEX(virt);
     bool shared = pml4 == g_kernel_pml4 ||
                   (g_kernel_pml4 && pml4->entries[i4] == g_kernel_pml4->entries[i4]);
-    /* (a batch is the big lock holder's: a fault resolved outside that lock
-       -- kernel/idt.c -- flushes at once, never into it) */
-    if (!g_tlb_batch || g_bkl_owner != (int32_t)this_cpu()->id) {
+    TlbBatch *b = tlb_mine();
+    if (!b->depth) {
         tlb_shootdown(shared ? NULL : pml4);
         return;
     }
-    if (shared || (g_tlb_dirty && g_tlb_target != pml4)) g_tlb_all = true;
-    g_tlb_target = pml4;
-    g_tlb_dirty = true;
+    if (shared || (b->dirty && b->target != pml4)) b->all = true;
+    b->target = pml4;
+    b->dirty = true;
 }
 
 void vmm_tlb_batch_begin(void)
 {
-    g_tlb_batch++;
+    tlb_mine()->depth++;
 }
 
 void vmm_tlb_batch_end(void)
 {
-    if (g_tlb_batch && --g_tlb_batch == 0) tlb_batch_flush();
+    TlbBatch *b = tlb_mine();
+    if (b->depth && --b->depth == 0) tlb_batch_flush(b);
 }
 
 void vmm_free_page_after_flush(void *frame)
 {
-    if (!g_tlb_batch || g_cpu_count <= 1 || g_bkl_owner != (int32_t)this_cpu()->id) { pmm_free_page(frame); return; }
-    if (g_tlb_defer_n == TLB_DEFER_MAX) tlb_batch_flush();
-    g_tlb_defer[g_tlb_defer_n++] = frame;
+    TlbBatch *b = tlb_mine();
+    if (!b->depth || g_cpu_count <= 1) { pmm_free_page(frame); return; }
+    if (b->defer_n == TLB_DEFER_MAX) tlb_batch_flush(b);
+    b->defer[b->defer_n++] = frame;
 }
 
 PageTable *vmm_new_process_pml4(void)
@@ -359,7 +364,7 @@ void vmm_destroy_process_pml4(PageTable *pml4)
     pmm_free_page((void *)V2P(pml4));
 }
 
-void vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
+bool vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
 {
     uint64_t rflags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags));
@@ -373,34 +378,12 @@ void vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
     uint64_t pd_idx   = PD_INDEX(virt);
     uint64_t pt_idx   = PT_INDEX(virt);
 
-    /* 1. Traverse PML4 -> PDPT */
-    PageTableEntry *pml4_entry = &pml4->entries[pml4_idx];
-    PageTable *pdpt = NULL;
-    if (!(*pml4_entry & PAGE_PRESENT)) {
-        pdpt = vmm_alloc_table();
-        *pml4_entry = V2P(pdpt) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pdpt = (PageTable *)P2V(*pml4_entry & PAGE_ADDR_MASK);
-    }
-
-    /* 2. Traverse PDPT -> PD */
-    PageTableEntry *pdpt_entry = &pdpt->entries[pdpt_idx];
-    PageTable *pd = NULL;
-    if (!(*pdpt_entry & PAGE_PRESENT)) {
-        pd = vmm_alloc_table();
-        *pdpt_entry = V2P(pd) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pd = (PageTable *)P2V(*pdpt_entry & PAGE_ADDR_MASK);
-    }
-
-    /* 3. Traverse PD -> PT */
-    PageTableEntry *pd_entry = &pd->entries[pd_idx];
-    PageTable *pt = NULL;
-    if (!(*pd_entry & PAGE_PRESENT)) {
-        pt = vmm_alloc_table();
-        *pd_entry = V2P(pt) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-    } else {
-        pt = (PageTable *)P2V(*pd_entry & PAGE_ADDR_MASK);
+    PageTable *pdpt = table_of(&pml4->entries[pml4_idx]);
+    PageTable *pd = pdpt ? table_of(&pdpt->entries[pdpt_idx]) : NULL;
+    PageTable *pt = pd ? table_of(&pd->entries[pd_idx]) : NULL;
+    if (!pt) {
+        if (rflags & 0x200) __asm__ volatile("sti\n\tnop" ::: "memory");
+        return false;
     }
 
     /* 4. Map the physical address in the Page Table */
@@ -426,6 +409,7 @@ void vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags)
     if (rflags & 0x200) {
         __asm__ volatile("sti\n\tnop" ::: "memory");
     }
+    return true;
 }
 
 void vmm_unmap_page(PageTable *pml4, uint64_t virt)
@@ -633,6 +617,7 @@ void vmm_set_pte_raw(PageTable *pml4, uint64_t virt, uint64_t entry)
     for (int level = 0; level < 3; level++) {
         if (!(*e & PAGE_PRESENT)) {
             PageTable *t = vmm_alloc_table();
+            if (!t) { if (rflags & 0x200) __asm__ volatile("sti\n\tnop" ::: "memory"); return; }
             *e = V2P(t) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
         }
         PageTable *t = (PageTable *)P2V(*e & PAGE_ADDR_MASK);

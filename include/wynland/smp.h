@@ -88,6 +88,9 @@ int  bkl_irq_enter(void);
    (its own lock guards what it touches): out of the lock for it, and back.
    bkl_drop() returns whether this core held it. */
 bool bkl_drop(void);
+/* the other way round, for a piece in the middle that needs it: true: taken
+   here (it was not held), the caller's to bkl_drop() after */
+bool bkl_take(void);
 void bkl_retake(bool had);
 /* the handler's way out after bkl_irq_enter() returned 1 */
 void bkl_irq_leave(void);

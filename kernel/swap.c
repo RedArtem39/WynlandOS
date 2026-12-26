@@ -102,12 +102,38 @@ void swap_free(uint32_t slot)
     spin_unlock_irqrestore(&g_slot_lock, f);
 }
 
+/* The swap's mutex, for a thread that holds an address space's lock: every
+   program short of memory waits here (or in mem_wait()) with its own memory
+   held, and with all of them so there was nothing to put out -- the watcher
+   ended an innocent. So it lends its memory while it waits: whoever has the
+   mutex treats it as its own. The lender goes on only with the mutex in
+   its hands, and looks everything up again. */
+void swap_lock_lending(void)
+{
+    Thread *t = sched_current();
+    if (!t || kmutex_held(&g_swap_mutex)) { kmutex_lock(&g_swap_mutex); return; }
+    __atomic_store_n(&t->mm_lent, true, __ATOMIC_RELEASE);
+    kmutex_lock(&g_swap_mutex);
+    __atomic_store_n(&t->mm_lent, false, __ATOMIC_RELEASE);
+}
+
+/* (the swap's mutex held) an address space to take from, or to count: ours
+   to change, *locked, or lent. false: somebody is changing it now */
+bool swap_borrow(KMutex *mm, bool *locked)
+{
+    *locked = kmutex_trylock(mm);
+    if (*locked) return true;
+    uint64_t f = spin_lock_irqsave(&mm->lock);
+    const Thread *o = mm->owner;
+    bool lent = o && __atomic_load_n(&o->mm_lent, __ATOMIC_ACQUIRE);
+    spin_unlock_irqrestore(&mm->lock, f);
+    return lent;
+}
+
 bool swap_in(Process *p, const VMA *v, uint64_t page)
 {
     if (!p || !p->pml4 || !v) return false;
-    /* the disk first (this may sleep), then the entry as it is now: the
-       big lock is held from here on, nothing changes it under us */
-    kmutex_lock(&g_swap_mutex);
+    swap_lock_lending();
     PageTableEntry *e = vmm_pte_ptr(p->pml4, page);
     if (!e || !pte_swapped(*e)) {
         kmutex_unlock(&g_swap_mutex);
@@ -233,7 +259,7 @@ static uint32_t reclaim_process(Process *p, uint32_t want)
                     if (pmm_page_refcount(frame) != 1) continue;     /* someone else's too */
                     uint64_t va = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
                     VMA *v = vma_find(p, va);
-                    if (!v || (v->flags & (VMA_SHARED | VMA_GUARD))) continue;
+                    if (!v || (v->flags & (VMA_SHARED | VMA_GUARD | VMA_LOCKED))) continue;
                     int64_t slot = slot_alloc();
                     if (slot < 0) return freed + batch_write();   /* full: what is in the batch still goes out */
                     uint64_t sw = swap_pte((uint32_t)slot);
@@ -256,23 +282,24 @@ static uint32_t reclaim_process(Process *p, uint32_t want)
 uint32_t swap_reclaim(uint32_t want)
 {
     if (!g_slots || !want || !g_free_slots) return 0;      /* (full: every page looked at for nothing) */
-    bkl_lock();                               /* the page tables (kept until the caller is done) */
-    kmutex_lock(&g_swap_mutex);
+    swap_lock_lending();
     static uint32_t s_turn;                   /* whose pages first: in turn */
     uint32_t freed = 0;
     /* two rounds: the first takes the accessed marks off what it passes */
     for (int round = 0; round < 2 && freed < want; round++) {
         uint32_t n = 0;
         for (Process *p = process_list_head(); p; p = p->next) n++;
-        for (uint32_t k = 0; k < n && freed < want; k++) {
-            uint32_t idx = (s_turn + k) % n, j = 0;
-            Process *p = process_list_head();
-            while (p && j < idx) { p = p->next; j++; }
-            if (!p || p->pid == 0 || !p->pml4 || p->exited || p->vfork_shared) continue;
+        /* once around the list (the ended ones stay in it: thousands) */
+        Process *p = process_list_head();
+        for (uint32_t j = n ? s_turn % n : 0; j && p; j--) p = p->next;
+        for (uint32_t k = 0; k < n && freed < want; k++, p = p->next) {
+            if (!p) p = process_list_head();
+            if (p->pid == 0 || !p->pml4 || p->exited || p->vfork_shared) continue;
             KMutex *mm = p->mm;
-            if (!kmutex_trylock(mm)) continue;    /* its memory is being changed: the next one (no waiting: this mutex is held) */
-            if (p->pml4 && !p->exited) freed += reclaim_process(p, want - freed);
-            kmutex_unlock(mm);
+            bool locked;
+            if (!swap_borrow(mm, &locked)) continue;    /* its memory is being changed: the next one (no waiting: this mutex is held) */
+            if (p->mm == mm && p->pml4 && !p->exited) freed += reclaim_process(p, want - freed);
+            if (locked) kmutex_unlock(mm);
         }
         s_turn++;
     }
@@ -294,6 +321,7 @@ static void swapd(void *arg)
 {
     (void)arg;
     g_swapd = sched_current();
+    bkl_drop();                              /* (a thread starts with it) */
     uint64_t last_log = 0;
     uint32_t nap = 100;
     for (;;) {
@@ -304,7 +332,9 @@ static void swapd(void *arg)
         nap = free_pages < g_high_pages ? 20 : 100;
         if (free_pages >= g_low_pages) continue;
         while (free_pages < g_high_pages && g_free_slots) {
-            uint32_t got = swap_reclaim((uint32_t)(g_high_pages - free_pages));
+            /* a piece at a time: programs wait for their pages meanwhile */
+            uint64_t want = g_high_pages - free_pages;
+            uint32_t got = swap_reclaim(want < 1024 ? (uint32_t)want : 1024);
             if (!got) break;
             free_pages = pmm_get_free_memory() / PAGE_SIZE;
         }

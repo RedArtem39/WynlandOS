@@ -231,7 +231,7 @@ static void print_reg(BootInfo *info, const char *name, uint64_t val)
     serial_write_string("\r\n");
 }
 
-static void exception_handler_main(InterruptRegisters *regs);
+static void exception_handler_main(InterruptRegisters *regs, bool tried);
 
 /* A fault the page tables allow by now: this core's TLB still had the
    page's old, narrower entry -- another core's thread of the process
@@ -261,14 +261,42 @@ static bool fault_is_stale(const InterruptRegisters *regs, uint64_t cr2)
     return true;
 }
 
-/* A page fault in the kernel on a user address, from code outside the big
-   kernel lock (a lock-free syscall's copy, kernel/usercopy.c): resolving
-   it changes page tables, which are the lock's -- taken for the handling,
-   given back after. A fault the handler cannot resolve on the copy
+/* What a page fault on a user address may mean besides an error: a lazy
+   page to bring in, a page shared by fork() to copy, an entry the TLB kept
+   too long. Under the address space's own lock, not the big one. */
+static bool fault_resolve(const InterruptRegisters *regs, uint64_t cr2, uint32_t access)
+{
+    Thread *t = sched_current();
+    if (!t || !t->proc || !t->proc->pml4) return false;
+    /* Demand paging: a not-present fault (err bit 0 clear) in a lazy region
+       gets its page now, and the instruction runs again. */
+    if (!(regs->err_code & 0x1)) return vma_fault_in(t->proc, cr2, access);
+    KMutex *mm = t->proc->mm;
+    PageTable *pml4 = vmm_get_current_pml4();
+    kmutex_lock(mm);
+    bool ok = false;
+    if ((regs->err_code & 0x2) && (vmm_get_page_flags(pml4, cr2) & PAGE_COW)) {
+        /* fork()'s deferred copy. It fails only for want of memory: room is
+           made (its own pages too: with its memory's lock held here the
+           swap's thread passes it by), or waited for. */
+        extern bool mem_wait(void);
+        extern uint32_t swap_reclaim(uint32_t want);
+        for (int tries = 0; !(ok = vmm_resolve_cow_page(pml4, cr2)); tries++)
+            if (!(tries < 1000 && swap_reclaim(256)) && !mem_wait()) break;
+        if (ok) t->mem_wait_ms = 0;
+    }
+    if (!ok) ok = fault_is_stale(regs, cr2);
+    kmutex_unlock(mm);
+    return ok;
+}
+
+static bool uaccess_fault_fixup(InterruptRegisters *regs);
+
+/* A fault the handler cannot resolve on the copy
    instruction of kernel/uaccess.asm returns -EFAULT from the copy. */
 void exception_handler(InterruptRegisters *regs)
 {
-    bool took = false;
+    bool took = false, tried = false;
     extern char uaccess_nofault_insn[], uaccess_nofault_fixup[], uaccess_cmpxchg_insn[];
     if (regs->int_no == 14 && (regs->cs & 3) != 3 &&
         (regs->rip == (uint64_t)(uintptr_t)uaccess_nofault_insn || regs->rip == (uint64_t)(uintptr_t)uaccess_cmpxchg_insn)) {
@@ -276,9 +304,8 @@ void exception_handler(InterruptRegisters *regs)
         return;
     }
     /* A fault on a user address, from user code or from a copy outside the
-       big lock: a fresh anonymous page or a copy on write is resolved under
-       the address space's own lock, without the big one (the entry stub
-       leaves that to here). Anything else goes the full way, under it. */
+       big lock, is resolved without it (the entry stub leaves that to here).
+       Only what is an error after all goes on under it. */
     if (regs->int_no == 14 && ((regs->cs & 3) == 3 || g_bkl_owner != (int32_t)this_cpu()->id)) {
         uint64_t cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -290,12 +317,15 @@ void exception_handler(InterruptRegisters *regs)
             kmutex_lock(mm);
             bool done = vma_fault_fast(t->proc, cr2, access, regs->err_code) || fault_is_stale(regs, cr2);
             kmutex_unlock(mm);
+            if (!done) done = fault_resolve(regs, cr2, access);
+            tried = true;
             if (done) {
                 t->proc->st_faults++;
                 t->proc->st_fault_tsc += __builtin_ia32_rdtsc() - t0;
                 return;
             }
         }
+        if (uaccess_fault_fixup(regs)) return;       /* a bad address: -EFAULT from the copy */
         if ((regs->cs & 3) == 3) bkl_lock();
         /* (a sleep on either lock let other faults on this core change it) */
         __asm__ volatile("mov %0, %%cr2" :: "r"(cr2) : "memory");
@@ -314,7 +344,7 @@ void exception_handler(InterruptRegisters *regs)
     /* the big lock's profile (kernel/smp.c): this hold is an exception's,
        not the thread's last syscall's */
     if ((regs->cs & 3) == 3) this_cpu()->prof_exc = true;
-    exception_handler_main(regs);
+    exception_handler_main(regs, tried);
     if (took) bkl_drop();
 }
 
@@ -329,68 +359,16 @@ static bool uaccess_fault_fixup(InterruptRegisters *regs)
     return true;
 }
 
-static void exception_handler_main(InterruptRegisters *regs)
+static void exception_handler_main(InterruptRegisters *regs, bool tried)
 {
-    /* Phase 22c: COW resolution. A write fault (err_code: PRESENT|WRITE
-       both set) to a leaf tagged PAGE_COW (see vmm_cow_clone_user_pages())
-       isn't a real crash -- it's fork()'s deferred copy actually happening.
-       Resolve it and return to re-execute the faulting instruction instead
-       of falling through to the fatal path below. Every other fault
-       (not-present, a genuine read-only violation, a guard page, kernel
-       mode) is unaffected and keeps today's behavior exactly. */
-    /* Kernel-mode writes count too (CR0.WP is on): a syscall storing into a
-       user buffer that is still COW-shared after fork() gets its private
-       copy here, exactly like the user's own write would. Only for the
-       user half of the address space. */
+    /* (kernel-mode writes count too -- CR0.WP is on: a system call storing
+       into a user buffer still shared after fork() gets its private copy) */
     uint64_t pf_cr2 = 0;
     if (regs->int_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(pf_cr2));
-
-    /* Demand paging: a not-present fault (err bit 0 clear) in a lazy
-       anonymous region gets its zeroed frame now, and the instruction
-       runs again. From user mode, or from the kernel touching the user
-       half on a process's behalf. Instruction fetch (bit 4) needs EXEC,
-       write (bit 1) needs WRITE. */
-    if (regs->int_no == 14 && !(regs->err_code & 0x1) &&
-        ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL)) {
-        Thread *ft = sched_current();
-        uint32_t access = VMA_PROT_READ;
-        if (regs->err_code & 0x2) access = VMA_PROT_WRITE;
-        if (regs->err_code & 0x10) access = VMA_PROT_EXEC;
-        if (ft && ft->proc) {
-            uint64_t t0 = __builtin_ia32_rdtsc();
-            bool ok = vma_fault_in(ft->proc, pf_cr2, access);
-            ft->proc->st_faults++;
-            ft->proc->st_fault_tsc += __builtin_ia32_rdtsc() - t0;
-            if (ok) return;
-        }
+    if (regs->int_no == 14 && !tried && ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL)) {
+        uint32_t access = (regs->err_code & 0x10) ? VMA_PROT_EXEC : (regs->err_code & 0x2) ? VMA_PROT_WRITE : VMA_PROT_READ;
+        if (fault_resolve(regs, pf_cr2, access)) return;
     }
-    if (regs->int_no == 14 && (regs->err_code & 0x3) == 0x3 &&
-        ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL)) {
-        uint64_t cr2 = pf_cr2;
-        PageTable *pml4 = vmm_get_current_pml4();
-        uint64_t flags = vmm_get_page_flags(pml4, cr2);
-
-        if (flags & PAGE_COW) {
-            /* vmm_resolve_cow_page() only returns false on OOM duplicating
-               a still-shared page; fall through to the fatal path below
-               rather than spin re-faulting forever in that case. */
-            KMutex *mm = sched_current() && sched_current()->proc ? sched_current()->proc->mm : NULL;
-            if (mm) kmutex_lock(mm);
-            extern bool mem_wait(void);
-            bool ok;
-            extern uint32_t swap_reclaim(uint32_t want);
-            /* (its own pages too: with its memory lock held here the swap's
-               thread passes it by) */
-            for (int tries = 0; !(ok = vmm_resolve_cow_page(pml4, cr2)); tries++)
-                if (!(tries < 1000 && swap_reclaim(256)) && !mem_wait()) break;
-            if (ok) sched_current()->mem_wait_ms = 0;
-            if (mm) kmutex_unlock(mm);
-            if (ok) return;
-        }
-    }
-
-    if (regs->int_no == 14 && ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL) &&
-        fault_is_stale(regs, pf_cr2)) return;
 
     if (uaccess_fault_fixup(regs)) return;   /* a lock-free copy: -EFAULT */
 
@@ -411,6 +389,9 @@ static void exception_handler_main(InterruptRegisters *regs)
         /* the process's handler for the signal this fault means */
         extern bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2);
         if (!sched_dying() && signal_deliver_fault(regs, pf_cr2)) return;
+        /* being ended (no memory was to be had for it any more): no crash to
+           tell of, it goes on its way out (kernel/signal.c) */
+        if (sched_dying() && regs->int_no == 14) { extern void signal_irq_exit(InterruptRegisters *r); signal_irq_exit(regs); }
     }
 
     /* Check if the exception happened in user mode (Ring 3) */

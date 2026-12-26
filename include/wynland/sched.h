@@ -110,6 +110,7 @@ typedef struct Thread {
     const void *lookup_mnt;
     int      lookup_err;         /* why the last path lookup failed (-errno), 0: it did not */
     bool     lookup_ro;
+    struct Process *raw_mm;   /* counted in its mm_raw (kernel/usercopy.c) */
     uint32_t in_syscall;      /* syscall_dispatcher() depth: >0 inside one (its own
                                  nested calls -- clone's fork -- are not filtered again) */
     char     comm[16];        /* prctl(PR_SET_NAME) */
@@ -159,9 +160,16 @@ typedef struct Thread {
        their numbers, and the wrappers those meant when the call began */
     uint64_t        mem_wait_ms;    /* since when it waits for RAM (kernel/vma.c, mem_wait()) */
     bool            mem_waiting;    /* asleep there now */
+    bool            mm_lent;        /* it holds an address space's lock and waits for memory:
+                                       whoever has the swap's mutex may take pages from it
+                                       (kernel/swap.c) */
     uint64_t        held_no[2];
     void    *held_file[2];           /* VfsFile * */
     uint8_t         held_n;
+    /* the fds this system call has made (fd_put()): their flags may not be
+       set yet, a fork() by another thread leaves them out */
+    uint8_t         fresh_n;
+    uint16_t        fresh_fd[2];
     /* clone() to the fork it runs: a vfork is wanted; the process made (its
        pid as the caller sees it can be another number) */
     bool            fork_share_mm;

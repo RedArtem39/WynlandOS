@@ -286,6 +286,16 @@ bool bkl_drop(void)
     return true;
 }
 
+bool bkl_take(void)
+{
+    uint64_t f;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(f));
+    const bool mine = g_bkl_owner == (int32_t)this_cpu()->id;
+    if (!mine) bkl_lock();
+    if (f & 0x200) __asm__ volatile("sti");
+    return !mine;
+}
+
 void bkl_retake(bool had)
 {
     if (had) bkl_lock();

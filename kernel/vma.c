@@ -20,7 +20,7 @@ extern uint64_t timer_get_ms(void);
 extern void *memcpy(void *dest, const void *src, size_t n);
 _Static_assert(sizeof(VfsFile) <= sizeof(((VmaFile *)0)->vf), "VmaFile.vf too small for a VfsFile");
 
-static void file_ref(VmaFile *f) { if (f) f->refs++; }
+static void file_ref(VmaFile *f) { if (f) __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED); }
 extern bool ext2_pin_inode(uint32_t inum);
 extern void ext2_unpin_inode(uint32_t inum);
 
@@ -34,7 +34,7 @@ static void file_release(VmaFile *f)
 
 static void file_unref(VmaFile *f)
 {
-    if (f && f->refs && --f->refs == 0) file_release(f);
+    if (f && __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) == 0) file_release(f);
 }
 
 VmaFile *vma_file_memfd(const void *f)
@@ -93,7 +93,7 @@ VMA *vma_insert(Process *proc, uint64_t start, uint64_t end, uint32_t prot, uint
     v->start = start;
     v->end = end;
     v->prot = prot;
-    v->flags = flags;
+    v->flags = flags | (proc->mlock_future ? VMA_LOCKED : 0);
     v->file = NULL;
     v->file_off = 0;
     v->file_len = 0;
@@ -117,7 +117,7 @@ VMA *vma_insert_file(Process *proc, uint64_t start, uint64_t end, uint32_t prot,
 void vma_clone_list(Process *to, Process *from)
 {
     for (VMA *pv = from->vma_list; pv; pv = pv->next) {
-        VMA *v = vma_insert(to, pv->start, pv->end, pv->prot, pv->flags);
+        VMA *v = vma_insert(to, pv->start, pv->end, pv->prot, pv->flags & ~(uint32_t)VMA_LOCKED);
         if (!v) return;
         v->file = pv->file;
         file_ref(pv->file);
@@ -147,7 +147,10 @@ extern int copy_from_user(void *kdst, const void *usrc, uint64_t len);
 
 bool vma_print_addr(Process *proc, uint64_t addr)
 {
-    VMA *v = proc ? vma_find(proc, addr) : NULL;
+    if (!proc) return false;
+    __attribute__((cleanup(kmutex_unlock_at))) KMutex *mm = proc->mm;
+    kmutex_lock(mm);
+    VMA *v = vma_find(proc, addr);
     if (!v || !(v->flags & VMA_FILE) || !v->file) return false;
     const VfsFile *vf = (const VfsFile *)(const void *)v->file->vf;
     char buf[24];
@@ -166,8 +169,11 @@ void vma_print_stack(Process *proc, uint64_t rsp)
     for (int k = 0; k < 2048 && shown < 20; k++) {
         uint64_t w;
         if (copy_from_user(&w, (const void *)(rsp + 8 * (uint64_t)k), 8) != 0) break;
+        kmutex_lock(proc->mm);
         VMA *v = vma_find(proc, w);
-        if (!v || !(v->prot & VMA_PROT_EXEC) || !(v->flags & VMA_FILE)) continue;
+        const bool code = v && (v->prot & VMA_PROT_EXEC) && (v->flags & VMA_FILE);
+        kmutex_unlock(proc->mm);
+        if (!code) continue;
         serial_write_string("  stack: ");
         vma_print_addr(proc, w);
         serial_write_string("\r\n");
@@ -259,9 +265,7 @@ typedef struct PCInode {
 static PCEntry *g_pcache[PCACHE_BUCKETS];
 static PCInode *g_pcinodes[PCACHE_INODES];
 static uint32_t g_pcache_pages;
-/* the lists above: a write() drops its file's pages outside the big lock.
-   (A frame found stays: finding and dropping both hold the filesystem's
-   mutex, giving unused ones back and mapping them the big lock.) */
+/* the lists above; a frame found comes with a reference of the finder's */
 static Spinlock g_pcache_lock = SPINLOCK_INIT("pcache");
 
 static unsigned pcache_bucket(uint32_t inum, uint32_t index)
@@ -282,7 +286,7 @@ static void *pcache_get(uint32_t inum, uint32_t index)
     void *frame = NULL;
     uint64_t f = spin_lock_irqsave(&g_pcache_lock);
     for (PCEntry *e = g_pcache[pcache_bucket(inum, index)]; e; e = e->next)
-        if (e->inum == inum && e->index == index) { frame = e->frame; break; }
+        if (e->inum == inum && e->index == index) { frame = e->frame; pmm_page_incref(frame); break; }
     spin_unlock_irqrestore(&g_pcache_lock, f);
     return frame;
 }
@@ -401,6 +405,10 @@ uint32_t pcache_unused_pages(void)
     return part_all ? (uint32_t)((uint64_t)g_pcache_pages * part_unused / part_all) : 0;
 }
 
+extern KMutex g_swap_mutex;               /* kernel/swap.c */
+extern void swap_lock_lending(void);
+extern bool swap_borrow(KMutex *mm, bool *locked);
+
 /* ---- when RAM runs out -----------------------------------------------------
    memd_thread() keeps some free: cached file pages nobody maps go first.
    With nothing left to give, the program that takes the most is ended
@@ -441,13 +449,13 @@ static bool oom_kill(void)
     for (Process *p = process_list_head(); p; p = p->next) {
         if (p->pid <= 2 || !p->pml4 || p->exited || p->vfork_shared || p->oom_score_adj <= -1000) continue;
         if (ends_with(p->exe_path, "/zerp2") || ends_with(p->exe_path, "/wynlogin") || ends_with(p->exe_path, "/init")) continue;
-        /* its memory held by a thread of its own that waits for a page (the
-           hungry one is just the one to look at): it sleeps, nothing changes */
-        bool got = kmutex_trylock(p->mm);
-        Thread *o = got ? NULL : (Thread *)__atomic_load_n(&p->mm->owner, __ATOMIC_ACQUIRE);
-        if (!got && !(o && o->mem_waiting)) { busy = true; continue; }
-        uint64_t n = p->pml4 && !p->exited ? own_pages(p->pml4) : 0;
-        if (got) kmutex_unlock(p->mm);
+        /* (its memory held by a thread of its own that waits for a page: the
+           hungry one is just the one to look at) */
+        KMutex *mm = p->mm;
+        bool got;
+        if (!swap_borrow(mm, &got)) { busy = true; continue; }
+        uint64_t n = p->mm == mm && p->pml4 && !p->exited ? own_pages(p->pml4) : 0;
+        if (got) kmutex_unlock(mm);
         int64_t score = (int64_t)(n * 1000 / (total ? total : 1)) + p->oom_score_adj;
         if (ends_with(p->exe_path, "/quickshell") || ends_with(p->exe_path, "/qs")) score -= 300;   /* the desktop itself */
         if (n < 2048 || (best && score <= best_score)) continue;     /* under 8 MB: nothing to win */
@@ -493,12 +501,15 @@ bool mem_wait(void)
     if (!t->mem_wait_ms || now - t->mem_wait_ms > 25000) t->mem_wait_ms = now;
     if (now - t->mem_wait_ms > 15000) return false;
     if (now - t->mem_wait_ms > 3000) g_oom_want = true;
-    bkl_lock();
     uint32_t before = g_pcache_pages;
     pcache_shrink(1024);
     if (g_pcache_pages == before) {
         t->mem_waiting = true;
+        __atomic_store_n(&t->mm_lent, true, __ATOMIC_RELEASE);
         sched_sleep_ms(5);
+        kmutex_lock(&g_swap_mutex);           /* (whoever took it for lent is done) */
+        __atomic_store_n(&t->mm_lent, false, __ATOMIC_RELEASE);
+        kmutex_unlock(&g_swap_mutex);
         t->mem_waiting = false;
     }
     return true;
@@ -507,6 +518,7 @@ bool mem_wait(void)
 void memd_thread(void *arg)
 {
     (void)arg;
+    bkl_drop();                           /* (a thread starts with it) */
     uint32_t dry = 0;                     /* looks in a row with no memory and nothing to give */
     for (;;) {
         uint64_t low = mem_low(), free = pmm_get_free_memory();
@@ -532,7 +544,7 @@ void memd_thread(void *arg)
         if ((dry >= (swap_enabled() ? 50u : 5u) || g_oom_want) && timer_get_ms() - g_oom_ms > 1500) {
             dry = 0;
             g_oom_want = false;
-            if (free < low) oom_kill();       /* (may want another look: g_oom_want) */
+            if (free < low) { kmutex_lock(&g_swap_mutex); bkl_lock(); oom_kill(); bkl_drop(); kmutex_unlock(&g_swap_mutex); }       /* (may want another look: g_oom_want) */
         }
     }
 }
@@ -567,7 +579,8 @@ static uint64_t cached_pte_flags(const VMA *v)
 }
 
 /* a cached page into the process: shared, read-only (copy on write when
-   writable); a frame with too many sharers is copied instead */
+   writable); a frame with too many sharers is copied instead. The finder's
+   reference on it becomes the mapping's. */
 static void map_cached(Process *proc, VMA *v, uint64_t page, void *frame)
 {
     if (pmm_page_refcount(frame) >= 60000) {
@@ -575,10 +588,10 @@ static void map_cached(Process *proc, VMA *v, uint64_t page, void *frame)
         if (own) {
             memcpy(P2V((uint64_t)(uintptr_t)own), P2V((uint64_t)(uintptr_t)frame), PAGE_SIZE);
             vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)own, pte_flags_for(v));
+            pmm_free_page(frame);
             return;
         }
     }
-    pmm_page_incref(frame);
     vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, cached_pte_flags(v));
 }
 
@@ -615,19 +628,13 @@ static ShEntry **sh_slot(uint32_t inum, uint32_t index)
 
 extern int64_t ext2_inode_size(uint32_t inum);
 
-static uint64_t irq_off(void)
-{
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    return rflags;
-}
-static void irq_restore(uint64_t rflags) { if (rflags & 0x200) __asm__ volatile("sti" ::: "memory"); }
+static Spinlock g_sh_lock = SPINLOCK_INIT("shared pages");   /* the table; only the flusher takes entries out */
 
 /* the shared frame of a page with a new reference on it, or NULL; atomic
    against the flusher, which frees entries nothing maps */
 static void *sh_get(uint32_t inum, uint32_t index, bool writable)
 {
-    uint64_t f = irq_off();
+    uint64_t f = spin_lock_irqsave(&g_sh_lock);
     ShEntry *e = *sh_slot(inum, index);
     void *frame = NULL;
     if (e) {
@@ -635,16 +642,16 @@ static void *sh_get(uint32_t inum, uint32_t index, bool writable)
         if (writable) e->writable = true;
         frame = e->frame;
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&g_sh_lock, f);
     return frame;
 }
 
 /* the frame's bytes to the file (up to the file's current end: a page
    past it is not written, the file does not grow). Disk I/O. */
-static void sh_writeback(ShEntry *e)
+static void sh_writeback(uint32_t inum, uint32_t index, void *frame, VmaFile *file)
 {
-    int64_t size = ext2_inode_size(e->inum);
-    uint64_t off = (uint64_t)e->index * PAGE_SIZE;
+    int64_t size = ext2_inode_size(inum);
+    uint64_t off = (uint64_t)index * PAGE_SIZE;
     if (size < 0 || off >= (uint64_t)size) return;
     uint64_t n = (uint64_t)size - off;
     if (n > PAGE_SIZE) n = PAGE_SIZE;
@@ -652,9 +659,9 @@ static void sh_writeback(ShEntry *e)
        written only if the descriptor was open for writing (mmap() and
        mprotect() let no other mapping write) */
     VfsFile w;
-    memcpy(&w, e->file->vf, sizeof w);
+    memcpy(&w, file->vf, sizeof w);
     if (!(w.flags & VFS_O_WRITE)) return;
-    if (vfs_seek(&w, (int64_t)off, 0) >= 0) vfs_write(&w, P2V((uint64_t)(uintptr_t)e->frame), (uint32_t)n);
+    if (vfs_seek(&w, (int64_t)off, 0) >= 0) vfs_write(&w, P2V((uint64_t)(uintptr_t)frame), (uint32_t)n);
 }
 
 /* a shared page into the process: the one frame, created from the file
@@ -681,7 +688,7 @@ static bool fault_in_shared(Process *proc, VMA *v, uint64_t page)
         e->file = v->file;
         e->writable = writable;
         e->next = NULL;
-        uint64_t f = irq_off();        /* the read may have slept: someone else's may be there now */
+        uint64_t f = spin_lock_irqsave(&g_sh_lock);   /* (someone else's may be there by now) */
         ShEntry **slot = sh_slot(inum, index);
         if (*slot) {
             frame = (*slot)->frame;
@@ -694,7 +701,7 @@ static bool fault_in_shared(Process *proc, VMA *v, uint64_t page)
             frame = fresh;
             e = NULL;
         }
-        irq_restore(f);
+        spin_unlock_irqrestore(&g_sh_lock, f);
         if (e) { pmm_free_page(fresh); kfree(e); }
     }
     vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame,
@@ -710,16 +717,16 @@ void shmap_flush_unmapped(void)
             if (pmm_page_refcount(e->frame) > 1) { pp = &e->next; continue; }   /* still mapped */
             if (e->writable) {
                 e->writable = false;
-                sh_writeback(e);       /* may sleep: then look again */
+                sh_writeback(e->inum, e->index, e->frame, e->file);       /* may sleep: then look again */
                 if (pmm_page_refcount(e->frame) > 1 || e->writable) { pp = &g_shmap[b]; continue; }
             }
-            uint64_t rflags = irq_off();
+            uint64_t rflags = spin_lock_irqsave(&g_sh_lock);
             /* unlink exactly e (the bucket may have changed while writing) */
             ShEntry **q = &g_shmap[b];
             while (*q && *q != e) q = &(*q)->next;
             bool gone = *q == e && pmm_page_refcount(e->frame) <= 1 && !e->writable;
             if (gone) *q = e->next;
-            irq_restore(rflags);
+            spin_unlock_irqrestore(&g_sh_lock, rflags);
             if (gone) {
                 pmm_free_page(e->frame);
                 file_unref(e->file);
@@ -732,14 +739,42 @@ void shmap_flush_unmapped(void)
 
 void shmap_sync_range(Process *proc, uint64_t start, uint64_t end)
 {
-    for (VMA *v = proc->vma_list; v; v = v->next) {
-        if (!(v->flags & VMA_SHARED) || !v->file || v->end <= start || v->start >= end) continue;
-        uint32_t inum = ((VfsFile *)v->file->vf)->node.first_cluster;
-        uint64_t a = v->start > start ? v->start : start;
-        uint64_t z = v->end < end ? v->end : end;
-        for (uint64_t page = a & ~(uint64_t)(PAGE_SIZE - 1); page < z; page += PAGE_SIZE) {
-            ShEntry *e = *sh_slot(inum, (uint32_t)((v->file_off + (page - v->start)) / PAGE_SIZE));
-            if (e && e->writable) sh_writeback(e);
+    /* sixteen pages at a time, each with references of ours: the process's
+       memory is not held while the disk works */
+    enum { N = 16 };
+    struct { uint32_t inum, index; void *frame; VmaFile *file; } w[N];
+    uint64_t page = start & ~(uint64_t)(PAGE_SIZE - 1);
+    KMutex *mm = proc->mm;
+    while (page < end) {
+        uint32_t n = 0;
+        kmutex_lock(mm);
+        while (page < end && n < N) {
+            /* the mapping this page is in, or the next one above it */
+            VMA *v = NULL;
+            for (VMA *c = proc->vma_list; c; c = c->next)
+                if ((c->flags & VMA_SHARED) && c->file && c->end > page && c->start < end && (!v || c->start < v->start)) v = c;
+            if (!v) { page = end; break; }
+            if (page < v->start) page = v->start;
+            const uint32_t inum = ((VfsFile *)v->file->vf)->node.first_cluster;
+            const uint64_t z = v->end < end ? v->end : end;
+            for (; page < z && n < N; page += PAGE_SIZE) {
+                uint32_t index = (uint32_t)((v->file_off + (page - v->start)) / PAGE_SIZE);
+                uint64_t f = spin_lock_irqsave(&g_sh_lock);
+                ShEntry *e = *sh_slot(inum, index);
+                if (e && e->writable) {
+                    pmm_page_incref(e->frame);
+                    file_ref(e->file);
+                    w[n].inum = inum; w[n].index = index; w[n].frame = e->frame; w[n].file = e->file;
+                    n++;
+                }
+                spin_unlock_irqrestore(&g_sh_lock, f);
+            }
+        }
+        kmutex_unlock(mm);
+        for (uint32_t i = 0; i < n; i++) {
+            sh_writeback(w[i].inum, w[i].index, w[i].frame, w[i].file);
+            pmm_free_page(w[i].frame);
+            file_unref(w[i].file);
         }
     }
 }
@@ -760,8 +795,9 @@ static bool fault_in_file_held(Process *proc, VMA *v, uint64_t page)
     if (!(v->file_off & (PAGE_SIZE - 1))) {
         void *sf = sh_get(inum, (uint32_t)((v->file_off + in_vma0) / PAGE_SIZE), false);
         if (sf) {
-            vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)sf, cached_pte_flags(v));
-            return true;
+            if (vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)sf, cached_pte_flags(v))) return true;
+            pmm_free_page(sf);
+            return false;
         }
     }
     if (cacheable) {
@@ -824,8 +860,9 @@ static bool fault_in_file_held(Process *proc, VMA *v, uint64_t page)
 
     if (single) {
         for (uint64_t i = (uint64_t)got; i < PAGE_SIZE; i++) buf[i] = 0;
-        vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)single, pte_flags_for(v));
-        return true;
+        if (vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)single, pte_flags_for(v))) return true;
+        pmm_free_page(single);
+        return false;
     }
 
     for (uint32_t i = 0; i < npages; i++) {
@@ -849,11 +886,11 @@ static bool fault_in_file_held(Process *proc, VMA *v, uint64_t page)
         if (cache_it) {
             pcache_put(inum, index, frame);
             if (pmm_page_refcount(frame) > 1) {      /* cached: share it */
-                vmm_map_page(proc->pml4, page + off, (uint64_t)(uintptr_t)frame, cached_pte_flags(v));
+                if (!vmm_map_page(proc->pml4, page + off, (uint64_t)(uintptr_t)frame, cached_pte_flags(v))) { pmm_free_page(frame); return i > 0; }
                 continue;
             }
         }
-        vmm_map_page(proc->pml4, page + off, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
+        if (!vmm_map_page(proc->pml4, page + off, (uint64_t)(uintptr_t)frame, pte_flags_for(v))) { pmm_free_page(frame); return i > 0; }
     }
     return true;
 }
@@ -874,7 +911,6 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
 /* A page in swap, and making room when RAM is out, need the swap's mutex --
    and taking it may sleep: it is taken first, and everything looked up
    again after (the loop). The process's own memory lock is held throughout. */
-extern KMutex g_swap_mutex;               /* kernel/swap.c */
 bool mem_wait(void);
 
 static bool fault_in(Process *proc, uint64_t addr, uint32_t access);
@@ -895,8 +931,9 @@ bool vma_fault_fast(Process *proc, uint64_t addr, uint32_t access, uint64_t err)
     void *frame = pmm_alloc_user_page();                 /* (making room when RAM is out: the full way) */
     if (!frame) return false;
     memset(P2V((uint64_t)(uintptr_t)frame), 0, PAGE_SIZE);
-    vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
-    return true;
+    if (vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v))) return true;
+    pmm_free_page(frame);
+    return false;
 }
 
 bool vma_fault_in(Process *proc, uint64_t addr, uint32_t access)
@@ -944,14 +981,14 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
                 why = 6;
                 break;
             }
-            pmm_page_incref((void *)(uintptr_t)phys);
-            vmm_map_page(proc->pml4, page, phys, pte_flags_for(v) | PAGE_SHARED_MAP | PAGE_SHARED_REF);
-            ok = true;
+            /* (its reference: the mapping's) */
+            ok = vmm_map_page(proc->pml4, page, phys, pte_flags_for(v) | PAGE_SHARED_MAP | PAGE_SHARED_REF);
+            if (!ok) { pmm_free_page((void *)(uintptr_t)phys); why = 6; }
             break;
         }
         bool is_file = !swapped && (v->flags & VMA_FILE) && v->file;
         if (swapped && !locked && !kmutex_held(&g_swap_mutex)) {
-            kmutex_lock(&g_swap_mutex);
+            swap_lock_lending();
             locked = true;
             continue;                          /* everything again */
         }
@@ -964,7 +1001,7 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
                too slow), then all of it again */
             why = 6;
             if (swap_enabled()) {
-                if (!locked && !kmutex_held(&g_swap_mutex)) { kmutex_lock(&g_swap_mutex); locked = true; }
+                if (!locked && !kmutex_held(&g_swap_mutex)) { swap_lock_lending(); locked = true; }
                 if (swap_reclaim(256)) continue;
             }
             /* nothing to put out (or the swap is full): a moment for
@@ -974,9 +1011,12 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
             if (!mem_wait()) break;            /* out of memory: the access faults for real */
             continue;
         }
-        vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
-        ok = true;
-        break;
+        ok = vmm_map_page(proc->pml4, page, (uint64_t)(uintptr_t)frame, pte_flags_for(v));
+        if (ok) break;
+        pmm_free_page(frame);                  /* (no memory for a page table) */
+        why = 6;
+        if (locked) { kmutex_unlock(&g_swap_mutex); locked = false; }
+        if (!mem_wait()) break;
     }
     if (locked) kmutex_unlock(&g_swap_mutex);
     if (ok) { Thread *ct = sched_current(); if (ct) ct->mem_wait_ms = 0; }     /* (the next wait is another one) */
@@ -1080,6 +1120,19 @@ bool vma_protect_range(Process *proc, uint64_t start, uint64_t end, uint32_t new
        merged away is never used again from `changed` */
     if (nchanged == 1) vma_merge_around(proc, changed[0]);
     return covered == (end - start);
+}
+
+bool vma_lock_range(Process *proc, uint64_t start, uint64_t end, bool on)
+{
+    vma_split_at(proc, start);
+    vma_split_at(proc, end);
+    uint64_t covered = 0;
+    for (VMA *v = proc->vma_list; v; v = v->next) {
+        if (v->start < start || v->end > end || v->start >= v->end) continue;
+        v->flags = on ? v->flags | VMA_LOCKED : v->flags & ~(uint32_t)VMA_LOCKED;
+        covered += v->end - v->start;
+    }
+    return covered == end - start;
 }
 
 void vma_unmap_range(Process *proc, uint64_t start, uint64_t end)

@@ -90,6 +90,7 @@ typedef struct {
        marks it `closed`: the last of them closes it. */
     uint32_t users;
     bool     closed;
+    bool     epolled;                /* in some epoll set (kernel/syscall.c epoll_forget()) */
 } VfsFile;
 
 /* File statistics */

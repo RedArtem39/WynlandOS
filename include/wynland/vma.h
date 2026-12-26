@@ -27,6 +27,8 @@
                            memfd (kernel/memfd.c), a page's one frame comes from it on
                            the first touch (memfd_page_get), as on Linux */
 
+#define VMA_LOCKED 0x80 /* mlock(): never to the swap (not inherited by fork()) */
+
 /* A file behind lazy mappings: a private copy of the open file (the fd
    may be closed right after mmap()), shared by the VMAs split from one
    mapping and by fork() copies. */
@@ -115,6 +117,9 @@ bool vma_fault_fast(struct Process *proc, uint64_t addr, uint32_t access, uint64
    applies the change to whatever portions ARE covered. Does not touch
    page tables -- caller applies the actual PTE flag change. */
 bool vma_protect_range(struct Process *proc, uint64_t start, uint64_t end, uint32_t new_prot);
+
+/* mlock() / munlock() of a range: false when part of it is not mapped */
+bool vma_lock_range(struct Process *proc, uint64_t start, uint64_t end, bool on);
 
 /* Remove VMA coverage of [start,end), splitting/trimming/deleting nodes as
    needed. Used by real munmap() and by mmap(MAP_FIXED)'s "replace whatever

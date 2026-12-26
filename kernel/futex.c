@@ -221,7 +221,6 @@ static void futex_key(uint64_t uaddr, bool priv, uint64_t *kp, uint64_t *ka) {
     *ka = uaddr;
     Thread *t = sched_current();
     if (priv || !t || !t->proc || !t->proc->pml4) return;
-    bkl_lock();   /* the page tables are the big lock's (held until the syscall ends) */
     uint64_t pte = vmm_get_pte(t->proc->pml4, uaddr & ~0xFFFULL);
     if (!(pte & PAGE_PRESENT)) {                 /* not touched yet: fault it in */
         uint32_t probe;                          /* a bad address just stays unkeyed */
@@ -486,29 +485,41 @@ int64_t futex_syscall(uint64_t uaddr, uint32_t op_raw, uint32_t val,
         if (oparg & 0x800) oparg |= (int32_t)0xFFFFF000;   /* sign-extend 12 bits */
         if (cmparg & 0x800) cmparg |= (int32_t)0xFFFFF000;
         if (opc & 8) { opc &= 7; oparg = (int32_t)(1u << (oparg & 31)); } /* FUTEX_OP_OPARG_SHIFT */
-        /* (user_prepare_write() takes the big lock: the page stays mapped
-           and writable while it is held) */
-        if ((uaddr2 & 3) || !user_prepare_write(uaddr2, 4)) return -14; /* -EFAULT */
+        if ((uaddr2 & 3) || uaddr2 >= 0x0000800000000000ULL - 4) return -14; /* -EFAULT */
         if (opc > 4) return -38;
         uint64_t key2, kaddr2;
         futex_key(uaddr2, priv, &key2, &kaddr2);
 
-        uint64_t rflags = spin_lock_irqsave(&g_futex_lock);
         /* A real atomic update (lock cmpxchg): the process's threads on
            other cores change this word with atomics of their own at the
            same time -- a plain load and store lost their update (a
            semaphore post, a condvar sequence), and a waiter slept on. */
-        int32_t *a2p = (int32_t *)uaddr2;
-        int32_t old = __atomic_load_n(a2p, __ATOMIC_RELAXED), nv;
-        do {
-            switch (opc) {
-            case 0:  nv = oparg; break;           /* SET */
-            case 1:  nv = old + oparg; break;     /* ADD */
-            case 2:  nv = old | oparg; break;     /* OR */
-            case 3:  nv = old & ~oparg; break;    /* ANDN */
-            default: nv = old ^ oparg; break;     /* XOR */
+        uint64_t rflags;
+        int32_t old;
+        for (;;) {
+            uint32_t cur;
+            rflags = spin_lock_irqsave(&g_futex_lock);
+            if (word_nofault(uaddr2, &cur) != 0) {
+                spin_unlock_irqrestore(&g_futex_lock, rflags);
+                if (uaccess_touch_write32((uint32_t *)uaddr2) != 0) return -14;
+                continue;
             }
-        } while (!__atomic_compare_exchange_n(a2p, &old, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+            int done;
+            do {
+                old = (int32_t)cur;
+                int32_t nv;
+                switch (opc) {
+                case 0:  nv = oparg; break;           /* SET */
+                case 1:  nv = old + oparg; break;     /* ADD */
+                case 2:  nv = old | oparg; break;     /* OR */
+                case 3:  nv = old & ~oparg; break;    /* ANDN */
+                default: nv = old ^ oparg; break;     /* XOR */
+                }
+                done = cas_locked(uaddr2, (uint32_t)old, (uint32_t)nv, &cur, rflags);
+            } while (done == 0);
+            if (done == 1) break;
+            if (done != -1) return done;
+        }
         bool cond;
         switch (cmp) {
         case 0: cond = old == cmparg; break;

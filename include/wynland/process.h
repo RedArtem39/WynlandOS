@@ -68,6 +68,11 @@ typedef struct Process {
        parent's wait, nor a file's read() into user memory. */
     KMutex    *mm;
     KMutex     mm_own;
+    /* threads in system calls that checked user memory and now use it as it
+       is (user_prepare_write(), kernel/usercopy.c): what unmaps waits for
+       the big lock, theirs, while there are any */
+    uint32_t   mm_raw;
+    bool       mlock_future;     /* mlockall(MCL_FUTURE) */
     /* The open files, MAX_OPEN_FILES of each: one block of 66 KB, freed when
        the process is torn down -- the struct itself stays (process_files_free();
        after it they are tables with nothing in them, for whoever still looks). */
@@ -126,6 +131,8 @@ typedef struct Process {
     int        wait_status;  /* Linux wait status once exited: code<<8, or the
                                 terminating signal number */
     bool       exit_marked;  /* process_mark_exited() is on it: the first call wins */
+    bool       doomed;       /* SIGKILL to all of it: a thread that starts yet dies too (tasks_lock()) */
+    struct Thread *exec_by;  /* this one is ending the others, for execve() (tasks_lock()) */
     bool       reaped;       /* already collected by wait4()/waitid() */
     bool       orphan;       /* its parent ended first: nobody will wait for it */
     uint64_t   pgid;         /* process group */
@@ -219,6 +226,12 @@ Process  *process_list_head(void);
 bool      process_exe_busy(uint32_t inum);
 /* SIGKILL to p's threads but `but` (tasks_lock() held) */
 void      process_kill_threads(Process *p, struct Thread *but);
+/* execve(): the calling thread left alone in its process, its first thread
+   from now on. false: it is being killed itself */
+bool      process_exec_alone(Process *p);
+/* p's memory locked, whichever lock that is by then (a vfork child's changes
+   at its exec): what to kmutex_unlock() */
+KMutex   *process_mm_lock(Process *p);
 /* is gid p's effective group or one of its supplementary ones? */
 bool      process_in_group(const Process *p, uint32_t gid);
 Process  *process_create(PageTable *pml4);

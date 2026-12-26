@@ -66,10 +66,44 @@ void process_files_free(Process *p)
 {
     VfsFile **block = p->fd_table;
     if (block == g_no_files) return;
+    uint64_t f = fdtab_lock();               /* (somebody may be looking: /proc/PID/fd) */
     p->fd_table = g_no_files;
     p->fd_flags = p->fd_oflags = g_no_flags;
+    fdtab_unlock(f);
     signal_detach(p, g_no_acts);
     kfree(block);
+}
+
+KMutex *process_mm_lock(Process *p)
+{
+    for (;;) {
+        KMutex *mm = __atomic_load_n(&p->mm, __ATOMIC_ACQUIRE);
+        kmutex_lock(mm);
+        if (__atomic_load_n(&p->mm, __ATOMIC_ACQUIRE) == mm) return mm;
+        kmutex_unlock(mm);
+    }
+}
+
+bool process_exec_alone(Process *p)
+{
+    Thread *me = sched_current();
+    uint64_t f = tasks_lock();
+    bool ok = !p->exec_by;                   /* (two at once: the first one's) */
+    if (ok) p->exec_by = me;
+    tasks_unlock(f);
+    if (!ok) return false;
+    for (;;) {
+        bool others = false;
+        f = tasks_lock();
+        for (Thread *t = p->threads; t && !others; t = t->proc_next) others = t != me && t->state != THREAD_STATE_TERMINATED;
+        /* (each round: one of them may have been making another) */
+        if (others) process_kill_threads(p, me);
+        else { p->main_thread = me; me->id = p->pid; p->exec_by = NULL; }
+        tasks_unlock(f);
+        if (!others) return true;
+        if (sched_dying()) return false;         /* (exec_by stays: the process ends) */
+        sched_sleep_ms(1);
+    }
 }
 
 Process *process_create(PageTable *pml4) {
@@ -138,20 +172,16 @@ void process_mark_exited(Process *p, int wait_status) {
     p->exit_marked = true;
     tasks_unlock(f);
     if (!first) return;
-    p->wait_status = wait_status;
     sandbox_on_exit(p);   /* a pid namespace's init: the rest of it dies too */
-    __atomic_store_n(&p->exited, true, __ATOMIC_RELEASE);
-
-    /* a vfork parent sleeping until we exec or die */
-    if (p->vfork_shared || !p->vfork_released) {
-        p->vfork_released = true;
-        waitqueue_wake_all(&p->vfork_wq);
-    }
 
     /* Orphans. Its children that ended already are collected (nobody else
        may wait for them), the living ones pass to init and are collected as
        they end: a zombie whose parent is gone stayed in /proc for good. */
     f = tasks_lock();
+    /* over, and whether anybody is to wait for it: in one step, or a wait4()
+       took a child that was to leave nothing behind */
+    p->wait_status = wait_status;
+    __atomic_store_n(&p->exited, true, __ATOMIC_RELEASE);
     for (Process *q = process_list_head(); q; q = q->next) {
         if (q->ppid != p->pid || q == p || q->reaped) continue;
         q->orphan = true;
@@ -169,6 +199,12 @@ void process_mark_exited(Process *p, int wait_status) {
     if (p->orphan || (parent && parent->exited) || nowait)
         __atomic_store_n(&p->reaped, true, __ATOMIC_RELEASE);
     tasks_unlock(f);
+
+    /* a vfork parent sleeping until we exec or die */
+    if (p->vfork_shared || !p->vfork_released) {
+        p->vfork_released = true;
+        waitqueue_wake_all(&p->vfork_wq);
+    }
 
     if (parent && !parent->exited) {
         waitqueue_wake_all(&parent->child_wq);

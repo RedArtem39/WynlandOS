@@ -219,6 +219,7 @@ static void tell_signalfd(void)
    for it for ever. */
 static void kill_all(Process *p, Thread *but)
 {
+    if (!but) p->doomed = true;              /* (a thread being made just now: thread_start()) */
     for (Thread *t = p->threads; t; t = t->proc_next) {
         if (t == but || t->state == THREAD_STATE_TERMINATED) continue;
         t->sig_own.set |= KILL_BIT;
@@ -468,8 +469,7 @@ static void restore_suspend_mask(Thread *t) {
     }
 }
 
-/* Kill a whole process with `sig` (its wait status says so); in the big
-   lock (a process's end is still its business). The current thread, if it
+/* Kill a whole process with `sig` (its wait status says so). The current thread, if it
    belongs to it, is marked TERMINATED: the caller schedules away
    afterwards. The others get SIGKILL and are woken, as by exit_group(). */
 void signal_kill_process(Process *p, int sig) {
@@ -484,8 +484,12 @@ void signal_kill_process(Process *p, int sig) {
 /* the calling thread's process ends here */
 static __attribute__((noreturn)) void die(int sig)
 {
-    bkl_lock();
-    signal_kill_process(sched_current()->proc, sig);
+    /* ended for another thread's execve(): alone, the process goes on */
+    Thread *me = sched_current();
+    const Thread *by = __atomic_load_n(&me->proc->exec_by, __ATOMIC_ACQUIRE);
+    extern void thread_exit(void);
+    if (sig == 9 && by && by != me && !me->proc->doomed) thread_exit();
+    signal_kill_process(me->proc, sig);
     sched_schedule();
     while (1) __asm__ volatile("cli; hlt");
 }
@@ -620,9 +624,9 @@ static int next_signal(Thread *t, SigAct *act, SigInfoK *info, uint64_t *back)
 /* fatal by default: the whole process ends */
 static __attribute__((noreturn)) void die_of(Thread *t, int sig, uint64_t rip, uint64_t rsp)
 {
-    if (sig == 9) die(9);            /* on purpose: nothing to tell, and every thread comes here */
-    bkl_lock();
-    signal_kill_process(t->proc, sig);
+    if (sig == 9 || __atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE)) die(sig);   /* on purpose: nothing to tell, and every thread comes here */
+    /* told first: the look at its memory may sleep, and a thread that is
+       over never wakes */
     char m[] = "[signal] fatal sig=00, terminating process, rip=0x0000000000000000\r\n";
     m[19] = (char)('0' + sig / 10);
     m[20] = (char)('0' + sig % 10);
@@ -636,8 +640,7 @@ static __attribute__((noreturn)) void die_of(Thread *t, int sig, uint64_t rip, u
     if (!vma_print_addr(t->proc, rip)) serial_write_string("?");
     serial_write_string("\r\n");
     vma_print_stack(t->proc, rsp);
-    sched_schedule();
-    while (1) __asm__ volatile("cli; hlt");
+    die(sig);
 }
 
 /* its process is over (another thread's exit_group(), a fatal signal), or
@@ -646,7 +649,6 @@ static void end_if_over(Thread *t)
 {
     if (t->state != THREAD_STATE_TERMINATED && !__atomic_load_n(&t->proc->exited, __ATOMIC_ACQUIRE)) return;
     extern void thread_exit(void);
-    bkl_lock();
     thread_exit();
 }
 
@@ -749,7 +751,9 @@ bool signal_deliver_fault(InterruptRegisters *r, uint64_t cr2) {
                    (a page not brought in yet is "not present" to the CPU
                    all the same); SEGV_MAPERR: nothing mapped */
                 sig = 11;
+                kmutex_lock(t->proc->mm);
                 code = ((r->err_code & 1) || vma_find(t->proc, cr2)) ? 2 : 1;
+                kmutex_unlock(t->proc->mm);
             }
             addr = cr2;
             break;

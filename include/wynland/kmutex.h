@@ -34,6 +34,8 @@ typedef struct KMutex {
 
 void kmutex_lock(KMutex *m);
 void kmutex_unlock(KMutex *m);
+/* __attribute__((cleanup(kmutex_unlock_at))) KMutex *x: let go at the scope's end */
+static inline void kmutex_unlock_at(KMutex **m) { kmutex_unlock(*m); }
 bool kmutex_held(const KMutex *m);   /* by the current thread */
 bool kmutex_trylock(KMutex *m);      /* taken (or ours already) now, or false: never sleeps */
 void kmutex_init(KMutex *m, const char *name);

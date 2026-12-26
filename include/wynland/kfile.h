@@ -42,6 +42,11 @@ bool     netlink_readable(int i);
 int64_t  netlink_send(int i, const uint8_t *data, uint32_t len);
 int64_t  netlink_recv(int i, uint8_t *out, uint32_t len, int flags, uint32_t *full);
 
+/* the fd tables' lock, a process's own included when it goes */
+uint64_t fdtab_lock(void);
+void     fdtab_unlock(uint64_t flags);
+void     fd_held_drop(struct Thread *t); /* a thread that ends inside a system call: the files held for it */
+
 void     kfile_get(VfsFile *f);
 VfsFile *kfile_dup(const VfsFile *f);   /* kmalloc'd copy + kfile_get(); NULL on OOM */
 void     kfile_close(VfsFile *f);       /* kernel/syscall.c: per-type release + free */

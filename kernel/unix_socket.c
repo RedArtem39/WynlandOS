@@ -23,9 +23,9 @@
  * user memory (a copy may fault and sleep): a send fills its message
  * before taking the lock, a receive copies out of the queue into a kernel
  * buffer and on to the user after letting go. Blocking waits let go of
- * the lock once parked (waitqueue_wait_locked()). What needs the big lock
- * -- closing an fd still in flight, a socket file's inode -- is collected
- * under g_usock_lock and done after it (Reap), taking the big lock then.
+ * the lock once parked (waitqueue_wait_locked()). What may sleep --
+ * closing an fd still in flight, a socket file's inode -- is collected
+ * under g_usock_lock and done after it (Reap).
  * Order: g_usock_lock -> wait queues -> scheduler; -> heap -> pmm.
  *
  * Every blocking entry point holds its own temporary reference so a
@@ -145,13 +145,9 @@ typedef struct Reap {
 
 static void reap_msg(Reap *r, UMsg *m) { m->next = r->msgs; r->msgs = m; }
 
-/* g_usock_lock NOT held. Closing an fd (any kind of file) and an inode
-   are the big lock's: taken first when there is any of that. */
+/* g_usock_lock NOT held: closing an fd (any kind of file) and an inode take
+   locks of their own, and may sleep. */
 static void reap_finish(Reap *r) {
-    bool big = r->nfds > 0;
-    for (UMsg *m = r->msgs; m && !big; m = m->next) if (m->nfds) big = true;
-    for (USock *s = r->socks; s && !big; s = s->reap_next) if (s->pinned) big = true;
-    if (big) bkl_lock();   /* kept until the syscall ends */
     for (uint32_t i = 0; i < r->nfds; i++) kfile_close(r->fds[i]);
     r->nfds = 0;
     while (r->msgs) {
@@ -345,11 +341,10 @@ static bool name_eq(const USock *s, const char *name, uint32_t len) {
    the inode the path leads to from the caller (its chroot, its mounts: a
    socket bound into a sandbox by a bind mount is the same socket); an
    abstract name belongs to the network namespace. Looks at the
-   filesystem: without g_usock_lock, in the big lock. */
+   filesystem: without g_usock_lock. */
 #define SCOPE_ABSTRACT 0x80000000u
 #define SCOPE_NONE     0xFFFFFFFFu
 static uint32_t name_scope(const char *name, uint32_t len) {
-    bkl_lock();
     if (len && name[0] == '\0') return SCOPE_ABSTRACT | sandbox_netns(sched_current()->proc);
     char path[USOCK_NAME_MAX + 1];
     uint32_t n = len < USOCK_NAME_MAX ? len : USOCK_NAME_MAX;
@@ -594,7 +589,6 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
     if (nfds) {
         fdv = (VfsFile **)kmalloc(nfds * sizeof *fdv);
         if (!fdv) {
-            bkl_lock();
             for (uint32_t i = 0; i < nfds; i++) if (fds[i]) kfile_close(fds[i]);
             return -ENOMEM;
         }
@@ -627,7 +621,7 @@ int64_t usock_send(int idx, const UIoVecR *iov, int iovcnt, VfsFile **fds, uint3
         if (ret) {
             if (stage) kfree(stage);
             if (fdv) kfree(fdv);
-            if (nfds) { bkl_lock(); for (uint32_t i = 0; i < nfds; i++) if (fds[i]) kfile_close(fds[i]); }
+            for (uint32_t i = 0; i < nfds; i++) if (fds[i]) kfile_close(fds[i]);
             return ret;
         }
     }

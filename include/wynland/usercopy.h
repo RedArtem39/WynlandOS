@@ -70,6 +70,20 @@ bool user_check_read(uint64_t addr, uint64_t len);
    validation or a COW duplication is OOM. */
 bool user_prepare_write(uint64_t addr, uint64_t len);
 
+/* The same questions for a caller that then copies with copy_to_user() and
+   copy_from_user(): is it memory the process may write (read)? Lazy pages
+   are brought in. No lock is left held, and nothing keeps the memory there. */
+bool user_probe_write(uint64_t addr, uint64_t len);
+bool user_probe_read(uint64_t addr, uint64_t len);
+
+/* the current thread no longer uses user memory it checked (end of its
+   system call; its own end) */
+struct Thread;
+void user_raw_end(struct Thread *t);
+/* does any thread use such memory now? (the address space's lock held) */
+struct KMutex;
+bool user_raw_any(const struct KMutex *mm);
+
 /* Copies at most `maxlen`-1 bytes from a NUL-terminated user string at
    `usrc` into `dst`, always leaving `dst` NUL-terminated somewhere
    within the first `maxlen` bytes. Validates one page at a time as it

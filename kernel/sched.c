@@ -676,6 +676,8 @@ void thread_start(Thread *t) {
     thread_list->next = t;
     if (t->proc) {
         t->proc->thread_count++;
+        /* SIGKILL came while it was being made */
+        if (t->proc->doomed) { t->sig_own.set |= 1ULL << 8; t->sig_todo = 1; }
         t->proc_next = t->proc->threads;
         t->proc->threads = t;
     }
@@ -715,14 +717,15 @@ void thread_exit(void) {
            or since-unmapped pointer used to be a raw kernel store --
            i.e. any process could panic the kernel just by exiting. */
         uint64_t ua = (uint64_t)(uintptr_t)current_thread->clear_tid;
-        if ((ua & 3) == 0 && user_prepare_write(ua, sizeof(uint32_t))) {
+        if ((ua & 3) == 0) {
             extern int copy_to_user(void *udst, const void *ksrc, uint64_t len);
             uint32_t zero = 0;
-            copy_to_user((void *)(uintptr_t)ua, &zero, sizeof(zero));
-            futex_wake_user(ua, 1);
+            if (copy_to_user((void *)(uintptr_t)ua, &zero, sizeof(zero)) == 0) futex_wake_user(ua, 1);
         }
         current_thread->clear_tid = NULL;
     }
+    user_raw_end(current_thread);
+    { extern void fd_held_drop(Thread *t); fd_held_drop(current_thread); }
 
     sched_terminate(current_thread);
     /* The process ends with its last thread, whichever that is: the main
@@ -780,8 +783,7 @@ static void reaper_kick(void)
     }
 }
 
-/* Free the terminated threads no core runs any more (the big lock held:
-   the thread list is its). on_cpu is read under the scheduler's lock: a
+/* Free the terminated threads no core runs any more. on_cpu is read under the scheduler's lock: a
    thread switched away is off its stack only once the switch is done. */
 static void sweep_dead(void)
 {
@@ -819,6 +821,7 @@ static void sweep_dead(void)
         /* killed while blocked: it never ran its own unlink, so its wait
            queue would keep pointing at the freed Thread */
         sched_wq_detach(t);
+        user_raw_end(t);
         /* The address space goes once every thread sharing this process
            (SYS_clone pthreads included, see kernel/syscall.c) has
            terminated and left its core -- no core still walks its page
@@ -841,6 +844,7 @@ static void reaper_thread(void *arg)
 {
     (void)arg;
     extern uint64_t timer_get_ms(void);
+    bkl_drop();                              /* (a thread starts with it) */
     for (;;) {
         __asm__ volatile("cli");
         sweep_dead();
@@ -1389,7 +1393,7 @@ void sched_dump_user_threads(void)
                 uint_to_str(pp->st_sys_tsc / 1000000, buf); serial_write_string(buf);
                 serial_write_string(" Mcyc); vmas ");
                 uint64_t nv = 0;
-                for (VMA *v = pp->vma_list; v; v = v->next) nv++;
+                if (kmutex_trylock(pp->mm)) { for (VMA *v = pp->vma_list; v; v = v->next) nv++; kmutex_unlock(pp->mm); }
                 uint_to_str(nv, buf); serial_write_string(buf);
             }
             /* the user context at the top of its kernel stack: an interrupt
@@ -1405,8 +1409,11 @@ void sched_dump_user_threads(void)
             for (int k = 0; k < 4096 && shown < 14; k++) {
                 uint64_t w;
                 if (!dump_read_u64(t->proc->pml4, rsp + 8 * (uint64_t)k, &w)) break;
+                if (!kmutex_trylock(t->proc->mm)) break;
                 VMA *v = vma_find(t->proc, w);
-                if (!v || !(v->prot & VMA_PROT_EXEC) || !(v->flags & VMA_FILE)) continue;
+                const bool code = v && (v->prot & VMA_PROT_EXEC) && (v->flags & VMA_FILE);
+                kmutex_unlock(t->proc->mm);
+                if (!code) continue;
                 serial_write_string("  stack ");
                 vma_print_addr(t->proc, w);
                 serial_write_string("\r\n");

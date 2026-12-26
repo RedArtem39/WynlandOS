@@ -62,7 +62,9 @@ typedef struct {
 void vmm_init(BootInfo *boot_info);
 
 /* Map a virtual page to a physical page with specific flags */
-void vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags);
+/* false: no memory for a page table (nothing is mapped, the frame is the
+   caller's still) */
+bool vmm_map_page(PageTable *pml4, uint64_t virt, uint64_t phys, uint64_t flags);
 
 /* Unmap a virtual page */
 void vmm_unmap_page(PageTable *pml4, uint64_t virt);
