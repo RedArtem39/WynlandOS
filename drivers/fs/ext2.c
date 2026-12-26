@@ -52,20 +52,51 @@
 extern void serial_write_string(const char *str);
 extern void serial_write_char(char c);
 
-/* ---- the filesystem's lock ------------------------------------------------
-   Everything below -- the block cache, bitmaps, inodes, directories, the
-   disk itself (one AHCI command slot) -- is under g_fs_mutex, a sleeping
-   recursive mutex (include/wynland/kmutex.h): every entry point takes it
-   (FS_GUARD(), released on any return). A thread waiting for the disk may
-   then give back the big kernel lock (drivers/fs/ahci.c): another one that
-   wants the filesystem sleeps on the mutex, one that wants anything else
-   goes on. */
+/* ---- the filesystem's locks -----------------------------------------------
+   They sleep and nest; outermost first:
+     g_fs_lock  the tree of names. Shared (FS_SHARED()): walking paths, stat,
+                reading directories, reading and WRITING files. Exclusively
+                (FS_GUARD()): what changes names, owners, modes, lengths, or
+                frees blocks -- it is alone, and needs none of the next ones.
+     g_ino[]    one file's contents and inode, by its number: shared to read,
+                exclusively to write. Only with g_fs_lock held, never two.
+     g_alloc    the bitmaps and the free counts.
+     g_bc_fill[], g_flight: the block cache (below); a spinlock per slot for
+                the bytes themselves.
+     the disk's own (drivers/fs/ahci.c).
+   It was one mutex for everything: a program writing kept all others from
+   opening, looking up and reading whatever it was. */
 #include <wynland/kmutex.h>
+#include <wynland/krwlock.h>
 #include <wynland/smp.h>
-KMutex g_fs_mutex = KMUTEX_INIT("filesystem");
-static inline int fs_guard_begin(void) { kmutex_lock(&g_fs_mutex); return 0; }
-static inline void fs_guard_end(int *x) { (void)x; kmutex_unlock(&g_fs_mutex); }
+KRwLock g_fs_lock = KRWLOCK_INIT("filesystem");
+static inline int fs_guard_begin(void) { krw_lock(&g_fs_lock); return 0; }
+static inline void fs_guard_end(int *x) { (void)x; krw_unlock(&g_fs_lock); }
 #define FS_GUARD() int _fs_guard __attribute__((cleanup(fs_guard_end), unused)) = fs_guard_begin()
+static inline int fs_shared_begin(void) { krw_lock_shared(&g_fs_lock); return 0; }
+static inline void fs_shared_end(int *x) { (void)x; krw_unlock_shared(&g_fs_lock); }
+#define FS_SHARED() int _fs_guard __attribute__((cleanup(fs_shared_end), unused)) = fs_shared_begin()
+
+#define INO_LOCKS 256
+static KRwLock g_ino[INO_LOCKS] = { [0 ... INO_LOCKS - 1] = KRWLOCK_INIT("file") };
+static inline KRwLock *ino_lock(uint32_t inum) { return &g_ino[(inum * 2654435761u >> 16) % INO_LOCKS]; }
+static inline KRwLock *ino_shared_begin(uint32_t inum) { KRwLock *l = ino_lock(inum); krw_lock_shared(l); return l; }
+static inline void ino_shared_end(KRwLock **l) { krw_unlock_shared(*l); }
+static inline KRwLock *ino_excl_begin(uint32_t inum) { KRwLock *l = ino_lock(inum); krw_lock(l); return l; }
+static inline void ino_excl_end(KRwLock **l) { krw_unlock(*l); }
+#define INO_SHARED(i) KRwLock *_ino __attribute__((cleanup(ino_shared_end), unused)) = ino_shared_begin(i)
+#define INO_EXCL(i) KRwLock *_ino __attribute__((cleanup(ino_excl_end), unused)) = ino_excl_begin(i)
+
+static KMutex g_alloc = KMUTEX_INIT("ext2 bitmaps");
+static inline int alloc_begin(void) { kmutex_lock(&g_alloc); return 0; }
+static inline void alloc_end(int *x) { (void)x; kmutex_unlock(&g_alloc); }
+#define ALLOC_GUARD() int _al __attribute__((cleanup(alloc_end), unused)) = alloc_begin()
+
+/* A page fault on a file: what it reads and puts into the page cache is one
+   step for the file's writers (kernel/vma.c) */
+void ext2_hold_data(uint32_t inum) { krw_lock_shared(&g_fs_lock); krw_lock_shared(ino_lock(inum)); }
+void ext2_drop_data(uint32_t inum) { krw_unlock_shared(ino_lock(inum)); krw_unlock_shared(&g_fs_lock); }
+
 extern void uint_to_str(uint64_t val, char *buf);
 extern void uint_to_hex(uint64_t val, char *buf);
 extern int sata_port_num;
@@ -223,7 +254,6 @@ static uint32_t        g_inode_size = 128;
 #define DEV_KBD        0xFFFFFFF3
 #define DEV_NULL       0xFFFFFFFE
 #define DEV_URANDOM    0xFFFFFFF8
-#define DEV_ZERO       0xFFFFFFED   /* /dev/zero: reads zeros, writes vanish */
 #define DEV_DSP        0xFFFFFFC0   /* include/wynland/hda.h */
 #define DEV_SYSRQ      0xFFFFFFB1   /* /proc/sysrq-trigger: "c" crashes the kernel on purpose */
 #define DEV_BACKLIGHT  0xFFFFFFB2   /* /sys/class/backlight/intel_backlight/(actual_)brightness */
@@ -389,199 +419,133 @@ static bool sticky_denies(const Ext2Inode *dir, const Ext2Inode *victim) {
    quarter of a second; Qt's caches stalled the desktop for seconds. A
    block rewritten many times between flushes now reaches the disk once. */
 #define BCACHE_SLOTS 4096                    /* x 4 KB blocks = 16 MB at most */
-#define BCACHE_ON 1
 typedef struct {
     uint32_t block;
     bool     valid;
     bool     dirty;      /* newer than the disk */
     bool     writing;    /* a copy of it is on its way to the disk (g_flight): the disk has the old one yet */
-    bool     redo;       /* that write failed: dirty again */
+    uint32_t gen;        /* one more each time a block leaves the slot */
     uint8_t *data;
 } BCacheSlot;
 static BCacheSlot g_bcache[BCACHE_SLOTS];
-static uint64_t g_bcache_hits, g_bcache_misses;
-static volatile uint32_t g_dirty_blocks;
-static volatile bool g_sb_dirty;
-static bool g_gdt_dirty;       /* the group descriptors: rewritten once a flush, not once a block */
+static uint32_t g_dirty_blocks;              /* (atomic) */
+static volatile bool g_sb_dirty;             /* these two: g_alloc's */
+static volatile bool g_gdt_dirty;  /* the group descriptors: rewritten once a flush, not once a block */
 static void ext2_write_gdt(void);
 
-/* Held while a flush's command is on its way, with the filesystem let go.
-   Taken inside g_fs_mutex, which is never asked for under it. */
+/* A slot's bytes and flags are under its spinlock. Which block it holds
+   changes only with its fill mutex as well: whoever wants another block
+   there writes the old one out and reads the new one, both without the
+   spinlock. g_flight is held while blocks go to the disk, by the flush or
+   by such a one: an older copy of a block never lands after a newer. */
+#define BC_SPINS 256
+#define BC_FILLS 16
+static Spinlock g_bc_spin[BC_SPINS] = { [0 ... BC_SPINS - 1] = SPINLOCK_INIT("block cache") };
+static KMutex g_bc_fill[BC_FILLS] = { [0 ... BC_FILLS - 1] = KMUTEX_INIT("block cache fill") };
 static KMutex g_flight = KMUTEX_INIT("disk flush");
 static uint32_t g_flight_errors;
 
-static BCacheSlot *bcache_slot(uint32_t block) {
-    return &g_bcache[(block * 2654435761u) % BCACHE_SLOTS];
-}
+static inline uint32_t bc_index(uint32_t block) { return (block * 2654435761u) % BCACHE_SLOTS; }
+static inline Spinlock *bc_spin(uint32_t i) { return &g_bc_spin[i % BC_SPINS]; }
+static inline uint32_t block_lba(uint32_t block) { return mbr_root_partition_lba() + block * g_sectors_per_block; }
 
-/* Interrupts off. Write a dirty slot to the disk now (it is about to be
-   reused for another block). */
-static bool bcache_writeout(BCacheSlot *e) {
-    if (!e->valid || !e->dirty) return true;
-    bool ok = ahci_write(mbr_root_partition_lba() + e->block * g_sectors_per_block,
-                         g_sectors_per_block, e->data);
-    if (ok) { e->dirty = false; g_dirty_blocks--; }
-    return ok;
+/* the slot's spinlock held */
+static inline void bc_mark(BCacheSlot *e) {
+    if (!e->dirty) { e->dirty = true; __atomic_add_fetch(&g_dirty_blocks, 1, __ATOMIC_RELAXED); }
 }
-
-static void bcache_landed(BCacheSlot *e) {
-    if (!e->redo) return;
-    e->redo = false;
-    if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
-}
-
-/* The slot is wanted for another block: the write under way must be over
-   first (this block, read back before that, would be the old one). */
-static void bcache_wait(BCacheSlot *e) {
-    if (!__atomic_load_n(&e->writing, __ATOMIC_ACQUIRE) && !e->redo) return;
-    kmutex_lock(&g_flight);
-    kmutex_unlock(&g_flight);
-    bcache_landed(e);
-}
-
-/* Interrupts off. Cache `buf` as `block`; dirty = it is a write. False
-   only when a write could not be cached (the caller writes it through). */
-static bool bcache_put(uint32_t block, const void *buf, bool dirty) {
-    BCacheSlot *e = bcache_slot(block);
-    if (e->valid && e->block != block) {
-        bcache_wait(e);
-        if (!bcache_writeout(e)) return false;
-    }
-    if (!e->data) {
-        e->data = (uint8_t *)kmalloc(g_block_size);
-        if (!e->data) return false;
-    }
-    if (e->valid && e->block != block) e->dirty = false;
-    memcpy(e->data, buf, g_block_size);
-    e->block = block;
-    e->valid = true;
-    if (dirty) {
-        if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
-    }
-    return true;
-}
-
-/* The cached copy of `block`, if there is one (interrupts off): what the
-   disk has is that, or older. */
-static const uint8_t *bcache_copy(uint32_t block) {
-    BCacheSlot *e = bcache_slot(block);
-    return (e->valid && e->block == block && e->data) ? e->data : NULL;
-}
-
-/* The same, if the disk's is older and nobody writes it yet. */
-static const uint8_t *bcache_dirty(uint32_t block) {
-    BCacheSlot *e = bcache_slot(block);
-    return (e->valid && e->dirty && e->block == block && e->data) ? e->data : NULL;
+static inline void bc_unmark(BCacheSlot *e) {
+    if (e->dirty) { e->dirty = false; __atomic_sub_fetch(&g_dirty_blocks, 1, __ATOMIC_RELAXED); }
 }
 
 /* A block number the filesystem does not have: a damaged table or inode.
-   It never goes to the disk; the log says who asked and, when known, shows
-   the start of what the number was read from. */
-static bool block_bad(uint32_t block, const char *what, uint32_t where, const void *from) {
+   It never goes to the disk; the log says who asked. */
+static bool block_bad(uint32_t block, const char *what, uint32_t where) {
     if (!g_sb.s_blocks_count || block < g_sb.s_blocks_count) return false;
     static uint32_t said;
-    if (said++ < 16) {
+    if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 16) {
         serial_write_string("ext2: no such block "); print_hex32(block);
         serial_write_string(" ("); serial_write_string(what);
-        serial_write_string(" "); print_u32(where); serial_write_string(")");
-        if (from) for (int i = 0; i < 16; i++) { serial_write_string(" "); print_hex32(((const uint32_t *)from)[i]); }
-        serial_write_string("\r\n");
+        serial_write_string(" "); print_u32(where); serial_write_string(")\r\n");
     }
     return true;
 }
 
-static bool ext2_read_block(uint32_t block, void *buf) {
-    if (block_bad(block, "read from", (uint32_t)(uintptr_t)__builtin_return_address(0), NULL)) return false;
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    BCacheSlot *e = bcache_slot(block);
-    bool hit = BCACHE_ON && e->valid && e->block == block && e->data;
-    if (hit) { memcpy(buf, e->data, g_block_size); g_bcache_hits++; }
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-    if (hit) return true;
-
-    bool ok = ahci_read(mbr_root_partition_lba() + block * g_sectors_per_block,
-                        g_sectors_per_block, buf);
-    if (ok) {
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-        /* a caller with interrupts on can be preempted during the disk
-           read, and a writer may cache a newer, dirty version meanwhile:
-           that one wins (it used to be overwritten by the stale read) */
-        const uint8_t *newer = bcache_copy(block);
-        if (newer) memcpy(buf, newer, g_block_size);
-        else bcache_put(block, buf, false);
-        g_bcache_misses++;
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-    }
-    return ok;
-}
-
-/* Part of a block straight from the block cache (no whole-block copy):
-   false when it is not cached */
-static bool ext2_read_cached_bytes(uint32_t block, uint32_t off, void *out, uint32_t len) {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    BCacheSlot *e = bcache_slot(block);
-    bool hit = BCACHE_ON && e->valid && e->block == block && e->data;
-    if (hit) { memcpy(out, (const uint8_t *)e->data + off, len); g_bcache_hits++; }
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
+/* The bytes, if the block is in the cache */
+static bool bc_hit(uint32_t block, uint32_t off, void *buf, uint32_t len, bool write) {
+    const uint32_t i = bc_index(block);
+    BCacheSlot *e = &g_bcache[i];
+    uint64_t f = spin_lock_irqsave(bc_spin(i));
+    const bool hit = e->valid && e->block == block;
+    if (hit && write) { memcpy(e->data + off, buf, len); bc_mark(e); }
+    else if (hit) memcpy(buf, e->data + off, len);
+    spin_unlock_irqrestore(bc_spin(i), f);
     return hit;
 }
 
-/* The same for a write: false when the block is not cached (read it first) */
-static bool ext2_write_cached_bytes(uint32_t block, uint32_t off, const void *in, uint32_t len) {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    BCacheSlot *e = bcache_slot(block);
-    bool hit = BCACHE_ON && e->valid && e->block == block && e->data;
-    if (hit) {
-        memcpy(e->data + off, in, len);
-        if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
+/* The slot emptied, its fill mutex held: a dirty block goes to the disk
+   first. False: the disk refused it (it stays). */
+static bool bc_empty(uint32_t i) {
+    BCacheSlot *e = &g_bcache[i];
+    Spinlock *s = bc_spin(i);
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(s);
+        const bool busy = e->valid && (e->dirty || e->writing);
+        if (!busy && e->valid) { e->valid = false; e->gen++; }
+        spin_unlock_irqrestore(s, f);
+        if (!busy) return true;
+        kmutex_lock(&g_flight);              /* (nothing is on its way now) */
+        f = spin_lock_irqsave(s);
+        const bool out = e->dirty;
+        bc_unmark(e);
+        spin_unlock_irqrestore(s, f);
+        const bool ok = !out || ahci_write(block_lba(e->block), g_sectors_per_block, e->data);
+        if (!ok) { f = spin_lock_irqsave(s); bc_mark(e); spin_unlock_irqrestore(s, f); }
+        kmutex_unlock(&g_flight);
+        if (!ok) return false;               /* (else once more: somebody may have written to it meanwhile) */
     }
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-    return hit;
 }
 
-static bool ext2_write_block(uint32_t block, const void *buf) {
-    if (block_bad(block, "write from", (uint32_t)(uintptr_t)__builtin_return_address(0), NULL)) return false;
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    bool cached = bcache_put(block, buf, true);
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-    if (cached) return true;
-    /* could not cache it: straight to the disk */
-    bool ok = ahci_write(mbr_root_partition_lba() + block * g_sectors_per_block,
-                         g_sectors_per_block, buf);
+/* Part of a block (or all of it) read or written, through the cache */
+static bool bc_rw(uint32_t block, uint32_t off, void *buf, uint32_t len, bool write) {
+    if (block_bad(block, write ? "write from" : "read from", (uint32_t)(uintptr_t)__builtin_return_address(0))) return false;
+    if (bc_hit(block, off, buf, len, write)) return true;
+    const uint32_t i = bc_index(block);
+    BCacheSlot *e = &g_bcache[i];
+    KMutex *fill = &g_bc_fill[i % BC_FILLS];
+    const bool whole = len == g_block_size;
+    kmutex_lock(fill);
+    bool ok = bc_hit(block, off, buf, len, write);       /* somebody was quicker */
     if (!ok) {
-        /* unknown on disk now -- but only if the slot holds this block: it
-           may still hold another block's dirty data that must not be lost */
-        __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-        BCacheSlot *e = bcache_slot(block);
-        if (e->valid && e->block == block) {
-            if (e->dirty) { e->dirty = false; g_dirty_blocks--; }
-            e->valid = false;
+        const bool mine = bc_empty(i) && (e->data || (e->data = (uint8_t *)kmalloc(g_block_size)) != NULL);
+        if (mine) {
+            ok = (write && whole) || ahci_read(block_lba(block), g_sectors_per_block, e->data);
+            if (ok) {
+                uint64_t f = spin_lock_irqsave(bc_spin(i));
+                if (write) memcpy(e->data + off, buf, len);
+                else memcpy(buf, e->data + off, len);
+                e->block = block;
+                e->valid = true;
+                if (write) bc_mark(e);
+                spin_unlock_irqrestore(bc_spin(i), f);
+            }
+        } else {                              /* no slot for it: straight to the disk */
+            uint8_t *tmp = whole ? (uint8_t *)buf : (uint8_t *)kmalloc(g_block_size);
+            if (tmp) {
+                ok = (write && whole) || ahci_read(block_lba(block), g_sectors_per_block, tmp);
+                if (ok && !whole) { if (write) memcpy(tmp + off, buf, len); else memcpy(buf, tmp + off, len); }
+                if (ok && write) ok = ahci_write(block_lba(block), g_sectors_per_block, tmp);
+                if (!whole) kfree(tmp);
+            }
         }
-        if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
     }
+    kmutex_unlock(fill);
     return ok;
 }
-
-/* A block in the cache itself, to look at and change in place (a bitmap: it
-   was copied out and in for every block given or freed). Good until the next
-   block is asked for; the caller says when it changed it. */
-static uint8_t *bcache_data(uint32_t block) {
-    BCacheSlot *e = bcache_slot(block);
-    if (!e->valid || e->block != block || !e->data) {
-        static uint8_t *tmp;
-        if (!tmp && !(tmp = (uint8_t *)kmalloc(g_block_size))) return NULL;
-        if (!ext2_read_block(block, tmp) || !e->valid || e->block != block) return NULL;
-    }
-    return e->data;
-}
-static void bcache_changed(uint32_t block) {
-    BCacheSlot *e = bcache_slot(block);
-    if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
-}
+static bool ext2_read_block(uint32_t block, void *buf) { return bc_rw(block, 0, buf, g_block_size, false); }
+static bool ext2_write_block(uint32_t block, const void *buf) { return bc_rw(block, 0, (void *)(uintptr_t)buf, g_block_size, true); }
+static uint8_t *g_zeros;                     /* a block of them */
+#define EXT2_RUN_BLOCKS 64
+static uint8_t *g_run_buf;                   /* read_run()'s */
 
 /* The superblock copy (free counts etc.) goes out with the next flush. */
 static bool ext2_write_sb(void) {
@@ -590,55 +554,61 @@ static bool ext2_write_sb(void) {
 }
 
 /* Write every block dirty now, and the superblock, to the disk: the flusher
-   thread's, and sync()'s. Neighbours go in one command. The filesystem is
-   held to copy them, not while the disk works: it was, and after a big
-   delete everybody else's calls got through one by one between the commands
-   for seconds. A block on its way is marked `writing`; two flushes take
+   thread's, and sync()'s. Neighbours go in one command. No lock of the
+   filesystem's is held meanwhile: it was, and after a big delete everybody
+   else's calls got through one by one between the commands for seconds. A block on its way is marked `writing`; two flushes take
    turns, so an older copy never lands after a newer one. False: the disk
    refused something. */
 #define FLUSH_RUN 32
+static bool bc_is_dirty(uint32_t block) {        /* (a look; sure only with g_flight held: nobody else cleans one) */
+    const BCacheSlot *e = &g_bcache[bc_index(block)];
+    return __atomic_load_n(&e->dirty, __ATOMIC_RELAXED) && e->valid && e->block == block;
+}
 bool ext2_flush(void) {
     uint8_t *tmp = (uint8_t *)kmalloc((uint64_t)FLUSH_RUN * g_block_size);
     if (!tmp) return false;
     const uint32_t errors = __atomic_load_n(&g_flight_errors, __ATOMIC_RELAXED);
-    { FS_GUARD(); if (g_gdt_dirty) { g_gdt_dirty = false; ext2_write_gdt(); } }
-    for (uint32_t i = 0; i < BCACHE_SLOTS && g_dirty_blocks; ) {
-        uint32_t first = 0, n = 0;
-        kmutex_lock(&g_fs_mutex);
+    { ALLOC_GUARD(); if (g_gdt_dirty) { g_gdt_dirty = false; ext2_write_gdt(); } }
+    for (uint32_t i = 0; i < BCACHE_SLOTS && __atomic_load_n(&g_dirty_blocks, __ATOMIC_RELAXED); i++) {
+        if (!__atomic_load_n(&g_bcache[i].dirty, __ATOMIC_RELAXED)) continue;
         kmutex_lock(&g_flight);
-        for (; i < BCACHE_SLOTS && !n; i++) {
-            const BCacheSlot *e = &g_bcache[i];
-            if (!e->valid || !e->dirty || !e->data) continue;
-            first = e->block;
-            for (uint32_t k = 1; k < FLUSH_RUN && first && bcache_dirty(first - 1); k++) first--;
-            for (const uint8_t *d; n < FLUSH_RUN && (d = bcache_dirty(first + n)); n++) {
-                memcpy(tmp + (uint64_t)n * g_block_size, d, g_block_size);
-                BCacheSlot *w = bcache_slot(first + n);
-                w->dirty = false;
-                w->writing = true;
+        uint64_t f = spin_lock_irqsave(bc_spin(i));
+        const bool there = g_bcache[i].valid && g_bcache[i].dirty;
+        uint32_t first = g_bcache[i].block, n = 0;
+        spin_unlock_irqrestore(bc_spin(i), f);
+        if (there) {
+            for (uint32_t k = 1; k < FLUSH_RUN && first && bc_is_dirty(first - 1); k++) first--;
+            for (; n < FLUSH_RUN; n++) {
+                const uint32_t w = bc_index(first + n);
+                BCacheSlot *e = &g_bcache[w];
+                f = spin_lock_irqsave(bc_spin(w));
+                const bool take = e->valid && e->dirty && e->block == first + n;
+                if (take) {
+                    memcpy(tmp + (uint64_t)n * g_block_size, e->data, g_block_size);
+                    bc_unmark(e);
+                    e->writing = true;
+                }
+                spin_unlock_irqrestore(bc_spin(w), f);
+                if (!take) break;
             }
-            g_dirty_blocks -= n;
         }
-        kmutex_unlock(&g_fs_mutex);
-        bool ok = !n || ahci_write(mbr_root_partition_lba() + first * g_sectors_per_block, n * g_sectors_per_block, tmp);
+        const bool ok = !n || ahci_write(block_lba(first), n * g_sectors_per_block, tmp);
         if (!ok) __atomic_add_fetch(&g_flight_errors, 1, __ATOMIC_RELAXED);
         for (uint32_t k = 0; k < n; k++) {       /* (nobody else gives these slots away meanwhile) */
-            BCacheSlot *w = bcache_slot(first + k);
-            if (!ok) w->redo = true;
-            __atomic_store_n(&w->writing, false, __ATOMIC_RELEASE);
+            const uint32_t w = bc_index(first + k);
+            f = spin_lock_irqsave(bc_spin(w));
+            g_bcache[w].writing = false;
+            if (!ok) bc_mark(&g_bcache[w]);
+            spin_unlock_irqrestore(bc_spin(w), f);
         }
         kmutex_unlock(&g_flight);
-        if (!ok) {
-            FS_GUARD();
-            for (uint32_t k = 0; k < n; k++) bcache_landed(bcache_slot(first + k));
-        }
     }
     /* the superblock; and what another flush had under way has landed */
-    kmutex_lock(&g_fs_mutex);
+    kmutex_lock(&g_alloc);
     kmutex_lock(&g_flight);
     const bool sb = g_sb_dirty;
     if (sb) { g_sb_dirty = false; memcpy(tmp, &g_sb, 1024); }
-    kmutex_unlock(&g_fs_mutex);
+    kmutex_unlock(&g_alloc);
     if (sb && !ahci_write(mbr_root_partition_lba() + 2, 2, tmp)) {
         g_sb_dirty = true;
         __atomic_add_fetch(&g_flight_errors, 1, __ATOMIC_RELAXED);
@@ -648,7 +618,7 @@ bool ext2_flush(void) {
     return __atomic_load_n(&g_flight_errors, __ATOMIC_RELAXED) == errors;
 }
 
-bool ext2_has_dirty(void) { return g_dirty_blocks || g_sb_dirty || g_gdt_dirty; }
+bool ext2_has_dirty(void) { return __atomic_load_n(&g_dirty_blocks, __ATOMIC_RELAXED) || g_sb_dirty || g_gdt_dirty; }
 
 /* the flusher kernel thread */
 static void ext2_reap_orphans(void);
@@ -660,7 +630,7 @@ void ext2_flusher_thread(void *arg) {
         sched_sleep_ms(1000);
         shmap_flush_unmapped();        /* before the orphans: it may let one go */
         sandbox_mnt_reap();            /* tmpfs directories nothing mounts any more */
-        { FS_GUARD(); ext2_reap_orphans(); }
+        ext2_reap_orphans();
         if (ext2_has_dirty()) {
             Thread *me = sched_current();
             me->fs_unlocked = true;    /* the block cache only: the disk waits out of the big lock */
@@ -751,6 +721,15 @@ bool ext2_init(void) {
     g_sectors_per_block = g_block_size / 512;
     g_inodes_per_block = g_block_size / g_inode_size;
 
+    g_zeros = (uint8_t *)kmalloc(g_block_size);
+    if (!g_zeros) return false;
+    memset(g_zeros, 0, g_block_size);
+    if (!ahci_live()) {
+        extern void *pmm_alloc_contiguous(uint32_t count);
+        void *run = pmm_alloc_contiguous((EXT2_RUN_BLOCKS * g_block_size + 4095) / 4096);   /* one DMA */
+        g_run_buf = run ? (uint8_t *)P2V((uint64_t)(uintptr_t)run) : NULL;
+    }
+
     g_group_count = (g_sb.s_blocks_count - g_sb.s_first_data_block +
                      g_sb.s_blocks_per_group - 1) / g_sb.s_blocks_per_group;
 
@@ -816,77 +795,61 @@ bool ext2_init(void) {
  * Inode table I/O
  * ============================================================ */
 
+static bool inode_place(uint32_t inum, uint32_t *block, uint32_t *off) {
+    if (!g_group_desc || inum < EXT2_ROOT_INO || inum > g_sb.s_inodes_count || g_inode_size < sizeof(Ext2Inode)) return false;
+    const uint32_t index = (inum - 1) % g_sb.s_inodes_per_group;
+    *block = g_group_desc[(inum - 1) / g_sb.s_inodes_per_group].bg_inode_table + index / g_inodes_per_block;
+    *off = (index % g_inodes_per_block) * g_inode_size;
+    return true;
+}
+
+/* (whole, as it was at one moment: the cache's slot lock) */
 bool ext2_read_inode(uint32_t inum, Ext2Inode *out) {
-    FS_GUARD();
-    if (!g_group_desc || inum < EXT2_ROOT_INO || inum > g_sb.s_inodes_count) return false;
-
-    uint32_t group = (inum - 1) / g_sb.s_inodes_per_group;
-    uint32_t index = (inum - 1) % g_sb.s_inodes_per_group;
-    uint32_t block = g_group_desc[group].bg_inode_table + index / g_inodes_per_block;
-    uint32_t off   = (index % g_inodes_per_block) * g_inode_size;
-
-    if (g_inode_size < sizeof(Ext2Inode)) return false;
-
-    if (ext2_read_cached_bytes(block, off, out, sizeof(Ext2Inode))) return true;
-
-    uint8_t *buf = (uint8_t *)kmalloc(g_block_size);
-    if (!buf) return false;
-    bool ok = ext2_read_block(block, buf);
-    if (ok) {
-        for (uint32_t b = 0; b < sizeof(Ext2Inode); b++) {
-            ((uint8_t *)out)[b] = buf[off + b];
-        }
-    }
-    kfree(buf);
-    return ok;
+    uint32_t block, off;
+    return inode_place(inum, &block, &off) && bc_rw(block, off, out, sizeof(Ext2Inode), false);
 }
 
 /* an inode's size now (-1: no such inode) -- MAP_SHARED writeback */
 int64_t ext2_inode_size(uint32_t inum) {
-    FS_GUARD();
+    FS_SHARED();
     Ext2Inode inode;
     return ext2_read_inode(inum, &inode) ? (int64_t)isize(&inode) : -1;
 }
 
 bool ext2_write_inode(uint32_t inum, const Ext2Inode *in) {
-    FS_GUARD();
-    if (!g_group_desc || inum < EXT2_ROOT_INO || inum > g_sb.s_inodes_count) return false;
-
-    uint32_t group = (inum - 1) / g_sb.s_inodes_per_group;
-    uint32_t index = (inum - 1) % g_sb.s_inodes_per_group;
-    uint32_t block = g_group_desc[group].bg_inode_table + index / g_inodes_per_block;
-    uint32_t off   = (index % g_inodes_per_block) * g_inode_size;
-
-    if (ext2_write_cached_bytes(block, off, in, sizeof(Ext2Inode))) return true;
-
-    /* Read-modify-write: an inode block holds g_inodes_per_block live
-       inodes, never scribble the neighbors. */
-    uint8_t *buf = (uint8_t *)kmalloc(g_block_size);
-    if (!buf) return false;
-    bool ok = ext2_read_block(block, buf);
-    if (ok) {
-        for (uint32_t b = 0; b < sizeof(Ext2Inode); b++) {
-            buf[off + b] = ((const uint8_t *)in)[b];
-        }
-        ok = ext2_write_block(block, buf);
-    }
-    kfree(buf);
-    return ok;
+    uint32_t block, off;
+    return inode_place(inum, &block, &off) && bc_rw(block, off, (void *)(uintptr_t)in, sizeof(Ext2Inode), true);
 }
 
 /* ============================================================
  * Bitmap allocation (block + inode), linear first-free scan
  * ============================================================ */
 
-static bool ext2_bitmap_test_and_set(uint32_t bit, uint32_t bitmap_block,
-                                     uint32_t total_bits, bool set_it) {
-    uint8_t *bm = bcache_data(bitmap_block);
-    if (!bm || bit >= total_bits) return false;
-    bool was = (bm[bit >> 3] >> (bit & 7)) & 1;
-    if (was == set_it) return was;
-    bm[bit >> 3] ^= (uint8_t)(1u << (bit & 7));
-    bcache_changed(bitmap_block);
-    return was;
+/* A copy of the bitmap last used, for blocks and for inodes: nobody but the
+   functions below changes one, in g_alloc. What they change goes into the
+   block cache byte by byte. */
+typedef struct { uint8_t *bits; uint32_t block; } Bitmap;
+static Bitmap g_bm_blocks, g_bm_inodes;
+
+static uint8_t *bitmap_get(Bitmap *b, uint32_t block) {
+    if (b->bits && b->block == block) return b->bits;
+    if (!b->bits && !(b->bits = (uint8_t *)kmalloc(g_block_size))) return NULL;
+    b->block = 0;
+    if (!ext2_read_block(block, b->bits)) return NULL;
+    b->block = block;
+    return b->bits;
+}
+static bool bitmap_flip(Bitmap *b, uint32_t bit) {
+    b->bits[bit >> 3] ^= (uint8_t)(1u << (bit & 7));
+    if (bc_rw(b->block, bit >> 3, &b->bits[bit >> 3], 1, true)) return true;
+    b->block = 0;                            /* (read anew) */
+    return false;
+}
+
+/* a set bit cleared; false: it was not set */
+static bool bitmap_clear_bit(Bitmap *b, uint32_t block, uint32_t bit, uint32_t total_bits) {
+    const uint8_t *bm = bitmap_get(b, block);
+    return bm && bit < total_bits && ((bm[bit >> 3] >> (bit & 7)) & 1) && bitmap_flip(b, bit);
 }
 
 /* Claim the first clear bit in [first, nbits) of a bitmap block: one
@@ -895,17 +858,15 @@ static bool ext2_bitmap_test_and_set(uint32_t bit, uint32_t bitmap_block,
    fresh heap buffer -- finding block N cost N copies, hundreds of MB per
    allocation on a filled disk, all with interrupts off (seconds per
    write() of a growing file). */
-static int64_t bitmap_claim_first(uint32_t bitmap_block, uint32_t first, uint32_t nbits)
+static int64_t bitmap_claim_first(Bitmap *b, uint32_t bitmap_block, uint32_t first, uint32_t nbits)
 {
-    uint8_t *bm = bcache_data(bitmap_block);
+    const uint8_t *bm = bitmap_get(b, bitmap_block);
     if (!bm) return -1;
     if (nbits > g_block_size * 8) nbits = g_block_size * 8;
     for (uint32_t bit = first; bit < nbits; ) {
         if ((bit & 63) == 0 && bit + 64 <= nbits && *(const uint64_t *)(const void *)(bm + (bit >> 3)) == ~0ULL) { bit += 64; continue; }
         if (!((bm[bit >> 3] >> (bit & 7)) & 1)) {
-            bm[bit >> 3] |= (uint8_t)(1u << (bit & 7));
-            bcache_changed(bitmap_block);
-            return bit;
+            return bitmap_flip(b, bit) ? (int64_t)bit : -1;
         }
         bit++;
     }
@@ -913,7 +874,7 @@ static int64_t bitmap_claim_first(uint32_t bitmap_block, uint32_t first, uint32_
 }
 
 uint32_t ext2_alloc_block(void) {
-    FS_GUARD();
+    ALLOC_GUARD();
     if (!g_group_desc) return 0;
 
     for (uint32_t g = 0; g < g_group_count; g++) {
@@ -930,7 +891,7 @@ uint32_t ext2_alloc_block(void) {
         uint32_t bits_this_group = g_sb.s_blocks_per_group;
         if (group_base + bits_this_group > g_sb.s_blocks_count)
             bits_this_group = g_sb.s_blocks_count - group_base;
-        int64_t local = bitmap_claim_first(g_group_desc[g].bg_block_bitmap, 0, bits_this_group);
+        int64_t local = bitmap_claim_first(&g_bm_blocks, g_group_desc[g].bg_block_bitmap, 0, bits_this_group);
         if (local < 0) continue;
         uint32_t blk = group_base + (uint32_t)local;
         if (g_group_desc[g].bg_free_blocks_count > 0)
@@ -946,7 +907,7 @@ uint32_t ext2_alloc_block(void) {
 }
 
 void ext2_free_block(uint32_t block) {
-    FS_GUARD();
+    ALLOC_GUARD();
     if (!g_group_desc || block == 0) return;
 
     /* canonical mapping, mirror of ext2_alloc_block's */
@@ -954,9 +915,7 @@ void ext2_free_block(uint32_t block) {
     if (g >= g_group_count) return;
     uint32_t local = block % g_sb.s_blocks_per_group;
 
-    if (!ext2_bitmap_test_and_set(local,
-                                  g_group_desc[g].bg_block_bitmap,
-                                  g_sb.s_blocks_per_group, false)) {
+    if (!bitmap_clear_bit(&g_bm_blocks, g_group_desc[g].bg_block_bitmap, local, g_sb.s_blocks_per_group)) {
         return; /* wasn't set */
     }
     g_group_desc[g].bg_free_blocks_count++;
@@ -966,7 +925,7 @@ void ext2_free_block(uint32_t block) {
 }
 
 uint32_t ext2_alloc_inode(void) {
-    FS_GUARD();
+    ALLOC_GUARD();
     if (!g_group_desc) return 0;
 
     for (uint32_t g = 0; g < g_group_count; g++) {
@@ -976,7 +935,7 @@ uint32_t ext2_alloc_inode(void) {
         uint32_t nbits = g_sb.s_inodes_per_group;
         if (g * g_sb.s_inodes_per_group + nbits > g_sb.s_inodes_count)
             nbits = g_sb.s_inodes_count - g * g_sb.s_inodes_per_group;
-        int64_t idx = bitmap_claim_first(g_group_desc[g].bg_inode_bitmap, first, nbits);
+        int64_t idx = bitmap_claim_first(&g_bm_inodes, g_group_desc[g].bg_inode_bitmap, first, nbits);
         if (idx < 0) continue;
         uint32_t inum = g * g_sb.s_inodes_per_group + (uint32_t)idx + 1;
         if (g_group_desc[g].bg_free_inodes_count > 0)
@@ -992,16 +951,14 @@ uint32_t ext2_alloc_inode(void) {
 }
 
 void ext2_free_inode(uint32_t inum) {
-    FS_GUARD();
+    ALLOC_GUARD();
     if (!g_group_desc || inum < EXT2_ROOT_INO) return;
 
     uint32_t g = (inum - 1) / g_sb.s_inodes_per_group;
     if (g >= g_group_count) return;
     uint32_t idx = (inum - 1) % g_sb.s_inodes_per_group;
 
-    if (!ext2_bitmap_test_and_set(idx,
-                                  g_group_desc[g].bg_inode_bitmap,
-                                  g_sb.s_inodes_per_group, false)) {
+    if (!bitmap_clear_bit(&g_bm_inodes, g_group_desc[g].bg_inode_bitmap, idx, g_sb.s_inodes_per_group)) {
         return;
     }
     g_group_desc[g].bg_free_inodes_count++;
@@ -1042,12 +999,11 @@ static int block_path(uint32_t logical, uint32_t idx[3]) {
     return 3;
 }
 
+/* (with alloc: the inode's lock is held, or everything) */
 uint32_t ext2_resolve_block(Ext2Inode *inode, uint32_t logical, bool alloc) {
-    FS_GUARD();
-
     /* direct blocks [0..11] */
     if (logical < 12) {
-        if (block_bad(inode->i_block[logical], "inode, entry", logical, inode)) return 0;
+        if (block_bad(inode->i_block[logical], "inode, entry", logical)) return 0;
         if (inode->i_block[logical]) return inode->i_block[logical];
         if (!alloc) return 0;
         uint32_t nb = ext2_alloc_block();
@@ -1061,32 +1017,26 @@ uint32_t ext2_resolve_block(Ext2Inode *inode, uint32_t logical, bool alloc) {
     int depth = block_path(logical, idx);
     uint32_t cur = depth ? inode->i_block[11 + depth] : 0;
     if (!depth || (!cur && !alloc)) return 0;
-    uint32_t *tbl = (uint32_t *)kmalloc(g_block_size);
-    if (!tbl) return 0;
     if (!cur) {
         cur = ext2_alloc_block();
-        if (!cur) { kfree(tbl); return 0; }
+        if (!cur) return 0;
+        if (!ext2_write_block(cur, g_zeros)) { ext2_free_block(cur); return 0; }
         inode->i_blocks += g_sectors_per_block;
-        memset(tbl, 0, g_block_size);
-        ext2_write_block(cur, tbl);
         inode->i_block[11 + depth] = cur;
     }
     for (int l = 0; l < depth && cur; l++) {
-        if (!ext2_read_block(cur, tbl)) { cur = 0; break; }
-        uint32_t next = tbl[idx[l]];
-        if (block_bad(next, "table", cur, tbl)) { cur = 0; break; }
+        uint32_t next;
+        if (!bc_rw(cur, idx[l] * 4, &next, 4, false) || block_bad(next, "table", cur)) return 0;
         if (!next && alloc && (next = ext2_alloc_block()) != 0) {
-            inode->i_blocks += g_sectors_per_block;
-            tbl[idx[l]] = next;
-            ext2_write_block(cur, tbl);
-            if (l + 1 < depth) {          /* a new table starts empty */
-                memset(tbl, 0, g_block_size);
-                ext2_write_block(next, tbl);
+            /* (a new table starts empty) */
+            if ((l + 1 < depth && !ext2_write_block(next, g_zeros)) || !bc_rw(cur, idx[l] * 4, &next, 4, true)) {
+                ext2_free_block(next);
+                return 0;
             }
+            inode->i_blocks += g_sectors_per_block;
         }
         cur = next;
     }
-    kfree(tbl);
     return cur;
 }
 
@@ -1094,99 +1044,43 @@ uint32_t ext2_resolve_block(Ext2Inode *inode, uint32_t logical, bool alloc) {
  * File data read
  * ============================================================ */
 
-/* Read-only block mapping with the indirect tables cached for the whole
-   read: ext2_resolve_block() re-reads its single/double indirect table from
-   disk on every call -- up to three disk reads per data block of a large
-   file. Returns the physical block, 0 for a hole. */
-typedef struct {
-    uint32_t l1_blk;   /* cached singly-indirect table (i_block[12]) */
-    uint32_t dind_blk; /* cached doubly-indirect top table (i_block[13]) */
-    uint32_t l2_blk;   /* cached second-level table under it */
-    uint32_t tind_blk; /* cached triply-indirect top table (i_block[14]) */
-    uint32_t *l1, *dind, *l2, *tind;
-} Ext2MapCache;
+/* Bounce buffer for multi-block DMA reads (physically contiguous): one
+   user at a time. The live system's disk is RAM and needs none. */
+static KMutex g_run_mutex = KMUTEX_INIT("read buffer");
 
-static uint32_t ext2_map_ro(const Ext2Inode *inode, uint32_t logical, Ext2MapCache *mc)
-{
-    uint32_t ppb = g_block_size / 4;
-    if (logical < 12) {
-        block_bad(inode->i_block[logical], "inode, entry", logical, inode);
-        return inode->i_block[logical];
+/* `run` blocks of a file, one after another on the disk, into out */
+static bool read_run(uint32_t phys, uint32_t run, uint8_t *out) {
+    if (block_bad(phys + run - 1, "run of file blocks", run)) return false;
+    /* The disk may be behind the cache. A block that leaves the cache while
+       the disk is read was perhaps newer than what came from there: the
+       slot's count says so, and it is read again. */
+    uint32_t gen[EXT2_RUN_BLOCKS];
+    for (uint32_t r = 0; r < run; r++) gen[r] = __atomic_load_n(&g_bcache[bc_index(phys + r)].gen, __ATOMIC_ACQUIRE);
+    bool ok;
+    if (ahci_live()) ok = ahci_read(block_lba(phys), run * g_sectors_per_block, out);
+    else {
+        kmutex_lock(&g_run_mutex);
+        ok = ahci_read(block_lba(phys), run * g_sectors_per_block, g_run_buf);
+        if (ok) memcpy(out, g_run_buf, (uint64_t)run * g_block_size);
+        kmutex_unlock(&g_run_mutex);
     }
-    uint32_t l1_end = 12 + ppb;
-    if (logical < l1_end) {
-        uint32_t tb = inode->i_block[12];
-        if (!tb) return 0;
-        if (mc->l1_blk != tb) {
-            if (!ext2_read_block(tb, mc->l1)) return 0;
-            mc->l1_blk = tb;
-        }
-        block_bad(mc->l1[logical - 12], "table", tb, mc->l1);
-        return mc->l1[logical - 12];
+    for (uint32_t r = 0; r < run && ok; r++) {
+        uint8_t *to = out + (uint64_t)r * g_block_size;
+        if (bc_hit(phys + r, 0, to, g_block_size, false)) continue;
+        if (__atomic_load_n(&g_bcache[bc_index(phys + r)].gen, __ATOMIC_ACQUIRE) != gen[r]) ok = ext2_read_block(phys + r, to);
     }
-    uint32_t idx[3];
-    int depth = block_path(logical, idx);
-    if (depth < 2) return 0;
-    uint32_t top = inode->i_block[11 + depth];
-    if (depth == 3 && top) {
-        if (mc->tind_blk != top) {
-            if (!ext2_read_block(top, mc->tind)) return 0;
-            mc->tind_blk = top;
-        }
-        top = mc->tind[idx[0]];
-        idx[0] = idx[1];
-        idx[1] = idx[2];
-    }
-    if (!top) return 0;
-    if (mc->dind_blk != top) {
-        mc->dind_blk = 0;
-        if (!ext2_read_block(top, mc->dind)) return 0;
-        mc->dind_blk = top;
-    }
-    uint32_t leaf = mc->dind[idx[0]];
-    if (!leaf || block_bad(leaf, "table", top, mc->dind)) return 0;
-    if (mc->l2_blk != leaf) {
-        mc->l2_blk = 0;
-        if (!ext2_read_block(leaf, mc->l2)) return 0;
-        mc->l2_blk = leaf;
-    }
-    block_bad(mc->l2[idx[1]], "table", leaf, mc->l2);
-    return mc->l2[idx[1]];
+    return ok;
 }
 
-/* Physically contiguous bounce buffer for multi-block DMA reads. */
-#define EXT2_RUN_BLOCKS 64
-static uint8_t *g_run_buf = NULL;
-static uint32_t g_run_cap = 0; /* bytes */
-
+/* (the inode's lock is held, or everything; buf: the kernel's memory) */
 uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t len, void *buf) {
-    FS_GUARD();
     if (!inode || !buf || len == 0) return 0;
     const uint64_t size = isize(inode);
     if (offset >= size) return 0;
     if (len > size - offset) len = (uint32_t)(size - offset);
 
-    if (!g_run_buf) {
-        extern void *pmm_alloc_contiguous(uint32_t count);
-        uint32_t bytes = EXT2_RUN_BLOCKS * g_block_size;
-        void *run = pmm_alloc_contiguous((bytes + 4095) / 4096);  /* contiguous: one DMA */
-        g_run_buf = run ? (uint8_t *)P2V((uint64_t)(uintptr_t)run) : NULL;
-        g_run_cap = g_run_buf ? bytes : 0;
-    }
-
-    /* the pointer blocks and one of data: kept, they are the mutex's (five
-       allocations a read otherwise, and cores reading at once queued for
-       the heap) */
-    static uint8_t *work;
-    if (!work && !(work = (uint8_t *)kmalloc(5 * (uint64_t)g_block_size))) return 0;
-    Ext2MapCache mc;
-    memset(&mc, 0, sizeof(mc));
-    mc.l1 = (uint32_t *)work;
-    mc.dind = (uint32_t *)(work + g_block_size);
-    mc.l2 = (uint32_t *)(work + 2 * g_block_size);
-    mc.tind = (uint32_t *)(work + 3 * g_block_size);
-    uint8_t *block_buf = work + 4 * g_block_size;
-
+    Ext2Inode *ino = (Ext2Inode *)(uintptr_t)inode;      /* (only looked at: no alloc) */
+    const bool runs = g_run_buf || ahci_live();
     uint8_t *out = (uint8_t *)buf;
     uint32_t bytes_read = 0;
 
@@ -1197,7 +1091,7 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
         uint32_t chunk = g_block_size - block_offset;
         if (chunk > len - bytes_read) chunk = len - bytes_read;
 
-        uint32_t phys_block = ext2_map_ro(inode, logical_block, &mc);
+        uint32_t phys_block = ext2_resolve_block(ino, logical_block, false);
         if (phys_block == 0) {
             /* A hole (sparse file -- debugfs `write`, which builds the
                image, stores all-zero blocks that way), NOT end of file:
@@ -1205,7 +1099,7 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
                silently truncated every read spanning a hole; ld.so's
                whole-file first mmap of a large library then saw zeros
                where its .dynamic section is and crashed. */
-            for (uint32_t i = 0; i < chunk; i++) out[bytes_read + i] = 0;
+            memset(out + bytes_read, 0, chunk);
             bytes_read += chunk;
             continue;
         }
@@ -1213,37 +1107,19 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
         /* Whole blocks from a block boundary: extend over physically
            consecutive blocks and fetch the run with ONE disk command
            (it was one command per 4 KB block). */
-        if (block_offset == 0 && g_run_buf && len - bytes_read >= g_block_size) {
+        if (block_offset == 0 && runs && len - bytes_read >= 2 * g_block_size) {
             uint32_t want = (len - bytes_read) / g_block_size;
             if (want > EXT2_RUN_BLOCKS) want = EXT2_RUN_BLOCKS;
             uint32_t run = 1;
-            while (run < want && ext2_map_ro(inode, logical_block + run, &mc) == phys_block + run) run++;
+            while (run < want && ext2_resolve_block(ino, logical_block + run, false) == phys_block + run) run++;
             if (run > 1) {
-                /* the bounce buffer is shared: no preemption while in use */
-                uint64_t rflags;
-                __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-                bool ok = !block_bad(phys_block + run - 1, "run of file blocks", run, NULL) &&
-                          ahci_read(mbr_root_partition_lba() + phys_block * g_sectors_per_block,
-                                    run * g_sectors_per_block, g_run_buf);
-                if (ok) {
-                    /* the disk may be behind the cache (write-back) */
-                    for (uint32_t r = 0; r < run; r++) {
-                        const uint8_t *d = bcache_copy(phys_block + r);
-                        if (d) memcpy(g_run_buf + r * g_block_size, d, g_block_size);
-                    }
-                    memcpy(out + bytes_read, g_run_buf, run * g_block_size);
-                }
-                if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-                if (!ok) break;
+                if (!read_run(phys_block, run, out + bytes_read)) break;
                 bytes_read += run * g_block_size;
                 continue;
             }
         }
 
-        if (!ext2_read_cached_bytes(phys_block, block_offset, out + bytes_read, chunk)) {
-            if (!ext2_read_block(phys_block, block_buf)) break;
-            memcpy(out + bytes_read, block_buf + block_offset, chunk);
-        }
+        if (!bc_rw(phys_block, block_offset, out + bytes_read, chunk, false)) break;
         bytes_read += chunk;
     }
 
@@ -1260,18 +1136,17 @@ static void isize_set(Ext2Inode *inode, uint64_t size) {
     if ((inode->i_mode & 0xF000) != 0x8000) return;
     inode->i_dir_acl = (uint32_t)(size >> 32);
     if (size >= (1ULL << 31) && !(g_sb.s_feature_ro_compat & EXT2_FEAT_ROCOMPAT_LARGE_FILE)) {
+        ALLOC_GUARD();
         g_sb.s_feature_ro_compat |= EXT2_FEAT_ROCOMPAT_LARGE_FILE;
         ext2_write_sb();
     }
 }
 
+/* (the inode's lock is held exclusively, or everything; buf: the kernel's memory) */
 uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, uint32_t len, const void *buf) {
-    FS_GUARD();
     pcache_drop_inode(inum);   /* mapped copies of the old contents (kernel/vma.c) */
     const uint8_t *in = (const uint8_t *)buf;
     uint32_t bytes_written = 0;
-    static uint8_t *block_buf;             /* kept: the mutex's */
-    if (!block_buf && !(block_buf = (uint8_t *)kmalloc(g_block_size))) return 0;
 
     while (bytes_written < len) {
         uint64_t abs_pos = offset + bytes_written;
@@ -1287,15 +1162,8 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, 
         uint32_t phys_block = ext2_resolve_block(inode, logical_block, true);
         if (phys_block == 0) break; /* out of space */
 
-        if (fresh || !ext2_write_cached_bytes(phys_block, block_offset, in + bytes_written, chunk)) {
-            const uint8_t *whole = in + bytes_written;
-            if (chunk != g_block_size) {
-                if (fresh || !ext2_read_block(phys_block, block_buf)) memset(block_buf, 0, g_block_size);
-                memcpy(block_buf + block_offset, whole, chunk);
-                whole = block_buf;
-            }
-            ext2_write_block(phys_block, whole);
-        }
+        if (fresh && !ext2_write_block(phys_block, g_zeros)) break;
+        if (!bc_rw(phys_block, block_offset, (void *)(uintptr_t)(in + bytes_written), chunk, true)) break;
 
         bytes_written += chunk;
     }
@@ -1322,7 +1190,7 @@ uint32_t ext2_write_file_data(uint32_t inum, Ext2Inode *inode, uint64_t offset, 
    distinguish "doesn't exist" from "exists". */
 bool ext2_dir_lookup(const Ext2Inode *dir, const char *name,
                      uint32_t *out_inum, uint8_t *out_type) {
-    FS_GUARD();
+    FS_SHARED();
     if (!g_group_desc || !dir || !name || !out_inum) return false;
 
     uint32_t nlen = str_len_local(name);
@@ -1387,6 +1255,8 @@ typedef struct {
     char     name[DCACHE_NAME];
 } DCacheEnt;
 static DCacheEnt g_dcache[DCACHE_SLOTS];
+#define DC_SPINS 256                    /* a slot's bytes; the generation changes only with everybody else out */
+static Spinlock g_dc_spin[DC_SPINS] = { [0 ... DC_SPINS - 1] = SPINLOCK_INIT("name cache") };
 static uint32_t g_dcache_gen = 1;
 
 static void dcache_invalidate(void)
@@ -1408,26 +1278,30 @@ static bool ext2_dir_lookup_cached(uint32_t dir_inum, const Ext2Inode *dir, cons
     uint32_t h = 2166136261u ^ dir_inum;                 /* FNV-1a */
     for (uint32_t k = 0; k < len; k++) h = (h ^ (uint8_t)name[k]) * 16777619u;
     DCacheEnt *e = &g_dcache[h % DCACHE_SLOTS];
-    if (e->gen == g_dcache_gen && e->dir == dir_inum && e->len == len) {
-        bool same = true;
-        for (uint32_t k = 0; k < len; k++) if (e->name[k] != name[k]) { same = false; break; }
-        if (same) {
-            if (!e->inum) return false;
-            *out_inum = e->inum;
-            if (out_type) *out_type = e->type;
-            return true;
-        }
+    Spinlock *s = &g_dc_spin[h % DC_SPINS];
+    uint64_t f = spin_lock_irqsave(s);
+    uint32_t same = 0;
+    if (e->gen == g_dcache_gen && e->dir == dir_inum && e->len == len)
+        while (same < len && e->name[same] == name[same]) same++;
+    if (same == len) {
+        const uint32_t got = e->inum;
+        if (got && out_type) *out_type = e->type;
+        spin_unlock_irqrestore(s, f);
+        if (got) *out_inum = got;
+        return got != 0;
     }
-    uint32_t gen = g_dcache_gen;          /* the walk may wait for the disk */
+    spin_unlock_irqrestore(s, f);
     uint32_t inum = 0;
     uint8_t type = 0;
     bool ok = ext2_dir_lookup(dir, name, &inum, &type);
-    e->gen = gen;
+    f = spin_lock_irqsave(s);
+    e->gen = g_dcache_gen;
     e->dir = dir_inum;
     e->len = (uint8_t)len;
-    for (uint32_t k = 0; k < len; k++) e->name[k] = name[k];
+    memcpy(e->name, name, len);
     e->inum = ok ? inum : 0;
     e->type = type;
+    spin_unlock_irqrestore(s, f);
     if (!ok) return false;
     *out_inum = inum;
     if (out_type) *out_type = type;
@@ -1475,7 +1349,7 @@ static uint32_t ext2_rdev(const Ext2Inode *ip) {
 
 /* the name of inode `child` in directory `dir_inum` (mountinfo) */
 bool vfs_name_in_dir(uint32_t dir_inum, uint32_t child, char *name, uint32_t cap) {
-    FS_GUARD();
+    FS_SHARED();
     Ext2Inode d;
     if (!ext2_read_inode(dir_inum, &d) || (d.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return false;
     return ext2_dir_name_of(&d, child, name, cap);
@@ -1488,7 +1362,7 @@ bool vfs_name_in_dir(uint32_t dir_inum, uint32_t child, char *name, uint32_t cap
    has no path (false) -- a descriptor kept from before a chroot() leads
    nowhere. */
 bool vfs_dir_path(uint32_t inum, char *out, uint32_t cap) {
-    FS_GUARD();
+    FS_SHARED();
     if (!g_group_desc || cap < 2) return false;
     PATH_BUF(tmp);
     uint32_t pos = MAX_PATH - 1;      /* built backwards from the end */
@@ -1719,6 +1593,7 @@ bool ext2_mkdir(uint32_t parent_inum, Ext2Inode *parent, const char *name) {
     ext2_write_inode(parent_inum, parent);
 
     uint32_t new_inode_group = (new_inum - 1) / g_sb.s_inodes_per_group;
+    ALLOC_GUARD();
     g_group_desc[new_inode_group].bg_used_dirs_count++;
     g_gdt_dirty = true;
 
@@ -1798,37 +1673,49 @@ static void ext2_free_all_blocks(const Ext2Inode *inode) {
    gone. */
 typedef struct Pin { struct Pin *next; uint32_t inum, refs; bool orphan; } Pin;
 #define PIN_BUCKETS 1024
-static Pin *g_pins[PIN_BUCKETS];          /* under g_fs_mutex; as many as there are files in use (it was a
-                                             table of 4096: a program saving files fast enough filled it with
-                                             deleted ones, and nothing in the system could be opened) */
+static Pin *g_pins[PIN_BUCKETS];          /* as many as there are files in use (it was a table of 4096: a
+                                             program saving files fast enough filled it with deleted
+                                             ones, and nothing in the system could be opened) */
 static uint32_t g_pins_idle;              /* orphans without a holder: work for the flusher */
+static Spinlock g_pins_lock = SPINLOCK_INIT("inodes in use");
 
-static Pin **pin_slot(uint32_t inum) {
+static Pin **pin_slot(uint32_t inum) {    /* (g_pins_lock held) */
     Pin **p = &g_pins[inum % PIN_BUCKETS];
     while (*p && (*p)->inum != inum) p = &(*p)->next;
     return p;
 }
 
-/* false: out of memory */
+/* false: out of memory. (The inode cannot go meanwhile: the caller found it
+   in this hold of g_fs_lock, or has it pinned already) */
 bool ext2_pin_inode(uint32_t inum) {
-    FS_GUARD();
-    Pin **slot = pin_slot(inum), *p = *slot;
-    if (!p) {
-        p = (Pin *)kmalloc(sizeof(Pin));
-        if (!p) return false;
-        *p = (Pin){ .inum = inum };
-        *slot = p;
-    } else if (p->orphan && !p->refs) g_pins_idle--;
-    p->refs++;
-    return true;
+    Pin *fresh = NULL;
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&g_pins_lock);
+        Pin **slot = pin_slot(inum), *p = *slot;
+        if (!p && fresh) { *slot = p = fresh; fresh = NULL; }
+        if (p) {
+            if (p->orphan && !p->refs) g_pins_idle--;
+            p->refs++;
+        }
+        spin_unlock_irqrestore(&g_pins_lock, f);
+        if (p) { if (fresh) kfree(fresh); return true; }
+        fresh = (Pin *)kmalloc(sizeof(Pin));
+        if (!fresh) return false;
+        *fresh = (Pin){ .inum = inum };
+    }
 }
 
 static void ext2_destroy_inode(uint32_t inum, Ext2Inode *inode);
 
-static void pin_reap(Pin **slot) {
-    Pin *p = *slot;
-    uint32_t inum = p->inum;
-    *slot = p->next;
+/* a deleted file nobody holds: gone for good */
+static void pin_reap(uint32_t inum) {
+    FS_GUARD();
+    uint64_t f = spin_lock_irqsave(&g_pins_lock);
+    Pin **slot = pin_slot(inum), *p = *slot;
+    if (p && p->orphan && !p->refs) { *slot = p->next; g_pins_idle--; }
+    else p = NULL;                         /* (held again, or somebody else's done) */
+    spin_unlock_irqrestore(&g_pins_lock, f);
+    if (!p) return;
     kfree(p);
     Ext2Inode inode;
     if (ext2_read_inode(inum, &inode)) ext2_destroy_inode(inum, &inode);
@@ -1837,21 +1724,40 @@ static void pin_reap(Pin **slot) {
 /* now: a deleted file goes at once with its last holder (close()); else the
    flusher does it, for callers that should not wait for a disk */
 static void unpin(uint32_t inum, bool now) {
+    Pin *gone = NULL;
+    bool reap = false;
+    uint64_t f = spin_lock_irqsave(&g_pins_lock);
     Pin **slot = pin_slot(inum), *p = *slot;
-    if (!p || !p->refs || --p->refs) return;
-    if (!p->orphan) { *slot = p->next; kfree(p); }
-    else if (now) pin_reap(slot);
-    else g_pins_idle++;
+    if (p && p->refs && !--p->refs) {
+        if (!p->orphan) { *slot = p->next; gone = p; }
+        else { g_pins_idle++; reap = true; }
+    }
+    spin_unlock_irqrestore(&g_pins_lock, f);
+    if (gone) kfree(gone);
+    if (reap && now && !krw_shared(&g_fs_lock)) pin_reap(inum);
 }
-void ext2_unpin_inode(uint32_t inum) { FS_GUARD(); unpin(inum, false); }
+void ext2_unpin_inode(uint32_t inum) { unpin(inum, false); }
+
+/* the last name went: does somebody hold the inode yet? Then it goes with
+   the last of them. */
+static bool pin_orphan(uint32_t inum) {
+    uint64_t f = spin_lock_irqsave(&g_pins_lock);
+    Pin *p = *pin_slot(inum);
+    if (p) p->orphan = true;
+    spin_unlock_irqrestore(&g_pins_lock, f);
+    return p != NULL;
+}
 
 /* flusher thread: free orphaned inodes nothing maps any more */
 static void ext2_reap_orphans(void) {
-    for (int b = 0; b < PIN_BUCKETS && g_pins_idle; b++)
-        for (Pin **s = &g_pins[b]; *s; ) {
-            if ((*s)->orphan && !(*s)->refs) { g_pins_idle--; pin_reap(s); }
-            else s = &(*s)->next;
-        }
+    for (int b = 0; b < PIN_BUCKETS && __atomic_load_n(&g_pins_idle, __ATOMIC_RELAXED); ) {
+        uint32_t inum = 0;
+        uint64_t f = spin_lock_irqsave(&g_pins_lock);
+        for (const Pin *p = g_pins[b]; p && !inum; p = p->next) if (p->orphan && !p->refs) inum = p->inum;
+        spin_unlock_irqrestore(&g_pins_lock, f);
+        if (inum) pin_reap(inum);
+        else b++;
+    }
 }
 
 /* The entry called `name` in dir, wherever it is (only the first twelve
@@ -1964,15 +1870,12 @@ static void drop_link(uint32_t inum, Ext2Inode *ip) {
     if (ip->i_links_count > 0) ip->i_links_count--;
     if ((ip->i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
         ip->i_links_count = 0;
+        ALLOC_GUARD();
         uint32_t g = (inum - 1) / g_sb.s_inodes_per_group;
         if (g_group_desc[g].bg_used_dirs_count > 0) g_group_desc[g].bg_used_dirs_count--;
         g_gdt_dirty = true;
     }
-    if (ip->i_links_count == 0) {
-        Pin *p = *pin_slot(inum);
-        if (!p) { ext2_destroy_inode(inum, ip); return; }
-        p->orphan = true;
-    }
+    if (ip->i_links_count == 0 && !pin_orphan(inum)) { ext2_destroy_inode(inum, ip); return; }
     ip->i_ctime = (uint32_t)rtc_get_unix_time();
     ext2_write_inode(inum, ip);
 }
@@ -2081,7 +1984,7 @@ bool ext2_create_symlink(uint32_t dir_inum, Ext2Inode *dir, const char *name, co
 /* Reads a symlink's target into buf (NUL-terminated). Returns the
    length copied, 0 on failure. */
 uint32_t ext2_read_symlink(const Ext2Inode *link, char *buf, uint32_t bufsize) {
-    FS_GUARD();
+    FS_SHARED();
     if (!link || !buf || bufsize == 0) return 0;
 
     uint32_t len = link->i_size;
@@ -2137,7 +2040,7 @@ static bool ext2_lookup_path(const char *path, uint32_t *out_inum, Ext2Inode *ou
 /* the process's root as lookups start at it: the root inode, or what is
    mounted over it -- ".." at either stays there */
 bool at_root(uint32_t ino) {
-    FS_GUARD();
+    FS_SHARED();
     uint32_t r = sandbox_lookup_root();
     if (ino == r) return true;
     const void *c = NULL;
@@ -2400,7 +2303,6 @@ static VfsFile *alloc_device_file(const char *name, uint32_t size,
    Root's only (on the host): the login manager and init open them and
    hand the fds to the display server they start. */
 bool vfs_display_device_denied(const char *path) {
-    FS_GUARD();
     if (str_compare(path, "/dev/input/kbd") != 0 && str_compare(path, "/dev/input/mice") != 0 &&
         str_compare(path, "/dev/fb0") != 0 && str_compare(path, "/dev/usb0") != 0 &&
         str_compare(path, "/proc/sysrq-trigger") != 0 && str_compare(path, "/dev/kmsg") != 0 &&
@@ -2446,8 +2348,16 @@ static VfsFile *open_drm(const char *path, uint32_t flags) {
     return NULL;
 }
 
+/* what may make a file or empty one is alone; other opens are not */
+static inline KRwLock *fs_open_begin(uint32_t flags) {
+    if (flags & (VFS_O_CREATE | VFS_O_TRUNC)) krw_lock(&g_fs_lock); else krw_lock_shared(&g_fs_lock);
+    return &g_fs_lock;
+}
+static inline void fs_open_end(KRwLock **l) { krw_unlock_shared(*l); }     /* (either kind) */
+#define FS_OPEN(flags) KRwLock *_fs_open __attribute__((cleanup(fs_open_end), unused)) = fs_open_begin(flags)
+
 static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
-    FS_GUARD();
+    FS_OPEN(flags);
     if (vfs_display_device_denied(path)) return NULL;
     /* Device nodes first -- exact or suffix match (handles relative
        paths), byte-identical behavior to the previous FAT32 driver. */
@@ -2708,7 +2618,6 @@ static void vfs_close_raw(VfsFile *file) {
     kstr_put(file->path);
     file->path = NULL;
     if (file->node.first_cluster < 0xFFFFFF00u) {
-        FS_GUARD();
         if (file->flags & VFS_F_PINNED) unpin(file->node.first_cluster, true);
         kfree(file);
         return;
@@ -2780,6 +2689,7 @@ static uint32_t sysfs_drm_attr(uint32_t kind, char *o, uint32_t cap)
     return n;
 }
 
+#define IS_USER(p) ((uint64_t)(uintptr_t)(p) < 0x0000800000000000ULL)
 int vfs_read(VfsFile *file, void *buf, uint32_t size) {
     if (!file || !buf) return -1;
     if (IS_DRM_DEV(file->node.first_cluster)) return -1; /* ioctl/mmap only */
@@ -2932,7 +2842,23 @@ int vfs_read(VfsFile *file, void *buf, uint32_t size) {
         return 0;
     }
 
-    FS_GUARD();
+    if (size && IS_USER(buf)) {           /* a program's memory (the ELF loader): not in the file's lock */
+        uint8_t *kb = (uint8_t *)kmalloc(size < 65536 ? size : 65536);
+        if (!kb) return -1;
+        uint32_t done = 0;
+        while (done < size) {
+            uint32_t want = size - done < 65536 ? size - done : 65536;
+            int n = vfs_read(file, kb, want);
+            if (n <= 0) { if (!done && n < 0) { kfree(kb); return n; } break; }
+            memcpy((uint8_t *)buf + done, kb, (uint32_t)n);
+            done += (uint32_t)n;
+            if ((uint32_t)n < want) break;
+        }
+        kfree(kb);
+        return (int)done;
+    }
+    FS_SHARED();
+    INO_SHARED(file->node.first_cluster);
     Ext2Inode inode;
     if (!ext2_read_inode(file->node.first_cluster, &inode)) return -1;
     uint32_t n = ext2_read_file_data(&inode, file->offset, size, buf);
@@ -3064,8 +2990,10 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
 
     if (!(file->flags & VFS_O_WRITE)) return -1;
     if (size == 0) return 0;
+    if (IS_USER(buf)) return -14;         /* (file_io() brings a kernel copy) */
 
-    FS_GUARD();
+    FS_SHARED();
+    INO_EXCL(file->node.first_cluster);
     Ext2Inode inode;
     if (!ext2_read_inode(file->node.first_cluster, &inode)) return -1;
     /* O_APPEND: every write at the end as it is now (only open() used to
@@ -3084,8 +3012,17 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
  * VFS API -- seek / tell
  * ============================================================ */
 
+/* Whoever reads, writes or seeks at an open file's position (and leaves a
+   new one) holds this, outside the filesystem's own locks. */
+#define POS_LOCKS 64
+static KMutex g_pos[POS_LOCKS] = { [0 ... POS_LOCKS - 1] = KMUTEX_INIT("file position") };
+KMutex *vfs_pos_mutex(const VfsFile *f) {
+    const uint64_t a = (uint64_t)(uintptr_t)(f->pos ? (const void *)f->pos : (const void *)f);
+    return &g_pos[(a >> 5 ^ a >> 11) % POS_LOCKS];
+}
+static inline void pos_unlock(KMutex **m) { kmutex_unlock(*m); }
+
 int vfs_seek(VfsFile *file, int64_t offset, int whence) {
-    FS_GUARD();
     if (!file) return -1;
     int64_t new_offset;
     switch (whence) {
@@ -3100,7 +3037,6 @@ int vfs_seek(VfsFile *file, int64_t offset, int whence) {
 }
 
 uint64_t vfs_tell(VfsFile *file) {
-    FS_GUARD();
     return file ? file->offset : 0;
 }
 
@@ -3177,7 +3113,7 @@ static bool create_node(const char *path, uint16_t mode, uint8_t ft) {
    everyone else, root always. A path that doesn't exist answers true: creating it is
    the directory's business (may_write_dir). */
 bool vfs_may_access(const char *path, uint32_t want) {
-    FS_GUARD();
+    FS_SHARED();
     uint32_t uid = current_uid_or_root();
     if (uid == 0 || !want) return true;
     uint32_t inum;
@@ -3366,7 +3302,7 @@ static int vfs_delete_raw(const char *path) {
 
 /* statfs(): the filesystem's size and what is free */
 void vfs_statfs(uint64_t *bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *files, uint64_t *ffree) {
-    FS_GUARD();
+    ALLOC_GUARD();
     *bsize = g_block_size;
     *blocks = g_sb.s_blocks_count;
     *bfree = g_sb.s_free_blocks_count;
@@ -3494,7 +3430,7 @@ static bool supply_hidden(const char *path) {
 }
 
 bool vfs_stat(const char *path, VfsStat *out) {
-    FS_GUARD();
+    FS_SHARED();
     if (!out) return false;
     if (proc_pid_stat(path, out, false)) return true;
     if (backlight_hidden(path) || supply_hidden(path)) return false;
@@ -3506,7 +3442,7 @@ bool vfs_stat(const char *path, VfsStat *out) {
 }
 
 bool vfs_lstat(const char *path, VfsStat *out) {
-    FS_GUARD();
+    FS_SHARED();
     if (!out) return false;
     if (proc_pid_stat(path, out, true)) return true;
     if (backlight_hidden(path) || supply_hidden(path)) return false;
@@ -3525,7 +3461,7 @@ bool vfs_lstat(const char *path, VfsStat *out) {
 }
 
 int vfs_readlink(const char *path, char *buf, uint32_t cap) {
-    FS_GUARD();
+    FS_SHARED();
     uint32_t inum;
     Ext2Inode inode;
     if (!ext2_lookup_nofollow(path, &inum, &inode, NULL)) return -1;
@@ -3579,7 +3515,7 @@ static int vfs_link_raw(const char *oldpath, const char *newpath) {
 bool vfs_fstat(const VfsFile *file, VfsStat *out) {
     const uint32_t inum = file->node.first_cluster;
     if (!inum || inum >= 0xFFFFFF00u) return false;
-    FS_GUARD();
+    FS_SHARED();
     Ext2Inode inode;
     if (!ext2_read_inode(inum, &inode)) return false;
     fill_stat(out, "/", inum, &inode);
@@ -3623,7 +3559,7 @@ static void fill_stat(VfsStat *out, const char *path, uint32_t inum, const Ext2I
  * ============================================================ */
 
 bool vfs_readdir(const char *path, void (*callback)(VfsNode *node)) {
-    FS_GUARD();
+    FS_SHARED();
     if (!callback) return false;
 
     uint32_t dir_inum;
@@ -3808,8 +3744,10 @@ static uint8_t ext2_ft_to_dt(uint8_t ft) {
  * contract the FAT32 implementation had.
  */
 int vfs_getdents(VfsFile *file, void *dirp, uint32_t count) {
-    FS_GUARD();
     if (!file || !file->node.is_dir || !dirp) return -1;
+    KMutex *pm __attribute__((cleanup(pos_unlock))) = vfs_pos_mutex(file);
+    kmutex_lock(pm);
+    FS_SHARED();
 
     /* Virtual DRM directory: /sys/dev/char/226:{0,128}/device/drm lists
        "card0" and "renderD128" (one PCI device, both its nodes, as on
@@ -4015,7 +3953,7 @@ static void in_file(VfsFile *f, uint32_t mask) {
 VfsFile *vfs_open_flags(const char *path, uint32_t flags) {
     if (str_compare(path, "/dev/dri/renderD128") == 0 || str_compare(path, "/dev/dri/card0") == 0)
         return open_drm(path, flags);
-    FS_GUARD();
+    FS_OPEN(flags);
     VfsFile *f = vfs_open_flags_raw(path, flags);
     if (f && inotify_active() && f->node.first_cluster && f->node.first_cluster < 0xFFFFFF00u) {
         InWhere w;
@@ -4029,7 +3967,7 @@ VfsFile *vfs_open_flags(const char *path, uint32_t flags) {
 
 void vfs_close(VfsFile *file) {
     if (file && inotify_active() && file->node.first_cluster && file->node.first_cluster < 0xFFFFFF00u) {
-        FS_GUARD();
+        FS_SHARED();
         in_file(file, (file->flags & VFS_O_WRITE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     }
     vfs_close_raw(file);
@@ -4039,7 +3977,7 @@ int vfs_write(VfsFile *file, const void *buf, uint32_t size) {
     int r = vfs_write_raw(file, buf, size);
     /* (files only: a write to the sound card waited here for whoever was
        writing to the disk -- the sound was gone for a second) */
-    if (r > 0 && file->node.first_cluster < 0xFFFFFF00u && inotify_active()) { FS_GUARD(); in_file(file, IN_MODIFY); }
+    if (r > 0 && file->node.first_cluster < 0xFFFFFF00u && inotify_active()) { FS_SHARED(); in_file(file, IN_MODIFY); }
     return r;
 }
 

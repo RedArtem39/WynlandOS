@@ -149,6 +149,20 @@ void stuck_mutex(KMutex *m, Thread *waiter)
     who("STUCK:   holds: ", o);
 }
 
+void stuck_rwlock(KRwLock *l, Thread *waiter)
+{
+    extern void uint_to_str(uint64_t v, char *b);
+    static volatile int n;
+    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 24) return;
+    char b[24];
+    serial_write_string("STUCK: 3 s without the lock ");
+    serial_write_string(l->name);
+    serial_write_string(", readers "); uint_to_str(l->readers, b); serial_write_string(b);
+    serial_write_string("\r\n");
+    who("STUCK:   waits: ", waiter);
+    who("STUCK:   holds: ", l->owner);
+}
+
 /* The big kernel lock held for 3 s in one go, from the clock of two cores
    (one may be the holder): where the holder is (an NMI), then the log to
    the stick -- its own thread needs the big lock for that. */

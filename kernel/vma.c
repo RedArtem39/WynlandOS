@@ -180,7 +180,22 @@ void vma_print_stack(Process *proc, uint64_t rsp)
    separate disk commands (each polled with interrupts off) where the old
    whole-file read took a few hundred; startup got slower than before. */
 #define FILE_READAHEAD_PAGES 32
-static uint8_t *g_ra_buf;   /* FILE_READAHEAD_PAGES pages; faults run with interrupts off */
+
+/* read-ahead buffers of that many pages: a fault takes a free one */
+#define RA_BUFS 8
+static uint8_t *g_ra[RA_BUFS];
+static bool g_ra_busy[RA_BUFS];
+static int ra_take(void)
+{
+    for (int i = 0; i < RA_BUFS; i++) {
+        if (__atomic_exchange_n(&g_ra_busy[i], true, __ATOMIC_ACQUIRE)) continue;
+        if (g_ra[i] || (g_ra[i] = (uint8_t *)kmalloc(FILE_READAHEAD_PAGES * PAGE_SIZE))) return i;
+        __atomic_store_n(&g_ra_busy[i], false, __ATOMIC_RELEASE);
+        break;
+    }
+    return -1;
+}
+static void ra_give(const int *i) { if (*i >= 0) __atomic_store_n(&g_ra_busy[*i], false, __ATOMIC_RELEASE); }
 
 static uint64_t pte_flags_for(const VMA *v)
 {
@@ -421,6 +436,7 @@ static bool oom_kill(void)
 {
     Process *best = NULL;
     int64_t best_score = 0;
+    bool busy = false;
     uint64_t best_pages = 0, total = pmm_get_total_memory() / PAGE_SIZE;
     for (Process *p = process_list_head(); p; p = p->next) {
         if (p->pid <= 2 || !p->pml4 || p->exited || p->vfork_shared || p->oom_score_adj <= -1000) continue;
@@ -429,7 +445,7 @@ static bool oom_kill(void)
            hungry one is just the one to look at): it sleeps, nothing changes */
         bool got = kmutex_trylock(p->mm);
         Thread *o = got ? NULL : (Thread *)__atomic_load_n(&p->mm->owner, __ATOMIC_ACQUIRE);
-        if (!got && !(o && o->mem_waiting)) continue;
+        if (!got && !(o && o->mem_waiting)) { busy = true; continue; }
         uint64_t n = p->pml4 && !p->exited ? own_pages(p->pml4) : 0;
         if (got) kmutex_unlock(p->mm);
         int64_t score = (int64_t)(n * 1000 / (total ? total : 1)) + p->oom_score_adj;
@@ -437,6 +453,12 @@ static bool oom_kill(void)
         if (n < 2048 || (best && score <= best_score)) continue;     /* under 8 MB: nothing to win */
         best = p; best_score = score; best_pages = n;
     }
+    /* One could not be looked at, its memory being changed just now -- and
+       that is the hungry one as a rule: another look in a moment, a few times
+       (a python of 100 MB was ended for a program that had 1100). */
+    static uint32_t s_again;
+    if (busy && s_again < 25) { s_again++; g_oom_want = true; return false; }
+    s_again = 0;
     if (!best) return false;
     char b[24];
     extern void uint_to_str(uint64_t val, char *buf);
@@ -502,10 +524,15 @@ void memd_thread(void *arg)
         /* the programs' part is gone (pmm_alloc_user_page()) */
         uint64_t keep = pmm_get_total_memory() / 16 < (32ull << 20) ? pmm_get_total_memory() / 16 : 32ull << 20;
         dry = free < keep + (2ull << 20) ? dry + 1 : 0;
+        /* a program bigger than the RAM keeps it full while its pages go to
+           the swap and come back: slow, not out of memory. (It was ended
+           after a second of that, two thirds of the swap still free.) */
+        static uint64_t swapped_out;
+        if (swap_progress(&swapped_out)) dry = 0;
         if ((dry >= (swap_enabled() ? 50u : 5u) || g_oom_want) && timer_get_ms() - g_oom_ms > 1500) {
-            if (free < low) oom_kill();
             dry = 0;
             g_oom_want = false;
+            if (free < low) oom_kill();       /* (may want another look: g_oom_want) */
         }
     }
 }
@@ -720,7 +747,7 @@ void shmap_sync_range(Process *proc, uint64_t start, uint64_t end)
 /* file-backed: the faulting page and the following not-yet-present pages
    of the same VMA, read in one go (up to the mapped length; past it, and
    past the end of the file, pages stay zero) */
-static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
+static bool fault_in_file_held(Process *proc, VMA *v, uint64_t page)
 {
     if (v->flags & VMA_SHARED) return fault_in_shared(proc, v, page);
     /* whole pages of an ext2 file go through the page cache */
@@ -759,10 +786,11 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
         }
     }
 
-    if (!g_ra_buf) g_ra_buf = (uint8_t *)kmalloc(FILE_READAHEAD_PAGES * PAGE_SIZE);
+    const int ra __attribute__((cleanup(ra_give))) = ra_take();
+    uint8_t *const ra_buf = ra < 0 ? NULL : g_ra[ra];
 
     uint32_t npages = 1;
-    if (g_ra_buf) {
+    if (ra_buf) {
         while (npages < FILE_READAHEAD_PAGES) {
             uint64_t a = page + (uint64_t)npages * PAGE_SIZE;
             if (a >= v->end || (vmm_get_pte_raw(proc->pml4, a) & (PAGE_PRESENT | PAGE_SWAPPED))) break;
@@ -777,7 +805,7 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
         if (want > (uint64_t)npages * PAGE_SIZE) want = (uint64_t)npages * PAGE_SIZE;
     }
 
-    uint8_t *buf = g_ra_buf;
+    uint8_t *buf = ra_buf;
     uint8_t *single = NULL;
     if (!buf) {                       /* no read-ahead buffer: just this page */
         single = (uint8_t *)zeroed_frame();
@@ -787,9 +815,10 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
 
     int32_t got = 0;
     if (want) {
-        VfsFile *f = (VfsFile *)v->file->vf;
-        if (vfs_seek(f, (int64_t)(v->file_off + in_vma), 0) >= 0)
-            got = vfs_read(f, buf, (uint32_t)want);
+        VfsFile f;                    /* (its own offset: others fault on the same file) */
+        memcpy(&f, cf, sizeof f);
+        if (vfs_seek(&f, (int64_t)(v->file_off + in_vma), 0) >= 0)
+            got = vfs_read(&f, buf, (uint32_t)want);
         if (got < 0) got = 0;
     }
 
@@ -829,12 +858,23 @@ static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
     return true;
 }
 
-/* A file page, a page in swap, and making room when RAM is out all need
-   the filesystem's mutex (the disk, the block cache) -- and taking it may
-   sleep, the big lock given back meanwhile: another thread may unmap the
-   very VMA. So it is taken first, and everything looked up again after
-   (the loop); held, nothing here sleeps any more. */
-extern KMutex g_fs_mutex;
+/* What is read and what goes into the page cache: one step for whoever
+   writes to the file (drivers/fs/ext2.c) */
+static bool fault_in_file(Process *proc, VMA *v, uint64_t page)
+{
+    extern void ext2_hold_data(uint32_t inum), ext2_drop_data(uint32_t inum);
+    const uint32_t inum = ((const VfsFile *)v->file->vf)->node.first_cluster;
+    const bool disk = inum && inum < 0xFFFFFF00u;
+    if (disk) ext2_hold_data(inum);
+    bool ok = fault_in_file_held(proc, v, page);
+    if (disk) ext2_drop_data(inum);
+    return ok;
+}
+
+/* A page in swap, and making room when RAM is out, need the swap's mutex --
+   and taking it may sleep: it is taken first, and everything looked up
+   again after (the loop). The process's own memory lock is held throughout. */
+extern KMutex g_swap_mutex;               /* kernel/swap.c */
 bool mem_wait(void);
 
 static bool fault_in(Process *proc, uint64_t addr, uint32_t access);
@@ -910,8 +950,8 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
             break;
         }
         bool is_file = !swapped && (v->flags & VMA_FILE) && v->file;
-        if ((swapped || is_file) && !locked && !kmutex_held(&g_fs_mutex)) {
-            kmutex_lock(&g_fs_mutex);
+        if (swapped && !locked && !kmutex_held(&g_swap_mutex)) {
+            kmutex_lock(&g_swap_mutex);
             locked = true;
             continue;                          /* everything again */
         }
@@ -924,13 +964,13 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
                too slow), then all of it again */
             why = 6;
             if (swap_enabled()) {
-                if (!locked && !kmutex_held(&g_fs_mutex)) { kmutex_lock(&g_fs_mutex); locked = true; }
+                if (!locked && !kmutex_held(&g_swap_mutex)) { kmutex_lock(&g_swap_mutex); locked = true; }
                 if (swap_reclaim(256)) continue;
             }
             /* nothing to put out (or the swap is full): a moment for
-               memd_thread() to end the biggest program, the filesystem
+               memd_thread() to end the biggest program, the swap
                let go meanwhile */
-            if (locked) { kmutex_unlock(&g_fs_mutex); locked = false; }
+            if (locked) { kmutex_unlock(&g_swap_mutex); locked = false; }
             if (!mem_wait()) break;            /* out of memory: the access faults for real */
             continue;
         }
@@ -938,7 +978,8 @@ static bool fault_in(Process *proc, uint64_t addr, uint32_t access)
         ok = true;
         break;
     }
-    if (locked) kmutex_unlock(&g_fs_mutex);
+    if (locked) kmutex_unlock(&g_swap_mutex);
+    if (ok) { Thread *ct = sched_current(); if (ct) ct->mem_wait_ms = 0; }     /* (the next wait is another one) */
     if (!ok && why >= 4) {   /* the kernel failing the program, not the program's own fault */
         extern void uint_to_hex(uint64_t val, char *buf);
         char b[24];

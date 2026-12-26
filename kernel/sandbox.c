@@ -757,12 +757,12 @@ int64_t sandbox_unshare(uint64_t flags) {
         if (!mn) { if (un) kfree(un); if (pn) kfree(pn); return -ENOMEM; }
     }
     if (mn) {                    /* (another thread may be looking a name up) */
-        extern KMutex g_fs_mutex;
-        kmutex_lock(&g_fs_mutex);
+        extern KRwLock g_fs_lock;
+        krw_lock(&g_fs_lock);
         MntNs *was = p->mntns;
         p->mntns = mn;
         mntns_unref(was);
-        kmutex_unlock(&g_fs_mutex);
+        krw_unlock(&g_fs_lock);
     }
     if (un) {                    /* the new user namespace's creator has every capability in it */
         p->userns = un;
@@ -985,9 +985,9 @@ static bool g_tmp_cleaned;
 
 /* The mounts are what path lookups walk, and those hold the filesystem's
    mutex, not the big lock: under it they change too (it nests). */
-extern KMutex g_fs_mutex;
-static inline int mnt_step_begin(void) { kmutex_lock(&g_fs_mutex); return 0; }
-static inline void mnt_step_end(int *x) { (void)x; kmutex_unlock(&g_fs_mutex); }
+extern KRwLock g_fs_lock;
+static inline int mnt_step_begin(void) { krw_lock(&g_fs_lock); return 0; }
+static inline void mnt_step_end(int *x) { (void)x; krw_unlock(&g_fs_lock); }
 #define MNT_STEP() int _mnt_step __attribute__((cleanup(mnt_step_end), unused)) = mnt_step_begin()
 
 /* as root, at the real root (whoever asks, wherever its root is) */
@@ -1102,11 +1102,11 @@ void sandbox_mnt_reap(void) {
     }
     while (g_nreap > 0) {
         char p[40];
-        kmutex_lock(&g_fs_mutex);
+        krw_lock(&g_fs_lock);
         int i = --g_nreap, k = 0;
         while (g_reap[i][k]) { p[k] = g_reap[i][k]; k++; }
         p[k] = 0;
-        kmutex_unlock(&g_fs_mutex);
+        krw_unlock(&g_fs_lock);
         kernel_fs(true);
         rm_rf(p, 0);
         kernel_fs(false);

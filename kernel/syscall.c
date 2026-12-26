@@ -1798,10 +1798,18 @@ static void proc_root_path(char *path) {
     str_copy(path, t);
 }
 
+/* /dev/null and its like: nothing behind them, no lock needed at all */
+static bool plain_dev(uint32_t fc) { return fc == DEV_NULL || fc == DEV_ZERO || fc == DEV_URANDOM; }
+static bool plain_dev_path(const char *path) {
+    return str_compare(path, "/dev/null") == 0 || str_compare(path, "/dev/zero") == 0 ||
+           str_compare(path, "/dev/urandom") == 0 || str_compare(path, "/dev/random") == 0;
+}
+
 /* A name the disk alone answers for. The others -- /proc (wherever it is
    mounted), /sys, /dev, the file the kernel makes up -- look at processes,
    drivers and terminals, and those are still the big lock's. */
 static bool path_on_disk(const char *path) {
+    if (plain_dev_path(path)) return true;
     if (path_is_under(path, "/dev/") || path_is_under(path, "/sys") || str_compare(path, "/etc/mtab") == 0) return false;
     for (const char *q = path; *q; q++)
         if (q[0] == '/' && q[1] == 'p' && q[2] == 'r' && q[3] == 'o' && q[4] == 'c' && (q[5] == '/' || !q[5])) return false;
@@ -1817,9 +1825,10 @@ static int64_t user_path_at(int dirfd, uint64_t up, char *out) {
 }
 
 /* what is looked up and what is then done with it: one step for the others */
-extern KMutex g_fs_mutex;
-static inline int fs_step_begin(void) { kmutex_lock(&g_fs_mutex); return 0; }
-static inline void fs_step_end(int *x) { (void)x; kmutex_unlock(&g_fs_mutex); }
+extern KRwLock g_fs_lock;                       /* drivers/fs/ext2.c */
+extern KMutex *vfs_pos_mutex(const VfsFile *f);
+static inline int fs_step_begin(void) { krw_lock(&g_fs_lock); return 0; }
+static inline void fs_step_end(int *x) { (void)x; krw_unlock(&g_fs_lock); }
 #define FS_STEP() int _fs_step __attribute__((cleanup(fs_step_end), unused)) = fs_step_begin()
 
 static int64_t user_path_at_raw(int dirfd, uint64_t up, char *out) {
@@ -2633,7 +2642,7 @@ static void fd_release(VfsFile *vf) {
     if (last) vf->closed = false;
     spin_unlock_irqrestore(&g_fdtab_lock, f);
     if (!last) return;
-    if (vf->node.first_cluster >= 0xFFFFFF00u) bkl_lock();
+    if (vf->node.first_cluster >= 0xFFFFFF00u && !plain_dev(vf->node.first_cluster)) bkl_lock();
     kfile_close(vf);
 }
 
@@ -3676,7 +3685,9 @@ static int64_t open_file(const char *path, int linux_flags, uint32_t vfs_flags, 
         /* what is checked is what is opened. (Not for a device: a GPU node's
            open takes the driver's mutex, and that comes first.) */
         const bool step = path_on_disk(path);
-        if (step) kmutex_lock(&g_fs_mutex);
+        if (plain_dev_path(path)) vfs_flags &= ~(VFS_O_CREATE | VFS_O_TRUNC);         /* "> /dev/null" */
+        const bool alone = vfs_flags & (VFS_O_CREATE | VFS_O_TRUNC);     /* (as vfs_open_flags() will want it) */
+        if (step) { if (alone) krw_lock(&g_fs_lock); else krw_lock_shared(&g_fs_lock); }
         int64_t r = open_precheck(path, linux_flags);
         /* before opening: O_TRUNC acts inside vfs_open_flags() */
         if (r >= 0 && !vfs_may_access(path, ((vfs_flags & 0x01) ? 4u : 0u) | ((vfs_flags & 0x1A) ? 2u : 0u))) r = -13;   /* -EACCES */
@@ -3690,7 +3701,7 @@ static int64_t open_file(const char *path, int linux_flags, uint32_t vfs_flags, 
             if ((vfs_flags & VFS_O_EXCL) && vfs_lstat(path, &there)) r = -17;
             else r = (vfs_flags & 0x04) ? create_errno(path) : -2;
         }
-        if (step) kmutex_unlock(&g_fs_mutex);
+        if (step) krw_unlock_shared(&g_fs_lock);          /* (either kind) */
         if (!file) return r;
     }
     remember_path(file, path);
@@ -3706,16 +3717,15 @@ static int64_t open_file(const char *path, int linux_flags, uint32_t vfs_flags, 
 }
 
 /* read()/write() on an ext2 file: through a kernel buffer, outside the big
-   lock. The filesystem's mutex is held for each piece's disk work: it
+   lock. The filesystem's locks are held for each piece's disk work: it
    touches no user memory there. The copies to and from the
-   user are made outside the mutex: one may fault, and a fault that waits
+   user are made outside them: one may fault, and a fault that waits
    for another lock of the process's (its memory) while everybody else
    waits for the disk is a deadlock. The file stays: fd_hold(). */
 #define FILE_RW_CHUNK (128 * 1024)
 #define AT_POS (~0ULL)
 /* at: where in the file; AT_POS: at its position, which moves on */
 static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, uint64_t at) {
-    extern KMutex g_fs_mutex;
     if (len == 0) return is_write && at == AT_POS ? vfs_write(f, (const void *)ubuf, 0) : 0;
     const bool disk = f->node.first_cluster < 0xFFFFFF00u;   /* (else a device's node) */
     if (at != AT_POS) {
@@ -3740,7 +3750,8 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
             if (sched_dying()) break;
         }
         if (is_write && copy_from_user(kb, (const void *)(ubuf + (uint64_t)total), n) != 0) { if (!total) total = -14; break; }
-        if (disk) kmutex_lock(&g_fs_mutex);
+        KMutex *pm = disk && w == f ? vfs_pos_mutex(f) : NULL;
+        if (pm) kmutex_lock(pm);
         if (w == f) pos_load(f);              /* the open file's position (another process may have moved it) */
         else { *w = *f; w->pos = NULL; w->offset = at + (uint64_t)total; }
         t->fs_unlocked = disk;
@@ -3748,7 +3759,7 @@ static int64_t file_io(VfsFile *f, bool is_write, uint64_t ubuf, uint64_t len, u
         t->fs_unlocked = false;
         if (w == f) pos_store(f);
         else if (is_write) { f->node.size = w->node.size; f->dirty = w->dirty; }
-        if (disk) kmutex_unlock(&g_fs_mutex);
+        if (pm) kmutex_unlock(pm);
         if (r < 0) { if (!total) total = r; break; }
         if (!is_write && r > 0 && copy_to_user((void *)(ubuf + (uint64_t)total), kb, (uint64_t)r) != 0) { if (!total) total = -14; break; }
         total += r;
@@ -3806,6 +3817,15 @@ static bool random_fast(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) 
     const VfsFile *f = t->held_file[0];
     if (!f || f->node.first_cluster != DEV_URANDOM) return false;
     *out = random_to_user(ubuf, len);
+    return true;
+}
+
+static bool null_fast(uint64_t fd, uint64_t len, int64_t *out) {      /* a write to one of them */
+    Thread *t = sched_current();
+    if (!t->held_n || t->held_no[0] != fd || !t->held_file[0]) return false;
+    if (!plain_dev(((const VfsFile *)t->held_file[0])->node.first_cluster)) return false;
+    if ((t->proc->fd_oflags[fd] & 3) == 0) return false;               /* (opened to read: the usual answer) */
+    *out = (int64_t)(len < 0x7FFFF000 ? len : 0x7FFFF000);
     return true;
 }
 
@@ -4438,6 +4458,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {   /* a pipe or an eventfd, a Unix socket, the console: outside the big lock */
                 int64_t pr;
                 if (console_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
+                if (null_fast(a1, a3, &pr)) return (uint64_t)pr;
                 if (pipe_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(1, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
                 if (dsp_fast(true, a1, a2, a3, &pr)) return (uint64_t)pr;
@@ -4604,7 +4625,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 VfsFile *f = fd_take(proc, a1);
                 if (!f) return (uint64_t)-9; /* -EBADF */
-                if (f->node.first_cluster >= 0xFFFFFF00u) bkl_lock();    /* (a file of the disk's: its own locks do) */
+                if (f->node.first_cluster >= 0xFFFFFF00u && !plain_dev(f->node.first_cluster)) bkl_lock();    /* (a file of the disk's: its own locks do) */
                 epoll_forget(fd_table, f);
                 kfile_close(f);
             }
@@ -4699,9 +4720,8 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             {
                 /* the new offset is the result (vfs_seek says only ok or
                    not): programs check lseek(fd, off, SEEK_SET) == off */
-                extern KMutex g_fs_mutex;
                 VfsFile *f = disk_file(a1) ? disk_file(a1) : fd_file(fd_table, a1);
-                __attribute__((cleanup(kmutex_unlock_at))) KMutex *fm = &g_fs_mutex;   /* (the position is its) */
+                __attribute__((cleanup(kmutex_unlock_at))) KMutex *fm = vfs_pos_mutex(f);
                 kmutex_lock(fm);
                 pos_load(f);
                 int64_t size = a3 >= 2 ? file_size_now(f) : 0, cur = (int64_t)f->offset, off = (int64_t)a2, pos;
@@ -6902,7 +6922,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 PATH_BUF(path);
                 int64_t pe = user_path_at(adirfd, a1, path);
                 if (pe < 0) return (uint64_t)pe;
-                FS_STEP();
+                /* (two looks at names: only a change in between would matter, and that is any program's race) */
                 VfsStat vst;
                 if (!vfs_stat(path, &vst)) return (uint64_t)-2; /* -ENOENT */
                 return vfs_may_access(path, (uint32_t)a2 & 7) ? 0 : (uint64_t)-13; /* -EACCES */

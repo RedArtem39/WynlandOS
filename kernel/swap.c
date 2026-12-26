@@ -26,7 +26,9 @@ extern void *memcpy(void *dest, const void *src, size_t n);
 extern void uint_to_str(uint64_t val, char *buf);
 extern bool ahci_read(uint32_t lba, uint32_t count, void *buf);
 extern bool ahci_write(uint32_t lba, uint32_t count, const void *buf);
-extern KMutex g_fs_mutex;                /* the disk's one command slot (drivers/fs/ext2.c) */
+/* Pages on their way out or in, one at a time. Taken inside a process's
+   memory lock; those of others are only tried under it. */
+KMutex g_swap_mutex = KMUTEX_INIT("swap");
 extern uint64_t timer_get_ms(void);
 
 #define SECTORS_PER_SLOT (PAGE_SIZE / 512)
@@ -105,10 +107,10 @@ bool swap_in(Process *p, const VMA *v, uint64_t page)
     if (!p || !p->pml4 || !v) return false;
     /* the disk first (this may sleep), then the entry as it is now: the
        big lock is held from here on, nothing changes it under us */
-    kmutex_lock(&g_fs_mutex);
+    kmutex_lock(&g_swap_mutex);
     PageTableEntry *e = vmm_pte_ptr(p->pml4, page);
     if (!e || !pte_swapped(*e)) {
-        kmutex_unlock(&g_fs_mutex);
+        kmutex_unlock(&g_swap_mutex);
         return true;                          /* someone else brought it in (or dropped it) */
     }
     uint32_t slot = pte_swap_slot(*e);
@@ -126,7 +128,7 @@ bool swap_in(Process *p, const VMA *v, uint64_t page)
     } else if (frame) {
         pmm_free_page(frame);
     }
-    kmutex_unlock(&g_fs_mutex);
+    kmutex_unlock(&g_swap_mutex);
     return ok;
 }
 
@@ -219,7 +221,10 @@ static uint32_t reclaim_process(Process *p, uint32_t want)
                     PageTableEntry *e = &pt->entries[i1];
                     uint64_t pte = *e;
                     if (!(pte & PAGE_PRESENT) || !(pte & PAGE_USER)) continue;
-                    if (pte & (PAGE_COW | PAGE_SHARED_MAP)) continue;
+                    /* (one marked copy-on-write by a fork() goes too once it
+                       is this program's alone -- the count below: they stayed
+                       in RAM for ever, all of a program that had once forked) */
+                    if (pte & PAGE_SHARED_MAP) continue;
                     if (pte & PAGE_ACCESSED) {        /* used lately: another round */
                         __atomic_and_fetch(e, ~PAGE_ACCESSED, __ATOMIC_RELAXED);
                         continue;
@@ -250,9 +255,9 @@ static uint32_t reclaim_process(Process *p, uint32_t want)
 
 uint32_t swap_reclaim(uint32_t want)
 {
-    if (!g_slots || !want) return 0;
+    if (!g_slots || !want || !g_free_slots) return 0;      /* (full: every page looked at for nothing) */
     bkl_lock();                               /* the page tables (kept until the caller is done) */
-    kmutex_lock(&g_fs_mutex);
+    kmutex_lock(&g_swap_mutex);
     static uint32_t s_turn;                   /* whose pages first: in turn */
     uint32_t freed = 0;
     /* two rounds: the first takes the accessed marks off what it passes */
@@ -265,14 +270,24 @@ uint32_t swap_reclaim(uint32_t want)
             while (p && j < idx) { p = p->next; j++; }
             if (!p || p->pid == 0 || !p->pml4 || p->exited || p->vfork_shared) continue;
             KMutex *mm = p->mm;
-            if (!kmutex_trylock(mm)) continue;    /* its memory is being changed: the next one (no waiting: the filesystem's mutex is held) */
+            if (!kmutex_trylock(mm)) continue;    /* its memory is being changed: the next one (no waiting: this mutex is held) */
             if (p->pml4 && !p->exited) freed += reclaim_process(p, want - freed);
             kmutex_unlock(mm);
         }
         s_turn++;
     }
-    kmutex_unlock(&g_fs_mutex);
+    kmutex_unlock(&g_swap_mutex);
     return freed;
+}
+
+/* Pages gone out so far, while there is room for more: memory that stays
+   short is not at its end then (kernel/vma.c memd_thread()). */
+bool swap_progress(uint64_t *seen)
+{
+    uint64_t out = __atomic_load_n(&g_out, __ATOMIC_RELAXED);
+    bool more = g_slots && g_free_slots > g_slots / 32 && out != *seen;
+    *seen = out;
+    return more;
 }
 
 static void swapd(void *arg)

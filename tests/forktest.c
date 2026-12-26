@@ -1573,6 +1573,84 @@ static void test_names_at_once(void) {
     (void)!system("rm -rf /tmp/ft-mn");
 }
 
+/* Files written and read by several programs at once: records appended to
+   one file by four (none lost, none torn, readers never see a half), and
+   four files bigger together than the block cache, each checked by its
+   writer -- blocks leave the cache and come back all the while */
+#define DW_RECS 3000
+static int dw_big(int k) {
+    char p[64];
+    snprintf(p, sizeof p, "/tmp/ft-dw/big%d", k);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644), n = 24 * 1024 * 1024 / 4 / 16384;
+    static uint32_t b[4096], c[4096];
+    if (fd < 0) return 2;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < 4096; j++) b[j] = (uint32_t)(k << 28 ^ round << 24 ^ i << 12 ^ j);
+            if (pwrite(fd, b, sizeof b, (off_t)i * 16384) != (ssize_t)sizeof b) return 3;
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            if (pread(fd, c, sizeof c, (off_t)i * 16384) != (ssize_t)sizeof c) return 4;
+            for (int j = 0; j < 4096; j++) if (c[j] != (uint32_t)(k << 28 ^ round << 24 ^ i << 12 ^ j)) return 5;
+        }
+    }
+    const uint32_t *m = mmap(NULL, (size_t)n * 16384, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) return 6;
+    for (int i = 0; i < n; i++) for (int j = 0; j < 4096; j += 1024) if (m[i * 4096 + j] != (uint32_t)(k << 28 ^ 1 << 24 ^ i << 12 ^ j)) return 7;
+    close(fd);
+    return 0;
+}
+static int dw_append(int k) {
+    int fd = open("/tmp/ft-dw/log", O_WRONLY | O_APPEND);
+    char r[100];
+    for (int i = 0; i < DW_RECS; i++) {
+        memset(r, 'a' + k, sizeof r);
+        snprintf(r, sizeof r, "%d %05d", k, i);
+        r[7] = 'a' + k;
+        r[99] = '\n';
+        if (write(fd, r, sizeof r) != (ssize_t)sizeof r) return 2;
+    }
+    return 0;
+}
+static int dw_whole(const char *r) {
+    if (r[99] != '\n' || r[0] < '0' || r[0] > '3') return 0;
+    for (int j = 9; j < 99; j++) if (r[j] != 'a' + (r[0] - '0')) return 0;
+    return 1;
+}
+static int dw_read(int k) {
+    (void)k;
+    static char b[64 * 100];
+    for (long at = 0, idle = 0; at < 4L * DW_RECS * 100; ) {
+        int fd = open("/tmp/ft-dw/log", O_RDONLY);
+        ssize_t n = pread(fd, b, sizeof b, at);
+        close(fd);
+        if (n < 0 || n % 100) return 2;
+        for (int i = 0; i < n; i += 100) if (!dw_whole(b + i)) return 3;
+        at += n;
+        if (n) idle = 0; else if (++idle > 20000) return 4; else usleep(1000);
+    }
+    return 0;
+}
+static void test_files_at_once(void) {
+    mkdir("/tmp/ft-dw", 0755);
+    fn_put("/tmp/ft-dw/log", "");
+    int (*const f[])(int) = { dw_append, dw_append, dw_append, dw_append, dw_read, dw_read, dw_big, dw_big, dw_big, dw_big };
+    pid_t pid[10];
+    int bad = 0;
+    double t0 = ep_now();
+    for (int k = 0; k < 10; k++) if ((pid[k] = fork()) == 0) _exit(f[k](k % 6 % 4));
+    for (int k = 0; k < 10; k++) {
+        int w = 0;
+        waitpid(pid[k], &w, 0);
+        if (w) { bad++; fprintf(stderr, "[forktest]   files at once: part %d ended with %d/%d\n", k, WEXITSTATUS(w), WTERMSIG(w)); }
+    }
+    struct stat st = {0};
+    stat("/tmp/ft-dw/log", &st);
+    fprintf(stderr, "[forktest]   files at once: %.1f s, %ld records\n", (ep_now() - t0) / 1000, (long)st.st_size / 100);
+    check(!bad && st.st_size == 4L * DW_RECS * 100, "files written, appended to and read by ten programs at once");
+    (void)!system("rm -rf /tmp/ft-dw");
+}
+
 /* A short symlink's target lies where a file has its block numbers: removing
    the link freed the blocks its text spelled, whoever's they were */
 static void test_symlink_blocks(void) {
@@ -1926,6 +2004,7 @@ int main(int argc, char **argv)
         printf("%d %lu %lu %s\n", argc, bytes, vars, argv[argc - 1]);
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--files") == 0) { test_files_at_once(); return 0; }
     if (argc > 1 && strcmp(argv[1], "--rates") == 0) { mn_rates(); mn_rates(); return 0; }
     if (argc > 1 && strcmp(argv[1], "--names") == 0) {
         size_t mb = argc > 2 ? (size_t)atoi(argv[2]) << 20 : 0;       /* a program of some size: its forks take a while */
@@ -3243,6 +3322,7 @@ int main(int argc, char **argv)
     test_paths();
     test_names();
     test_names_at_once();
+    test_files_at_once();
     test_symlink_blocks();
     test_signals();
     test_fork_speed();

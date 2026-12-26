@@ -378,7 +378,12 @@ static void exception_handler_main(InterruptRegisters *regs)
             if (mm) kmutex_lock(mm);
             extern bool mem_wait(void);
             bool ok;
-            while (!(ok = vmm_resolve_cow_page(pml4, cr2)) && mem_wait()) ;
+            extern uint32_t swap_reclaim(uint32_t want);
+            /* (its own pages too: with its memory lock held here the swap's
+               thread passes it by) */
+            for (int tries = 0; !(ok = vmm_resolve_cow_page(pml4, cr2)); tries++)
+                if (!(tries < 1000 && swap_reclaim(256)) && !mem_wait()) break;
+            if (ok) sched_current()->mem_wait_ms = 0;
             if (mm) kmutex_unlock(mm);
             if (ok) return;
         }

@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <wynland/krwlock.h>
 #include <wynland/types.h>
 #include <wynland/boot_info.h>
 #include <wynland/signal.h>
@@ -171,6 +172,7 @@ typedef struct Thread {
     /* mmap() of a GPU buffer: its frames, a reference on each already
        (kernel/syscall.c gpu_pin()); 0: none, or not there */
     uint64_t        mmap_phys;
+    RwHeld   rw_held[RW_HELD];     /* the reader/writer locks it holds shared (kernel/krwlock.c) */
     uint8_t  lockdep_held[16];     /* the sleeping locks it holds (kernel/lockdep.c) */
     /* the last page fault the page tables already allowed (kernel/idt.c):
        where, when (TSC), and how many times in a row */

@@ -44,6 +44,7 @@ void swap_init(uint32_t lba, uint32_t sectors);
 /* the reclaim thread (after the scheduler) */
 void swap_start_daemon(void);
 bool swap_enabled(void);
+bool swap_progress(uint64_t *seen);   /* did pages go out since the last look, with room for more? */
 
 void swap_dup(uint32_t slot);
 void swap_free(uint32_t slot);
