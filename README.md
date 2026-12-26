@@ -180,7 +180,7 @@ lock, and more real hardware: the desktop PC's USB and its Ethernet
 (RTL8125), the touchpad.
 
 <p align="center">
-  <img src="docs/brand/mascot.png" alt="the WynlandOS snail" width="200">
+  <img src="docs/brand/mascot.png" alt="the WynlandOS mascot, a manul in a blue scarf" width="256">
 </p>
 
 ## License
