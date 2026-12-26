@@ -26,16 +26,15 @@
  * clients, objects, handles, VMs, contexts, syncobjs, the engines' queues
  * -- taken by every entry from a thread and by the engines' threads for
  * their bookkeeping (taking a request off the queue, its objects, the
- * client's count of queued work, its fences). Never held while waiting:
- * a wait (for the GPU, another engine, a fence) gives it back meanwhile
- * (mtx_sleep_ms, mtx_wait), so the engines' threads can finish what is
- * waited for. The per-frame ioctls (i915_fast_ok) come without the big
- * kernel lock (kernel/syscall.c's fast path); the rest with it, taken
- * first (BKL, then g_mtx -- a thread holding g_mtx never takes the BKL).
- * Before it, the engines' threads -- which never held the big lock --
- * took requests off the queue while execbuffer appended to it under the
- * big lock: a request could be lost (never run: its waiter stuck) and the
- * client's count of queued work go wrong.
+ * client's count of queued work, its fences). Nothing here needs the big
+ * kernel lock. Never held while waiting: a wait (for the GPU, another
+ * engine, a fence) gives it back meanwhile (mtx_sleep_ms, mtx_wait), so
+ * the engines' threads can finish what is waited for -- and so another
+ * thread of the program may have closed a handle or a context by the time
+ * the wait is over: looked up again after it (handle_close, ctx_setparam),
+ * or kept from going at all by the client's `busy` (execbuffer counts
+ * itself). Order: the display's mutex (virtgpu_drm.c), then this one, then
+ * a process's memory (user memory is touched with it held).
  */
 #include <wynland/types.h>
 #include <wynland/i915.h>
@@ -193,18 +192,24 @@ static int64_t bo_new(Client *c, uint64_t size, uint32_t *handle)
 {
     if (!size || size > (512ull << 20)) return -EINVAL;
     size = (size + 4095) & ~4095ull;
+    /* found and cleared with the mutex given back: milliseconds for a
+       screen's buffer, and every other program's drawing waits on it */
+    uint32_t d = mtx_give();
+    void *p = pmm_alloc_contiguous((uint32_t)(size / 4096));
+    if (p) {
+        memset(P2V((uint64_t)(uintptr_t)p), 0, size);
+        i915_flush(P2V((uint64_t)(uintptr_t)p), size);
+    }
+    mtx_take(d);
+    if (!p) { say("no contiguous memory for an object of bytes ", size); return -ENOMEM; }
     uint32_t h = 0;
     for (uint32_t i = 0; i < MAX_HANDLES; i++) if (!c->bo[i]) { h = i + 1; break; }
-    if (!h) return -ENOMEM;
     uint64_t fl = spin_lock_irqsave(&g_lock);
     uint32_t b = 0;
-    for (uint32_t i = 0; i < MAX_BOS; i++) if (!g_bos[i].used) { g_bos[i].used = true; b = i + 1; break; }
+    for (uint32_t i = 0; h && i < MAX_BOS; i++) if (!g_bos[i].used) { g_bos[i].used = true; b = i + 1; break; }
     spin_unlock_irqrestore(&g_lock, fl);
-    if (!b) return -ENOMEM;
-    void *p = pmm_alloc_contiguous((uint32_t)(size / 4096));
-    if (!p) {
-        g_bos[b - 1].used = false;
-        say("no contiguous memory for an object of bytes ", size);
+    if (!b) {
+        for (uint64_t o = 0; o < size; o += 4096) pmm_free_page((void *)((uintptr_t)p + o));
         return -ENOMEM;
     }
     Bo *bo = &g_bos[b - 1];
@@ -214,8 +219,6 @@ static int64_t bo_new(Client *c, uint64_t size, uint32_t *handle)
     bo->tiling = bo->stride = 0;
     bo->last[0] = bo->last[1] = 0;
     bo->caching = 1;
-    memset(P2V(bo->phys), 0, size);
-    i915_flush(P2V(bo->phys), size);
     c->bo[h - 1] = b;
     if (h > c->h_top) c->h_top = h;
     c->map_vm[h - 1] = 0;
@@ -264,7 +267,11 @@ static void handle_close(Client *c, uint32_t h)
 {
     Bo *bo = bo_of(c, h);
     if (!bo) return;
-    if (c->busy) client_idle(c);                      /* (its own queued work may still use it) */
+    if (c->busy) {                                    /* (its own queued work may still use it) */
+        client_idle(c);
+        bo = bo_of(c, h);                             /* closed by another thread meanwhile? (its reference went twice) */
+        if (!bo) return;
+    }
     if (c->map_vm[h - 1]) {                           /* out of the GPU's view before the pages go */
         Vm *v = &c->vms[c->map_vm[h - 1] - 1];
         if (v->used && i915_vm_unmap_owned(&v->vm, c->map_va[h - 1], (uint32_t)(bo->size / 4096), bo->phys)) {
@@ -350,19 +357,6 @@ void i915_client_ref(uint32_t slot)
 {
     Client *c = client(slot);
     if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-}
-
-/* kernel/syscall.c's fast path: one more reference to the client of an
-   fd still in the table (under its lock) -- unless it is already going */
-bool i915_fast_take(uint32_t slot)
-{
-    Client *c = client(slot);
-    if (!c || !__atomic_load_n(&c->used, __ATOMIC_ACQUIRE)) return false;
-    uint32_t r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
-    do {
-        if (!r) return false;
-    } while (!__atomic_compare_exchange_n(&c->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    return true;
 }
 
 /* the last reference: its objects, contexts and VMs given back */
@@ -548,13 +542,14 @@ static int64_t ctx_setparam(Client *c, Ctx *x, uint64_t param, uint32_t size, ui
 {
     switch (param) {
     case 0x9:                                         /* VM */
+        if (c->busy) client_idle(c);                  /* (first: what is checked and changed after it is one step) */
         if (value == 0 || value > MAX_VMS || !c->vms[value - 1].used) return -ENOENT;
         x->vm = (uint32_t)value;
-        if (c->busy) client_idle(c);
         ctx_hw_free(x);                               /* (hardware contexts hold their VM: new ones) */
         return 0;
     case 0xa: {                                       /* ENGINES: { u64 extensions; {u16 class, u16 instance}[] } */
-        if (size < 8) { x->nengines = 0; return 0; }
+        if (c->busy) client_idle(c);
+        if (size < 8) { x->nengines = 0; ctx_hw_free(x); return 0; }
         uint32_t n = (size - 8) / 4;
         if (n > 8) return -EINVAL;
         for (uint32_t k = 0; k < n; k++) {
@@ -564,7 +559,6 @@ static int64_t ctx_setparam(Client *c, Ctx *x, uint64_t param, uint32_t size, ui
             x->engine_class[k] = ci[0];
         }
         x->nengines = n;
-        if (c->busy) client_idle(c);
         ctx_hw_free(x);                               /* (slots of the old map) */
         return 0;
     }
@@ -640,8 +634,10 @@ static void client_free(Client *c);
 static volatile uint32_t g_sf_live;                   /* sync files open (kernel/syscall.c's fds) */
 static uint32_t sf_new(uint64_t n0, uint64_t n1);
 static bool sf_nums(uint32_t i, uint64_t n[2]);
+static bool sf_fd_nums(int fd, uint64_t n[2]);
 extern int      drm_install_sync_fd(uint32_t idx, bool cloexec);
-extern uint32_t drm_sync_fd_idx(int fd);
+extern void    *drm_sync_fd_hold(int fd, uint32_t *idx);   /* its sync file, kept until drm_fd_release() */
+extern void     drm_fd_release(void *file);
 void i915_syncfile_put(uint32_t i);
 extern WaitQueue g_poll_any_wq;
 
@@ -918,6 +914,7 @@ static void eng_thread(void *arg)
 {
     extern uint64_t timer_get_ms(void);
     Queue *q = &g_q[(uintptr_t)arg];
+    bkl_drop();                                       /* (a thread starts with the big lock, and has it again after each sleep) */
     for (;;) {
         uint64_t seq = waitqueue_seq();
         /* the head read without the mutex: only this thread takes requests
@@ -1040,10 +1037,6 @@ static int64_t execbuffer(Client *c, uint64_t argp)
         uint64_t cliprects_ptr, flags, rsvd1, rsvd2;
     } eb;
     if (copy_from_user(&eb, (void *)argp, sizeof eb)) return -EFAULT;
-    /* a sync file in or out is an fd (the process's table, the big
-       kernel lock's): from the fast path, again by the slow one -- decided
-       on this copy of the flags, before anything is done */
-    if ((eb.flags & (3ull << 16)) && g_bkl_owner != (int32_t)this_cpu()->id) return I915_NEEDS_BKL;
     if (!eb.buffer_count || eb.buffer_count > EXEC_MAX) return -EINVAL;
     uint32_t ctx_id = (uint32_t)eb.rsvd1;
     if (ctx_id >= MAX_CTXS || !c->ctxs[ctx_id].used) return -ENOENT;
@@ -1066,6 +1059,8 @@ static int64_t execbuffer(Client *c, uint64_t argp)
     /* the objects it uses stay alive until the GPU is done with them */
     r->held = kmalloc((size_t)eb.buffer_count * sizeof *r->held);
     if (!r->held) { kfree(r); return -ENOMEM; }
+    c->busy++;                                        /* from here on: the waits below give the mutex back, and its
+                                                         context, VM and handles must not go meanwhile (client_idle) */
     int64_t err = 0;
 #define EB_FAIL(e_) do { err = (e_); goto fail; } while (0)
 
@@ -1168,16 +1163,19 @@ static int64_t execbuffer(Client *c, uint64_t argp)
         cmds[n++] = 0x13000002; cmds[n++] = 0; cmds[n++] = 0; cmds[n++] = 0;   /* MI_FLUSH_DW */
     }
     r->n = n;
-    if ((err = eb_fences(c, r, eb.flags, eb.cliprects_ptr, eb.num_cliprects))) goto fail;
     if (eb.flags & (1u << 16)) {                      /* FENCE_IN: a sync file, fd in rsvd2's low half */
         uint64_t in[2];
-        if (!sf_nums(drm_sync_fd_idx((int)(int32_t)(uint32_t)eb.rsvd2), in)) EB_FAIL(-EINVAL);
+        if (!sf_fd_nums((int)(int32_t)(uint32_t)eb.rsvd2, in)) EB_FAIL(-EINVAL);
         /* this engine's own part is ahead in its queue already; the
            other's (rare: a copy before a draw) waited for here */
         extern void sched_sleep_ms(uint64_t ms);
         uint32_t oc = cls ^ 1;
         for (int k = 0; k < 3000 && g_q[oc].done < in[oc]; k++) mtx_sleep_ms(1);
     }
+    /* last, no wait between this and the queueing: the syncobjs it will
+       signal are marked here and get its number there -- another thread's
+       execbuffer in between gave them its own */
+    if ((err = eb_fences(c, r, eb.flags, eb.cliprects_ptr, eb.num_cliprects))) goto fail;
 #undef EB_FAIL
 
     /* queued: its objects marked busy until it is done */
@@ -1197,7 +1195,6 @@ static int64_t execbuffer(Client *c, uint64_t argp)
         uint32_t hi = (uint32_t)fd;
         if (copy_to_user((void *)(argp + 60), &hi, 4)) { err = -EFAULT; goto fail_queued; }
     }
-    c->busy++;
     if (q->tail) q->tail->next = r; else __atomic_store_n(&q->head, r, __ATOMIC_RELEASE);   /* (read unlocked by eng_thread) */
     q->tail = r;
     if (!q->thread) say("execbuffer: no thread for the engine (i915_uapi_start not run): queued only, class ", cls);
@@ -1206,13 +1203,13 @@ static int64_t execbuffer(Client *c, uint64_t argp)
 
 fail_queued:
     /* (its number taken: the request still runs, without its sync file) */
-    c->busy++;
     if (q->tail) q->tail->next = r; else __atomic_store_n(&q->head, r, __ATOMIC_RELEASE);   /* (read unlocked by eng_thread) */
     q->tail = r;
     waitqueue_wake_all(&q->wq);
     return err;
 
 fail:
+    c->busy--;
     req_free(r);
     return err;
 }
@@ -1386,11 +1383,12 @@ static int64_t syncobj(Client *c, uint32_t nr, uint64_t argp)
         if (!(a.flags & 1)) { say("SYNCOBJ_FD_TO_HANDLE: only a sync file into a syncobj, flags ", a.flags); return -EINVAL; }
         if (!a.handle || a.handle > MAX_SYNCOBJ || !c->sync[a.handle - 1].used) return -ENOENT;
         uint64_t n[2];
-        if (!sf_nums(drm_sync_fd_idx(a.fd), n)) return -EINVAL;
+        if (!sf_fd_nums(a.fd, n)) return -EINVAL;
         /* one fence a syncobj here: the copy engine's part (rare) waited for */
         extern void sched_sleep_ms(uint64_t ms);
         if (n[0] > g_q[0].done && n[1] > g_q[1].done)
             for (int k = 0; k < 3000 && g_q[1].done < n[1]; k++) mtx_sleep_ms(1);
+        if (!c->sync[a.handle - 1].used) return -ENOENT;   /* (destroyed meanwhile) */
         __typeof__(c->sync[0]) *s = &c->sync[a.handle - 1];
         s->fnum = 0;
         s->signaled = true;
@@ -1462,6 +1460,16 @@ static bool sf_nums(uint32_t i, uint64_t n[2])
     return true;
 }
 
+/* of the sync file an fd is (not one that took its place after a close()) */
+static bool sf_fd_nums(int fd, uint64_t n[2])
+{
+    uint32_t i = 0;
+    void *f = drm_sync_fd_hold(fd, &i);
+    bool ok = f && sf_nums(i, n);
+    drm_fd_release(f);
+    return ok;
+}
+
 void i915_syncfile_get(uint32_t i)
 {
     uint64_t fl = spin_lock_irqsave(&g_lock);
@@ -1505,7 +1513,7 @@ int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp)
         if (a.fd < 0) { if (sf) i915_syncfile_put(sf); err = a.fd; }
     } else if ((uint32_t)request == 0x40086203) {     /* IMPORT_SYNC_FILE */
         uint64_t n[2];
-        if (!sf_nums(drm_sync_fd_idx(a.fd), n)) err = -EINVAL;
+        if (!sf_fd_nums(a.fd, n)) err = -EINVAL;
         else for (int e = 0; e < 2; e++) if (n[e] > bo->last[e]) bo->last[e] = n[e];
     } else err = -25;
     kmutex_unlock(&g_mtx);
@@ -1523,7 +1531,7 @@ int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp)
         struct { char name[32]; int32_t fd2, fence; uint32_t flags, pad; } m;
         if (copy_from_user(&m, (void *)argp, sizeof m)) return -EFAULT;
         uint64_t o[2];
-        if (!sf_nums(drm_sync_fd_idx(m.fd2), o)) return -EINVAL;
+        if (!sf_fd_nums(m.fd2, o)) return -EINVAL;
         uint32_t sf = sf_new(n[0] > o[0] ? n[0] : o[0], n[1] > o[1] ? n[1] : o[1]);
         if (!sf) return -ENOMEM;
         int fd = drm_install_sync_fd(sf, true);
@@ -1565,7 +1573,7 @@ int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp)
 /* ---- sharing: PRIME (dma-buf fds), and the display's view of an object ---- */
 
 extern int      drm_install_prime_fd(uint32_t idx, uint64_t size, bool cloexec);
-extern uint32_t drm_prime_fd_bo(int fd);
+extern void    *drm_prime_fd_hold(int fd, uint32_t *idx);
 
 /* a dma-buf fd names object b as (b | I915_CLIENT_BIT): the DRM layer's
    own objects have no such bit (drivers/video/virtgpu_drm.c) */
@@ -1576,30 +1584,41 @@ static int64_t prime_to_fd(Client *c, uint64_t argp)
     Bo *bo = bo_of(c, ph.handle);
     if (!bo) return -ENOENT;
     uint32_t b = c->bo[ph.handle - 1];
+    bo->refs++;                                       /* the fd's own reference (before it can be closed) */
     int fd = drm_install_prime_fd(b | I915_CLIENT_BIT, bo->size, (ph.flags & 02000000) != 0);
-    if (fd < 0) return fd;
-    bo->refs++;                                       /* the fd's own reference */
+    if (fd < 0) { bo_unref(bo); return fd; }
     ph.fd = fd;
     return copy_to_user((void *)argp, &ph, sizeof ph) ? -EFAULT : 0;
 }
 
+static int64_t prime_import(Client *c, uint32_t idx, uint32_t *handle);
 static int64_t prime_from_fd(Client *c, uint64_t argp)
 {
     struct { uint32_t handle, flags; int32_t fd; } ph;
     if (copy_from_user(&ph, (void *)argp, sizeof ph)) return -EFAULT;
-    uint32_t idx = drm_prime_fd_bo(ph.fd);
+    uint32_t idx = 0;
+    void *f = drm_prime_fd_hold(ph.fd, &idx);         /* (its object stays while we look) */
+    int64_t r = f ? prime_import(c, idx, &ph.handle) : -EINVAL;
+    drm_fd_release(f);
+    if (r) return r;
+    return copy_to_user((void *)argp, &ph, sizeof ph) ? -EFAULT : 0;
+}
+
+static int64_t prime_import(Client *c, uint32_t idx, uint32_t *handle)
+{
     if (!(idx & I915_CLIENT_BIT)) return -EINVAL;     /* not an Intel GPU object */
     uint32_t b = idx & ~I915_CLIENT_BIT;
     if (!b || b > MAX_BOS || !g_bos[b - 1].used) return -EINVAL;
     for (uint32_t i = 0; i < MAX_HANDLES; i++)        /* known here already: the same handle */
-        if (c->bo[i] == b) { ph.handle = i + 1; return copy_to_user((void *)argp, &ph, sizeof ph) ? -EFAULT : 0; }
+        if (c->bo[i] == b) { *handle = i + 1; return 0; }
     for (uint32_t i = 0; i < MAX_HANDLES; i++) {
         if (c->bo[i]) continue;
         c->bo[i] = b;
+        if (i + 1 > c->h_top) c->h_top = i + 1;       /* (left out, an imported object was never given back at the client's end) */
         c->map_vm[i] = 0;
         g_bos[b - 1].refs++;
-        ph.handle = i + 1;
-        return copy_to_user((void *)argp, &ph, sizeof ph) ? -EFAULT : 0;
+        *handle = i + 1;
+        return 0;
     }
     return -ENOMEM;
 }
@@ -1706,60 +1725,6 @@ static int64_t dumb_locked(uint32_t slot, uint32_t nr, uint64_t argp)
 }
 
 /* ---- the ioctls ---------------------------------------------------------- */
-
-/* An ioctl kernel/syscall.c may run without the big kernel lock: the
-   per-frame ones, which touch only the driver's own state -- not the
-   PRIME and sync-file ones (fds); execbuffer with a sync file sends
-   itself back (I915_NEEDS_BKL). */
-/* Which of them, by group (I915_FAST_*): none by default -- with all of
-   them on, Zerp and the shell on the GPU at once, the laptop's whole USB
-   died. Root sets it at run time (/proc/sysrq-trigger "G<mask>", "g":
-   none) so tools/hw/i915stress.c can find the group on the laptop
-   without a new image. */
-#define I915_FAST_EXEC   1u                           /* GEM_EXECBUFFER2 */
-#define I915_FAST_BO     2u                           /* GEM_CREATE(_EXT), GEM_CLOSE, MMAP_OFFSET, MADVISE */
-#define I915_FAST_WAIT   4u                           /* GEM_WAIT, GEM_BUSY, SET_DOMAIN, SW_FINISH, THROTTLE */
-#define I915_FAST_SYNC   8u                           /* syncobjs (not to/from fds) */
-#define I915_FAST_INFO  16u                           /* GETPARAM, tiling, caching, REG_READ, GET_RESET_STATS */
-static volatile uint32_t g_fast_mask;
-
-void i915_set_fast(uint32_t mask)
-{
-    __atomic_store_n(&g_fast_mask, mask & 31u, __ATOMIC_RELEASE);
-    say("the fast path (outside the big lock), groups ", mask & 31u);
-}
-
-static uint32_t fast_group(uint32_t nr)
-{
-    switch (nr) {
-    case 0x09: return I915_FAST_BO;                   /* GEM_CLOSE */
-    case 0xBF: case 0xC0: case 0xC3: case 0xC4: case 0xC5:
-    case 0xCA: case 0xCB: case 0xCC: case 0xCD:       /* syncobjs, not to/from fds */
-        return I915_FAST_SYNC;
-    default: break;
-    }
-    if (nr < 0x40 || nr > 0x9F) return 0;
-    switch (nr - 0x40) {
-    case 0x29: return I915_FAST_EXEC;                 /* GEM_EXECBUFFER2(_WR) */
-    case 0x1b: case 0x3c: case 0x24: case 0x26:       /* GEM_CREATE(_EXT), MMAP_OFFSET, GEM_MADVISE */
-        return I915_FAST_BO;
-    case 0x1f: case 0x20: case 0x18:                  /* SET_DOMAIN, SW_FINISH, THROTTLE */
-    case 0x17: case 0x2c:                             /* GEM_BUSY, GEM_WAIT */
-        return I915_FAST_WAIT;
-    case 0x06:                                        /* GETPARAM */
-    case 0x21: case 0x22: case 0x2f: case 0x30:       /* tiling, caching */
-    case 0x31: case 0x32:                             /* REG_READ, GET_RESET_STATS */
-        return I915_FAST_INFO;
-    default: return 0;
-    }
-}
-
-bool i915_fast_ok(uint64_t request)
-{
-    if (((request >> 8) & 0xFF) != 'd' || !i915_ready()) return false;
-    uint32_t g = fast_group(request & 0xFF);
-    return g && (__atomic_load_n(&g_fast_mask, __ATOMIC_ACQUIRE) & g);
-}
 
 static int64_t ioctl_locked(uint32_t slot, uint64_t request, uint64_t argp);
 int64_t i915_ioctl(uint32_t slot, uint64_t request, uint64_t argp)
@@ -1916,8 +1881,8 @@ static int64_t ioctl_locked(uint32_t slot, uint64_t request, uint64_t argp)
     case 0x2e: {                                      /* CONTEXT_DESTROY { ctx_id, pad } */
         uint32_t a[2];
         if (copy_from_user(a, (void *)argp, 8)) return -EFAULT;
-        if (!a[0] || a[0] >= MAX_CTXS || !c->ctxs[a[0]].used) return -ENOENT;
         client_idle(c);                               /* (queued requests use it) */
+        if (!a[0] || a[0] >= MAX_CTXS || !c->ctxs[a[0]].used) return -ENOENT;
         ctx_hw_free(&c->ctxs[a[0]]);
         c->ctxs[a[0]].used = false;
         return 0;
@@ -1937,10 +1902,10 @@ static int64_t ioctl_locked(uint32_t slot, uint64_t request, uint64_t argp)
         uint32_t a[4];
         if (copy_from_user(a, (void *)argp, 16)) return -EFAULT;
         uint32_t id = a[3];
+        client_idle(c);                               /* (first: the checks hold after it) */
         if (!id || id > MAX_VMS || !c->vms[id - 1].used) return -ENOENT;
         for (uint32_t i = 0; i < MAX_CTXS; i++)
             if (c->ctxs[i].used && c->ctxs[i].vm == id) return 0;   /* a context still on it: kept until the client goes */
-        client_idle(c);
         for (uint32_t h = 0; h < MAX_HANDLES; h++) if (c->map_vm[h] == id) c->map_vm[h] = 0;
         i915_vm_destroy(&c->vms[id - 1].vm);
         c->vms[id - 1].used = false;

@@ -390,8 +390,6 @@ static bool wait_seqno(Engine *e, uint32_t seq, uint32_t ms)
 {
     volatile uint32_t *slot = e->hwsp.v + 0x100;
     extern uint64_t sched_clock_ns(void);
-    extern bool bkl_drop(void);
-    extern void bkl_retake(bool had);
     extern void sched_yield(void);
     if (g_irq_on) {
         /* Linux's way: the batch ends with MI_USER_INTERRUPT, i915_irq()
@@ -408,11 +406,10 @@ static bool wait_seqno(Engine *e, uint32_t seq, uint32_t ms)
         }
     }
     /* No interrupts (before they are set up, or no MSI): watched closely
-       for up to 100 ms with the big kernel lock let go and the core given
-       up every millisecond (each yield moves the thread's EEVDF deadline a
-       slice on: no oftener), then a sleep a turn. */
+       for up to 100 ms with the core given up every millisecond (each
+       yield moves the thread's EEVDF deadline a slice on: no oftener),
+       then a sleep a turn. */
     uint64_t s0 = sched_clock_ns(), yielded = s0;
-    bool had = bkl_drop();
     bool done = false;
     for (;;) {
         uint64_t now = sched_clock_ns();
@@ -422,7 +419,6 @@ static bool wait_seqno(Engine *e, uint32_t seq, uint32_t ms)
         __asm__ volatile("pause");
         if (now - yielded >= 1000000ull) { sched_yield(); yielded = now; }
     }
-    bkl_retake(had);
     if (done) return true;
     uint64_t t0 = timer_get_ms();
     for (;;) {
@@ -595,6 +591,8 @@ static void gt_clock_thread(void *arg)
 {
     (void)arg;
     extern uint64_t timer_get_ms(void);
+    extern bool bkl_drop(void);
+    bkl_drop();                                       /* (a thread starts with the big lock) */
     uint32_t steps = 0;
     for (;;) {
         bool busy = timer_get_ms() - g_gpu_busy_ms < GT_IDLE_MS;
@@ -914,6 +912,8 @@ static void i915_bringup(void)
     pci_write_config(0, (uint8_t)dev, 0, 0x04, cmd | 0x6);   /* memory + bus master */
     g_mmio = (volatile uint8_t *)vmm_map_mmio(bar0, 16u << 20);
     if (!g_mmio) { serial_write_string("i915: BAR0 not mapped\r\n"); return; }
+    extern bool bkl_drop(void);
+    bkl_drop();                                       /* (the kernel's page tables done with: nothing of the big lock's below) */
     g_gtt = (volatile uint64_t *)(g_mmio + (8u << 20));
     uint32_t ggms = (pci_read_config(0, (uint8_t)dev, 0, 0x50) >> 6) & 3;
     g_gtt_entries = ggms ? ((1ull << ggms) << 20) / 8 : 0;

@@ -303,17 +303,18 @@ static void bl_probe(void)
 {
     if (g_bl != -2) return;
     if (!i915_ready()) return;          /* not yet: asked again later (stat comes early) */
-    g_bl = -1;
     for (int c = 0; c < 2; c++) {
         uint32_t ctl = i915_rd(BLC_CTL(c)), freq = i915_rd(BLC_FREQ(c)), duty = i915_rd(BLC_DUTY(c));
         say("backlight: PWM controller ", (uint64_t)c);
         say("  CTL ", ctl); say("  FREQ ", freq); say("  DUTY ", duty);
         if ((ctl & (1u << 31)) && freq) {
-            g_bl = c; g_bl_max = freq; g_bl_inv = (ctl & (1u << 29)) != 0;
+            g_bl_max = freq; g_bl_inv = (ctl & (1u << 29)) != 0;
+            __atomic_store_n(&g_bl, c, __ATOMIC_RELEASE);   /* last: another core may ask meanwhile */
             return;
         }
     }
     say("backlight: no PWM controller on (the panel's level may go over eDP AUX): none here ", 0);
+    g_bl = -1;
 }
 
 uint32_t i915_backlight_max(void) { bl_probe(); return g_bl >= 0 ? g_bl_max : 0; }

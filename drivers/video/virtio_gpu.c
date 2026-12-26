@@ -428,8 +428,6 @@ static uint64_t ctrl_done_seq[VQ_MAX_SIZE];
 static uint64_t ctrl_inflight_seq[VQ_MAX_SIZE]; /* seq of the chain at head */
 static uint8_t  ctrl_chain_len[VQ_MAX_SIZE];
 
-static uint64_t irq_save(void);
-static void irq_restore(uint64_t rflags);
 static Spinlock g_ctrlq_lock = SPINLOCK_INIT("virtio-gpu ctrlq");
 
 /* Retire every chain the device has returned (g_ctrlq_lock held). */
@@ -829,18 +827,6 @@ static bool     cursor_shape_dirty = false;  /* needs UPDATE_CURSOR, not MOVE */
 static volatile bool cursor_pending = false; /* queue was full; resend on tick */
 static bool     cursor_hidden = false;       /* resource 0: no picture (virtio_gpu_cursor_hidden) */
 
-static uint64_t irq_save(void)
-{
-    uint64_t rflags;
-    __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");
-    return rflags;
-}
-
-static void irq_restore(uint64_t rflags)
-{
-    if (rflags & 0x200) __asm__ volatile("sti" ::: "memory");
-}
-
 static void cursor_reclaim(void)
 {
     while (VQ_USED_IDX(cursor_q) != cursor_q.last_used) {
@@ -854,7 +840,11 @@ static void cursor_reclaim(void)
     }
 }
 
-/* Interrupts must be off (IRQ context, or irq_save()). */
+/* The cursor's queue and state: the mouse's interrupt on one core, the
+   clock's on another, a program hiding the pointer on a third. */
+static Spinlock g_cursor_lock = SPINLOCK_INIT("virtio-gpu cursor");
+
+/* With g_cursor_lock. */
 static void cursor_submit(void)
 {
     cursor_reclaim();
@@ -1222,13 +1212,13 @@ bool virtio_gpu_init(void)
     {
         extern int32_t mouse_get_x(void);
         extern int32_t mouse_get_y(void);
-        uint64_t fl = irq_save();
+        uint64_t fl = spin_lock_irqsave(&g_cursor_lock);
         cursor_shape = 0;
         cursor_x = (uint32_t)mouse_get_x();
         cursor_y = (uint32_t)mouse_get_y();
         cursor_shape_dirty = true;
         cursor_submit();
-        irq_restore(fl);
+        spin_unlock_irqrestore(&g_cursor_lock, fl);
     }
 
     log_str("VIRTIO-GPU: Initialization and Hardware Cursor completed successfully!\r\n");
@@ -1464,11 +1454,11 @@ void virtio_gpu_move_cursor(uint32_t x, uint32_t y)
         simpledrm_move_cursor(x, y);   /* no virtio-gpu: the GOP framebuffer's pointer */
         return;
     }
-    uint64_t fl = irq_save();
+    uint64_t fl = spin_lock_irqsave(&g_cursor_lock);
     cursor_x = x;
     cursor_y = y;
     cursor_submit();
-    irq_restore(fl);
+    spin_unlock_irqrestore(&g_cursor_lock, fl);
 }
 
 /* The pointer's picture off (a client asked for none: a game's mouse
@@ -1480,13 +1470,13 @@ void virtio_gpu_cursor_hidden(bool hidden)
         simpledrm_cursor_hidden(hidden);   /* the GOP framebuffer's pointer, or the Intel display's plane */
         return;
     }
-    uint64_t fl = irq_save();
+    uint64_t fl = spin_lock_irqsave(&g_cursor_lock);
     if (hidden != cursor_hidden) {
         cursor_hidden = hidden;
         cursor_shape_dirty = true;
         cursor_submit();
     }
-    irq_restore(fl);
+    spin_unlock_irqrestore(&g_cursor_lock, fl);
 }
 
 /* 0 arrow, 1 hand, 2 text, 3 resize. Switching shape is one UPDATE_CURSOR
@@ -1494,13 +1484,13 @@ void virtio_gpu_cursor_hidden(bool hidden)
 void virtio_gpu_set_cursor_shape(uint32_t shape)
 {
     if (!initialized || shape >= CURSOR_SHAPE_COUNT) return;
-    uint64_t fl = irq_save();
+    uint64_t fl = spin_lock_irqsave(&g_cursor_lock);
     if (shape != cursor_shape) {
         cursor_shape = shape;
         cursor_shape_dirty = true;
         cursor_submit();
     }
-    irq_restore(fl);
+    spin_unlock_irqrestore(&g_cursor_lock, fl);
 }
 
 /* Timer IRQ hook (1 kHz):
@@ -1541,9 +1531,9 @@ void virtio_gpu_tick(void)
     }
 
     if (cursor_pending) {
-        uint64_t fl = irq_save();
+        uint64_t fl = spin_lock_irqsave(&g_cursor_lock);
         if (cursor_pending) cursor_submit();
-        irq_restore(fl);
+        spin_unlock_irqrestore(&g_cursor_lock, fl);
     }
 
     /* Retire finished control requests even when nobody is waiting on

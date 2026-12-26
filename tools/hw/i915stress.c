@@ -24,6 +24,10 @@
  * Built on the developer's machine (glibc, the image's Mesa ABI):
  *   gcc -O2 -pthread -o i915stress i915stress.c -lEGL -lGLESv2 -lgbm
  * Root's (the switch and /dev/usb0): test-wyn runs it so.
+ *
+ * Since 2026-12-26 the driver never takes the big lock: there is no fast
+ * path to switch, the kernel ignores "G"/"g", and every phase is the same
+ * load on the same code.
  */
 #define _GNU_SOURCE
 #include <stdio.h>

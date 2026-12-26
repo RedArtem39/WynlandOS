@@ -34,16 +34,17 @@
  *   their ticket completes.
  *
  * Locking: the driver's own sleeping mutex (g_drm_mtx) over its tables --
- * clients, buffer objects, framebuffers, the screen -- taken by every
- * entry from a thread (ioctl, mmap, read, open, close). The per-frame
- * ioctls (drm_fast_ok()) come without the big kernel lock: from
- * kernel/syscall.c's fast path, holding only this mutex. The rest come
- * with the big lock taken first: the order is always BKL, then g_drm_mtx
- * -- never the other way (a thread holding g_drm_mtx never takes the
- * BKL; one sleeping on it gives the BKL back meanwhile, kernel/kmutex.c).
+ * clients, buffer objects and their counts, framebuffers, the screen --
+ * taken by every entry from a thread (ioctl, mmap, read, open, close, a
+ * dma-buf fd copied or closed). Nothing here needs the big kernel lock.
+ * With the Intel GPU up, what is rendering's goes to its driver without
+ * this mutex (card0_i915()): a wait for the GPU held here would stop the
+ * page flips. Order: this mutex, then the Intel driver's, then a process's
+ * memory. A frame waiting for the GPU (g_pend) and the pointer: g_simple_lock.
  * The timer IRQ (drm_tick) only reads the events (their `used` is set
- * last) and wakes readers. Fds' references to a client and dma-bufs'
- * references to a BO are atomic counts.
+ * last) and wakes readers. The fds' references to a client are an atomic
+ * count: the file behind an fd is held while a call works on it
+ * (kernel/syscall.c fd_hold()), and with it its client.
  *
  * Without virtio-gpu (a real machine: no GPU driver of ours yet) the same
  * node is a "simpledrm": the screen the firmware set up (GOP) is the one
@@ -891,19 +892,31 @@ static int64_t ioctl_prime_handle_to_fd(uint32_t slot, uint64_t argp)
     if (copy_from_user(&ph, (void *)argp, sizeof(ph))) return -EFAULT;
     DrmBo *bo = bo_lookup(slot, ph.handle);
     if (!bo) return -ENOENT;
+    bo->refs++;                          /* the fd's (before it can be closed) */
     int fd = drm_install_prime_fd((uint32_t)(bo - g_bos) + 1, bo->dmabuf_size ? bo->dmabuf_size : bo->size, (ph.flags & 02000000) != 0 /* O_CLOEXEC */);
-    if (fd < 0) return fd;
-    bo->refs++;
+    if (fd < 0) { bo->refs--; return fd; }
     ph.fd = fd;
     if (copy_to_user((void *)argp, &ph, sizeof(ph))) return -EFAULT;
     return 0;
 }
 
+static int64_t prime_import(uint32_t slot, DrmClient *c, uint32_t idx);
 static int64_t ioctl_prime_fd_to_handle(uint32_t slot, DrmClient *c, uint64_t argp)
 {
     struct drm_prime_handle_u ph;
     if (copy_from_user(&ph, (void *)argp, sizeof(ph))) return -EFAULT;
-    uint32_t idx = drm_prime_fd_bo(ph.fd);
+    uint32_t idx = 0;
+    void *f = drm_prime_fd_hold(ph.fd, &idx);     /* (its buffer stays while we work on it) */
+    int64_t r = f ? prime_import(slot, c, idx) : -EINVAL;
+    drm_fd_release(f);
+    if (r) return r;
+    ph.handle = idx;
+    if (copy_to_user((void *)argp, &ph, sizeof(ph))) return -EFAULT;
+    return 0;
+}
+
+static int64_t prime_import(uint32_t slot, DrmClient *c, uint32_t idx)
+{
     if (idx == 0 || idx > DRM_MAX_BOS || !g_bos[idx - 1].used || g_bos[idx - 1].zombie) return -EINVAL;
     DrmBo *bo = &g_bos[idx - 1];
     uint32_t bit = 1u << (slot - 1);
@@ -921,25 +934,29 @@ static int64_t ioctl_prime_fd_to_handle(uint32_t slot, DrmClient *c, uint64_t ar
         }
         bo->clients |= bit;
     }
-    ph.handle = idx;
-    if (copy_to_user((void *)argp, &ph, sizeof(ph))) return -EFAULT;
     return 0;
 }
 
 void drm_prime_get(uint32_t idx)
 {
     if (idx & I915_CLIENT_BIT) { i915_prime_get(idx); return; }
-    if (idx && idx <= DRM_MAX_BOS && g_bos[idx - 1].used) __atomic_add_fetch(&g_bos[idx - 1].refs, 1, __ATOMIC_ACQ_REL);
+    if (!idx || idx > DRM_MAX_BOS) return;
+    kmutex_lock(&g_drm_mtx);
+    if (g_bos[idx - 1].used) g_bos[idx - 1].refs++;
+    kmutex_unlock(&g_drm_mtx);
 }
 
 void drm_prime_put(uint32_t idx)
 {
     if (idx & I915_CLIENT_BIT) { i915_prime_put(idx); return; }
-    if (!idx || idx > DRM_MAX_BOS || !g_bos[idx - 1].used) return;
+    if (!idx || idx > DRM_MAX_BOS) return;
+    kmutex_lock(&g_drm_mtx);
     DrmBo *bo = &g_bos[idx - 1];
-    uint32_t r = __atomic_load_n(&bo->refs, __ATOMIC_ACQUIRE);
-    while (r && !__atomic_compare_exchange_n(&bo->refs, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    bo_put(bo);   /* (only marks it: destroyed by pending_gc(), under the mutex) */
+    if (bo->used) {
+        if (bo->refs) bo->refs--;
+        bo_put(bo);   /* (only marks it: destroyed by pending_gc()) */
+    }
+    kmutex_unlock(&g_drm_mtx);
 }
 
 /* a buffer's frames for mmap(), a reference taken on each (the caller's to
@@ -1352,7 +1369,11 @@ void simpledrm_cursor_hidden(bool hidden)
 
 static void simple_release(void)
 {
-    if (g_pend.on) { g_pend.on = false; pend_resolve(0); }
+    uint64_t pf = spin_lock_irqsave(&g_simple_lock);  /* (the clock's interrupt may be flipping to it) */
+    bool dropped = g_pend.on;
+    g_pend.on = false;
+    spin_unlock_irqrestore(&g_simple_lock, pf);
+    if (dropped) pend_resolve(0);
     if (!g_simple_bo) return;
     if (g_hw_scan) {                                  /* the firmware's framebuffer on the plane again */
         i915_disp_restore();
@@ -1803,6 +1824,7 @@ int64_t drm_read(uint32_t slot, uint64_t ubuf, uint64_t len, bool nonblock)
     if (slot == 0 || slot > DRM_MAX_CLIENTS || !g_clients[slot - 1].used) return -EAGAIN;
     DrmClient *c = &g_clients[slot - 1];
     if (len < sizeof(struct drm_event_vblank_u)) return -EINVAL;
+again:
     while (!event_ready(c)) {
         bool any = false;
         for (uint32_t i = 0; i < DRM_MAX_EVENTS; i++) any |= c->events[i].used;
@@ -1830,6 +1852,7 @@ int64_t drm_read(uint32_t slot, uint64_t ubuf, uint64_t len, bool nonblock)
         e->used = false;
     }
     kmutex_unlock(&g_drm_mtx);
+    if (!done) goto again;               /* another thread read them first: 0 would say "end of file" */
     return (int64_t)done;
 }
 
@@ -1889,10 +1912,20 @@ void drm_tick(void)
 }
 
 static int64_t drm_ioctl_inner(uint32_t *slot, uint64_t request, uint64_t argp);
+static int64_t drm_ioctl_locked(uint32_t *slot, uint64_t request, uint64_t argp)
+{
+    kmutex_lock(&g_drm_mtx);
+    int64_t r = drm_ioctl_inner(slot, request, argp);
+    kmutex_unlock(&g_drm_mtx);
+    return r;
+}
 
 /* card0 with the Intel GPU up: the screen (KMS, master, auth) is ours,
    everything else -- objects, dumb buffers, PRIME, rendering -- the
-   partner i915 client's, so Mesa sees "i915" and renders with iris */
+   partner i915 client's, so Mesa sees "i915" and renders with iris.
+   That part without g_drm_mtx (the compositor waiting for the GPU held up
+   its own page flips and their events); the partner is the client's from
+   its open() to its end. */
 static int64_t card0_i915(uint32_t *slot, uint32_t partner, uint64_t request, uint64_t argp)
 {
     if (((request >> 8) & 0xFF) != DRM_IOCTL_TYPE) return -ENOTTY;
@@ -1916,9 +1949,9 @@ static int64_t card0_i915(uint32_t *slot, uint32_t partner, uint64_t request, ui
     case DRM_NR_DROP_MASTER:
     case DRM_NR_GET_MAGIC:
     case DRM_NR_AUTH_MAGIC:
-        return drm_ioctl_inner(slot, request, argp);
+        return drm_ioctl_locked(slot, request, argp);
     default:
-        if (nr >= 0xA0 && nr <= 0xBE) return drm_ioctl_inner(slot, request, argp);  /* KMS (0xBF: SYNCOBJ_CREATE) */
+        if (nr >= 0xA0 && nr <= 0xBE) return drm_ioctl_locked(slot, request, argp);  /* KMS (0xBF: SYNCOBJ_CREATE) */
         return i915_ioctl(partner, request, argp);
     }
 }
@@ -1926,13 +1959,11 @@ static int64_t card0_i915(uint32_t *slot, uint32_t partner, uint64_t request, ui
 int64_t drm_ioctl(uint32_t *slot, uint64_t request, uint64_t argp)
 {
     if (*slot & I915_CLIENT_BIT) return i915_ioctl(*slot, request, argp);   /* the Intel GPU's render node */
-    kmutex_lock(&g_drm_mtx);
     int64_t r;
     if (*slot && *slot <= DRM_MAX_CLIENTS && g_clients[*slot - 1].used && g_clients[*slot - 1].i915)
         r = card0_i915(slot, g_clients[*slot - 1].i915, request, argp);
     else
-        r = drm_ioctl_inner(slot, request, argp);
-    kmutex_unlock(&g_drm_mtx);
+        r = drm_ioctl_locked(slot, request, argp);
 #if DRM_DEBUG
     uint32_t nr = request & 0xFF;
     /* EXECBUFFER/WAIT/TRANSFER are per-frame: only log them on error */
@@ -2109,7 +2140,7 @@ uint32_t drm_open_card(void)
     uint32_t slot = drm_open_client();
     if (slot && i915_ready()) {
         g_clients[slot - 1].i915 = i915_open_client();
-        if (!g_clients[slot - 1].i915) { drm_release(slot, 0, true); slot = 0; }
+        if (!g_clients[slot - 1].i915) { drm_release(slot, true); slot = 0; }
     }
     kmutex_unlock(&g_drm_mtx);
     return slot;
@@ -2123,57 +2154,8 @@ void drm_client_ref(uint32_t slot)
     __atomic_add_fetch(&g_clients[slot - 1].refs, 1, __ATOMIC_ACQ_REL);
 }
 
-/* An ioctl kernel/syscall.c may run without the big kernel lock: the
-   per-frame ones, which touch only the driver's own state (no fds, no
-   page tables, no files) -- on virtio-gpu with 3D (the Intel GPU's
-   paths are still the big lock's). */
-bool drm_fast_ok(uint64_t request)
+void drm_release(uint32_t slot, bool can_sleep)
 {
-    if (((request >> 8) & 0xFF) != DRM_IOCTL_TYPE || !virtio_gpu_is_active() || !g_virgl) return false;
-    switch (request & 0xFF) {
-    case DRM_COMMAND_BASE + VIRTGPU_EXECBUFFER:
-    case DRM_COMMAND_BASE + VIRTGPU_WAIT:
-    case DRM_COMMAND_BASE + VIRTGPU_TRANSFER_TO_HOST:
-    case DRM_COMMAND_BASE + VIRTGPU_TRANSFER_FROM_HOST:
-    case DRM_COMMAND_BASE + VIRTGPU_RESOURCE_CREATE:
-    case DRM_COMMAND_BASE + VIRTGPU_RESOURCE_INFO:
-    case DRM_COMMAND_BASE + VIRTGPU_MAP:
-    case DRM_COMMAND_BASE + VIRTGPU_GETPARAM:
-    case DRM_COMMAND_BASE + VIRTGPU_GET_CAPS:
-    case DRM_NR_GEM_CLOSE:
-    case DRM_NR_MODE_PAGE_FLIP:
-    case DRM_NR_MODE_DIRTYFB:
-    case DRM_NR_MODE_ADDFB:
-    case DRM_NR_MODE_ADDFB2:
-    case DRM_NR_MODE_RMFB:
-    case DRM_NR_MODE_CREATE_DUMB:
-    case DRM_NR_MODE_MAP_DUMB:
-    case DRM_NR_MODE_DESTROY_DUMB:
-        return true;
-    default:
-        return false;
-    }
-}
-
-/* The fast path's hold on a client (under kernel/syscall.c's fd-table
-   lock, the fd still there): one more reference unless it is already
-   going (no references left: the close's slow path frees it). A client
-   with an Intel partner: not here. drm_release() lets it go. */
-bool drm_fast_take(uint32_t slot)
-{
-    if (slot == 0 || slot > DRM_MAX_CLIENTS) return false;
-    DrmClient *c = &g_clients[slot - 1];
-    if (!__atomic_load_n(&c->used, __ATOMIC_ACQUIRE) || c->i915) return false;
-    uint32_t r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
-    do {
-        if (!r) return false;
-    } while (!__atomic_compare_exchange_n(&c->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    return true;
-}
-
-void drm_release(uint32_t slot, uint64_t pid, bool can_sleep)
-{
-    (void)pid;
     if (slot & I915_CLIENT_BIT) { i915_release(slot); return; }
     if (slot == 0 || slot > DRM_MAX_CLIENTS) return;
     DrmClient *c = &g_clients[slot - 1];

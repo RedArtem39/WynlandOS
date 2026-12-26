@@ -2305,6 +2305,130 @@ static void test_ends_at_once(int ms) {
     printf("[forktest]   both ends of a pipe closed at once: %d times\n", g_ends_n);
     check(!g_pr_bad && g_ends_n > 20, "both ends of a pipe closed at once");
 }
+/* The GPU's driver from many threads and programs at once: buffers made in a
+   client all share, handed round as dma-buf fds, taken in by clients that
+   come and go, mapped, and closed by another thread than uses them. Every
+   buffer holds one number all over: a mapping that shows two, or another
+   than it had, is memory somebody else got meanwhile. */
+struct g_dumb { uint32_t h, w, bpp, flags, handle, pitch; uint64_t size; };
+struct g_map { uint32_t handle, pad; uint64_t off; };
+struct g_prime { uint32_t handle, flags; int fd; };
+#define G_CREATE _IOWR('d', 0xB2, struct g_dumb)
+#define G_MAP    _IOWR('d', 0xB3, struct g_map)
+#define G_TO_FD  _IOWR('d', 0x2d, struct g_prime)
+#define G_FROM_FD _IOWR('d', 0x2e, struct g_prime)
+#define G_CLOSE  _IOW('d', 0x09, uint32_t[2])
+#define G_BYTES  65536
+/* Intel's render node has no dumb buffers (nor has Linux's): its own calls */
+struct g_icreate { uint64_t size; uint32_t handle, pad; };
+struct g_imap { uint32_t handle, pad; uint64_t off, flags, ext; };
+static int g_gpu_intel;
+static int gpu_make(int fd, struct g_dumb *d) {
+    if (!g_gpu_intel) return ioctl(fd, G_CREATE, d);
+    struct g_icreate c = { .size = G_BYTES };
+    int r = ioctl(fd, _IOWR('d', 0x5b, struct g_icreate), &c);
+    d->handle = c.handle;
+    return r;
+}
+static int gpu_map_at(int fd, struct g_map *m) {
+    if (!g_gpu_intel) return ioctl(fd, G_MAP, m);
+    struct g_imap i = { .handle = m->handle, .flags = 2 };   /* (write-back) */
+    int r = ioctl(fd, _IOWR('d', 0x64, struct g_imap), &i);
+    m->off = i.off;
+    return r;
+}
+static int g_gpu_fd, g_gpu_slot[6], g_gpu_made, g_gpu_taken;
+static int gpu_one(const volatile uint32_t *p) { for (int i = 0; i < G_BYTES / 4; i += 97) if (p[i] != p[0]) return 0; return p[G_BYTES / 4 - 1] == p[0]; }
+static void *gpu_churn(void *a) {
+    uint32_t tag = (uint32_t)(((uintptr_t)a + 1) << 24) ^ ((uint32_t)getpid() << 12);
+    int mine = -1;
+    for (int n = 0; PR_ON; n++) {
+        if (n % 40 == 0) { if (mine >= 0) close(mine); mine = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC); if (mine < 0) { pr_bad("render node"); break; } }
+        struct g_dumb d = { .h = 64, .w = 256, .bpp = 32 };
+        if (gpu_make(g_gpu_fd, &d)) { pr_bad("create a buffer"); break; }
+        struct g_map m = { .handle = d.handle };
+        if (gpu_map_at(g_gpu_fd, &m)) { pr_bad("map offset"); break; }
+        uint32_t *p = mmap(NULL, G_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, g_gpu_fd, (off_t)m.off);
+        if (p == MAP_FAILED) { pr_bad("map a buffer"); break; }
+        tag++;
+        for (int i = 0; i < G_BYTES / 4; i++) p[i] = tag;
+        struct g_prime e = { .handle = d.handle, .flags = O_CLOEXEC };
+        if (ioctl(g_gpu_fd, G_TO_FD, &e)) { pr_bad("dma-buf"); break; }
+        int old = __atomic_exchange_n(&g_gpu_slot[n % 6], e.fd, __ATOMIC_ACQ_REL);
+        /* another's, maybe being closed right now: there or not, but never wrong */
+        int fd = __atomic_load_n(&g_gpu_slot[(n * 5 + 3) % 6], __ATOMIC_ACQUIRE);
+        struct g_prime im = { .fd = fd };
+        if (fd >= 0 && !ioctl(mine, G_FROM_FD, &im)) {
+            volatile uint32_t *q = mmap(NULL, G_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+            if (q != MAP_FAILED) { if (!gpu_one(q)) pr_bad("another's buffer"); munmap((void *)q, G_BYTES); }
+            struct g_map im2 = { .handle = im.handle };
+            uint32_t c[2] = { im.handle, 0 };
+            if (gpu_map_at(mine, &im2)) pr_bad("map an imported buffer");
+            if (n % 3 && ioctl(mine, G_CLOSE, c)) pr_bad("close an imported buffer");
+            __atomic_add_fetch(&g_gpu_taken, 1, __ATOMIC_RELAXED);
+        }
+        if (old >= 0) close(old);
+        uint32_t c[2] = { d.handle, 0 };
+        if (ioctl(g_gpu_fd, G_CLOSE, c)) pr_bad("close a buffer");
+        if (p[0] != tag || !gpu_one(p)) pr_bad("a buffer closed while mapped");
+        munmap(p, G_BYTES);
+        __atomic_add_fetch(&g_gpu_made, 1, __ATOMIC_RELAXED);
+    }
+    if (mine >= 0) close(mine);
+    return NULL;
+}
+static void *gpu_forks(void *a) {           /* every fd of it copied, and let go by a process's end */
+    while (PR_ON) {
+        pid_t c = fork();
+        if (!c) { uint32_t cap[4] = { 1, 0, 0, 0 }; ioctl(g_gpu_fd, _IOWR('d', 0x0c, cap), cap); _exit(0); }
+        if (c > 0) waitpid(c, NULL, 0);
+        usleep(20000);                      /* (few: what a process leaves is not measured here) */
+    }
+    return a;
+}
+static void gpu_threads(int ms) {
+    pthread_t th[5];
+    for (int i = 0; i < 6; i++) g_gpu_slot[i] = -1;
+    g_pr_stop = 0;
+    for (int i = 0; i < 5; i++) pthread_create(&th[i], NULL, i < 4 ? gpu_churn : gpu_forks, (void *)(intptr_t)i);
+    nap_ms(ms);
+    __atomic_store_n(&g_pr_stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 5; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < 6; i++) if (g_gpu_slot[i] >= 0) close(g_gpu_slot[i]);
+}
+static void test_gpu_at_once(int ms, int alone) {
+    struct g_dumb d = { .h = 64, .w = 256, .bpp = 32 };
+    g_gpu_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    g_gpu_intel = 0;
+    if (g_gpu_fd >= 0 && gpu_make(g_gpu_fd, &d)) { g_gpu_intel = 1; if (gpu_make(g_gpu_fd, &d)) { close(g_gpu_fd); g_gpu_fd = -1; } }
+    if (g_gpu_fd < 0) { fprintf(stderr, "[forktest] SKIP the GPU at once (no buffers here)\n"); return; }
+    g_pr_bad = g_gpu_made = g_gpu_taken = 0;
+    struct sysinfo s0, s1;
+    sysinfo(&s0);
+    pid_t c[3];
+    int bad = 0, *n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 3; i++)              /* the client is theirs all (fork), their buffers and fds their own */
+        if (!(c[i] = fork())) {
+            gpu_threads(ms);
+            __atomic_add_fetch(&n[0], g_gpu_made, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&n[1], g_gpu_taken, __ATOMIC_RELAXED);
+            _exit(g_pr_bad ? 1 : 0);
+        }
+    for (int i = 0; i < 3; i++) { int st = -1; waitpid(c[i], &st, 0); if (st) bad++; }
+    g_gpu_made = n[0]; g_gpu_taken = n[1];
+    munmap(n, 4096);
+    for (int i = 0; i < 40; i++) {           /* (what is let go is given back at the next ioctl) */
+        struct g_map m = { .handle = d.handle };
+        if (gpu_map_at(g_gpu_fd, &m)) bad++;
+        usleep(5000);
+    }
+    sysinfo(&s1);
+    long lost = ((long)s0.freeram - (long)s1.freeram) / 1024 * (long)s0.mem_unit;
+    close(g_gpu_fd);
+    printf("[forktest]   the GPU at once: %d buffers%s, %d taken in, %ld KB not back\n", g_gpu_made, g_gpu_intel ? " (Intel)" : "", g_gpu_taken, lost);
+    check(!bad && g_gpu_made > 20 && g_gpu_taken > 5, "GPU buffers made, shared, mapped and closed all at once");
+    if (alone) check(lost < 64 * 1024, "the GPU's memory came back");   /* (beside other programs: theirs is in it) */
+}
 static void test_closes_at_once(void) {
     pthread_t th[5];
     g_pr_stop = g_pr_bad = g_cl_go = g_cl_done = 0;
@@ -2447,6 +2571,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--alone") == 0) return pr_alone();
     if (argc > 1 && strcmp(argv[1], "--ends") == 0) { test_ends_at_once(argc > 2 ? atoi(argv[2]) : 1500); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--closes") == 0) { for (int i = argc > 2 ? atoi(argv[2]) : 1; i > 0; i--) test_closes_at_once(); return g_fail; }
+    if (argc > 1 && strcmp(argv[1], "--gpu") == 0) { test_gpu_at_once(argc > 2 ? atoi(argv[2]) : 2000, 1); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--procs") == 0) { test_processes_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {              /* after so many processes */
         for (int i = argc > 2 ? atoi(argv[2]) : 0; i > 0; i--) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, NULL, 0); }
@@ -3783,6 +3908,7 @@ int main(int argc, char **argv)
     test_processes_at_once();
     test_closes_at_once();
     test_ends_at_once(1500);
+    test_gpu_at_once(2000, 0);
     test_out_of_memory();
     mm_tests();
     task_tests();

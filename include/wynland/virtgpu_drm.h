@@ -26,11 +26,10 @@ int64_t drm_ioctl(uint32_t *slot, uint64_t request, uint64_t argp);
    BO's physical base and size and returns 0. */
 int drm_mmap_lookup(uint32_t slot, uint64_t offset, uint64_t len, uint64_t *phys);
 
-/* Close of a DRM fd in process `pid`. Only the opener's close releases
-   the client's GPU objects (fork()ed copies of the fd share the slot).
-   can_sleep=false (process teardown) defers the release to the next
-   DRM ioctl. */
-void drm_release(uint32_t slot, uint64_t pid, bool can_sleep);
+/* Close of a DRM fd: the last one of the client's ends it (copies of the
+   fd share the slot). can_sleep=false (process teardown: a stuck host is
+   not waited for there) leaves that to the next DRM ioctl. */
+void drm_release(uint32_t slot, bool can_sleep);
 uint32_t drm_open_client(void);       /* open() of a DRM node: the fd's client */
 void drm_client_ref(uint32_t slot);   /* a copied fd shares the client */
 
@@ -48,7 +47,11 @@ struct WaitQueue *drm_event_wq(uint32_t slot);
 void    drm_tick(void); /* 1 kHz, IRQ context */
 
 /* Provided by kernel/syscall.c: install a dma-buf fd for BO `idx` in the
-   current process (returns the fd or -errno), and resolve an fd back to
-   its BO index (0 if it isn't a dma-buf). */
+   current process (returns the fd or -errno; the reference `idx` stands
+   for goes with the fd, and stays the caller's on an error), and what an
+   fd is of -- its file held, so that a close() by another thread does not
+   end it meanwhile (NULL: not a dma-buf / not a sync file). */
 int      drm_install_prime_fd(uint32_t idx, uint64_t size, bool cloexec);
-uint32_t drm_prime_fd_bo(int fd);
+void    *drm_prime_fd_hold(int fd, uint32_t *idx);
+void    *drm_sync_fd_hold(int fd, uint32_t *idx);
+void     drm_fd_release(void *file);

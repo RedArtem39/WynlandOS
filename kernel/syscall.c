@@ -905,16 +905,6 @@ static VfsFile *fd_take(Process *p, uint64_t fd) {
     return f;
 }
 
-/* what fd is of, when its file is of the kind `fc`; 0: it is not */
-static uint32_t fd_object(Process *p, int fd, uint32_t fc) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES) return 0;
-    uint64_t fl = spin_lock_irqsave(&g_fdtab_lock);
-    VfsFile *f = p->fd_table[fd];
-    uint32_t r = f && f->node.first_cluster == fc ? f->current_cluster : 0;
-    spin_unlock_irqrestore(&g_fdtab_lock, fl);
-    return r;
-}
-
 /* is fd 0-2 the console (never opened, never closed)? */
 static bool std_console(Process *p, uint64_t fd) {
     return fd <= 2 && p->fd_table[fd] == NULL && !(p->std_closed & (1u << fd));
@@ -956,7 +946,7 @@ int drm_install_prime_fd(uint32_t idx, uint64_t size, bool cloexec)
     f->node.first_cluster = DRM_PRIME_FD;
     f->current_cluster = idx;
     f->node.size = (uint32_t)size;   /* lseek(SEEK_END) gives the buffer's size, as on Linux */
-    if ((fd = fd_put(p->fd_table, fd, f)) < 0) { kfile_close(f); return -24; }
+    if ((fd = fd_put(p->fd_table, fd, f)) < 0) { kfree(f); return -24; }   /* (what it is of: still the caller's) */
     p->fd_flags[fd] = cloexec ? 1 : 0;
     p->fd_oflags[fd] = LINUX_O_RDWR;
     return fd;
@@ -974,23 +964,23 @@ int drm_install_sync_fd(uint32_t idx, bool cloexec)
     str_copy(f->node.name, "sync_file");
     f->node.first_cluster = DRM_SYNC_FD;
     f->current_cluster = idx;
-    if ((fd = fd_put(p->fd_table, fd, f)) < 0) { kfile_close(f); return -24; }
+    if ((fd = fd_put(p->fd_table, fd, f)) < 0) { kfree(f); return -24; }   /* (what it is of: still the caller's) */
     p->fd_flags[fd] = cloexec ? 1 : 0;
     p->fd_oflags[fd] = LINUX_O_RDWR;
     return fd;
 }
 
-uint32_t drm_sync_fd_idx(int fd)
+/* the file behind fd, held, when it is of the kind `fc`; what it is of */
+static VfsFile *fd_hold_kind(int fd, uint32_t fc, uint32_t *idx)
 {
-    Process *p = sched_current()->proc;
-    return fd_object(p, fd, DRM_SYNC_FD);
+    VfsFile *f = fd < 0 ? NULL : fd_hold(sched_current()->proc, (uint64_t)fd);
+    if (f && f->node.first_cluster != fc) { fd_release(f); f = NULL; }
+    if (f) *idx = f->current_cluster;
+    return f;
 }
-
-uint32_t drm_prime_fd_bo(int fd)
-{
-    Process *p = sched_current()->proc;
-    return fd_object(p, fd, DRM_PRIME_FD);
-}
+void *drm_sync_fd_hold(int fd, uint32_t *idx) { return fd_hold_kind(fd, DRM_SYNC_FD, idx); }
+void *drm_prime_fd_hold(int fd, uint32_t *idx) { return fd_hold_kind(fd, DRM_PRIME_FD, idx); }
+void drm_fd_release(void *file) { fd_release((VfsFile *)file); }
 
 /* A program's argv or envp in the kernel's memory. s is NULL when the caller
    gave no array; else NULL-terminated, with room for a few more. */
@@ -1867,6 +1857,7 @@ static bool path_on_disk(const char *path) {
    drivers and terminals. /proc looks at processes, which have locks of
    their own. */
 static bool path_big(const char *path) {
+    if (path_is_under(path, "/dev/dri")) return false;      /* (the GPU's nodes: the driver's mutex) */
     return !path_is_under(path, "/proc") || path_is_under(path, "/proc/acpi") ||
            path_is_under(path, "/proc/sysrq") || path_is_under(path, "/proc/sys/kernel/wx");
 }
@@ -2464,18 +2455,17 @@ static inline void pos_store(VfsFile *f) {
     if (f->node.first_cluster < 0xFFFFFF00u && f->pos) f->pos->pos = f->offset;
 }
 
-/* A GPU file's reference may take the driver's mutex: i915's does,
-   virtio-gpu's does not -- so it is said for both, or the check of the
-   locks' order (kernel/lockdep.c) sees nothing in QEMU of what deadlocks
-   on the hardware. */
+/* A GPU file's reference may take the driver's mutex: said for all of
+   them, or the check of the locks' order (kernel/lockdep.c) sees nothing
+   in QEMU of what deadlocks on the hardware. */
 static bool gpu_file(uint32_t fc) { return IS_DRM_DEV(fc) || fc == DRM_PRIME_FD || fc == DRM_SYNC_FD; }
 
 /* What an fd is of has a lock of its own for its count of fds: all but the
-   video driver's, the terminals, netlink, SHM segments, the odd devices.
+   terminals, netlink, SHM segments, the odd devices.
    `last`: its end too (a TCP connection's sends packets). */
 static bool kobj_own_lock(uint32_t fc, bool last) {
     return fc < 0xFFFFFF00u || plain_dev(fc) || fc == USOCK_FD || fc == MEMFD_FD || fc == TIMERFD_FD ||
-           fc == INOTIFY_FD || fc == EPOLL_FD || fc == SIGNALFD_FD || fc == DRM_SYNC_FD || fc == SOCK_FD_UDP ||
+           fc == INOTIFY_FD || fc == EPOLL_FD || fc == SIGNALFD_FD || gpu_file(fc) || fc == 0xFFFFFFF0 /* /dev/fb0 */ || fc == SOCK_FD_UDP ||
            (fc == SOCK_FD_TCP && !last) || fc == 0xFFFFFFFA || fc == 0xFFFFFFFB || fc == 0xFFFFFFFC;
 }
 
@@ -2489,6 +2479,7 @@ void kfile_get(VfsFile *f) {
 static void kfile_get_obj(VfsFile *f) {
     kstr_get(f->path);
     f->users = 0; f->closed = false; f->epolled = false;      /* the original's, copied along */
+    f->flags &= ~VFS_F_TEARDOWN;
     uint32_t fc = f->node.first_cluster;
     if (gpu_file(fc)) { lockdep_enter("drm"); lockdep_leave("drm"); }
     if (fc < 0xFFFFFF00u && f->pos) __atomic_add_fetch(&f->pos->refs, 1, __ATOMIC_RELAXED);
@@ -2828,7 +2819,7 @@ static void kfile_close_obj(VfsFile *f) {
     /* a DRM fd is a reference to its client, however it goes: close() let
        it go itself, before the fd was out of the table (an ioctl running on
        it kept a freed client), and exec's close-on-exec not at all */
-    if (IS_DRM_DEV(fc)) drm_release(f->current_cluster, 0, true);
+    if (IS_DRM_DEV(fc)) drm_release(f->current_cluster, !(f->flags & VFS_F_TEARDOWN));
     if (fc == SOCK_FD_TCP) {
         if (f->current_cluster != TCP_FD_NOT_CONNECTED) tcp_unref((int)f->current_cluster);
         kfree(f);
@@ -2861,9 +2852,8 @@ static void kfile_close_obj(VfsFile *f) {
         epoll_unref(f->current_cluster);
         kfree(f);
     } else if (fc == DRM_PRIME_FD) {
-        drm_prime_put(f->current_cluster); /* never sleeps: BO freed later */
+        drm_prime_put(f->current_cluster);
         kfree(f);
-
     } else if (fc == DRM_SYNC_FD) {
         extern void i915_syncfile_put(uint32_t i);
         i915_syncfile_put(f->current_cluster);
@@ -3312,32 +3302,32 @@ struct linux_cmsghdr { uint64_t cmsg_len; int32_t cmsg_level; int32_t cmsg_type;
    itself. What needs the fd table -- passing fds (SCM_RIGHTS) both ways --
    or the filesystem -- a destination name -- takes the big lock there. */
 
-/* ioctl() on a DRM node without the big kernel lock: the per-frame ones
-   (drivers/video/virtgpu_drm.c: drm_fast_ok(), under the driver's own
-   mutex). The client is held across the call (a close() meanwhile on
-   another thread frees it only after). false: not one of those. */
-static bool drm_fast(uint64_t fd, uint64_t request, uint64_t argp, int64_t *out) {
-    extern bool drm_fast_ok(uint64_t request);
-    extern bool drm_fast_take(uint32_t slot);
-    extern bool i915_fast_ok(uint64_t request);
-    extern bool i915_fast_take(uint32_t slot);
-    Process *proc = sched_current()->proc;
-    if (!proc || fd >= MAX_OPEN_FILES || ((request >> 8) & 0xFF) != 'd') return false;
-    uint32_t slot = 0;
-    uint64_t f = spin_lock_irqsave(&g_fdtab_lock);
-    VfsFile *vf = proc->fd_table[fd];
-    if (vf && IS_DRM_DEV(vf->node.first_cluster)) {
-        uint32_t s = vf->current_cluster;
-        bool ok = (s & I915_CLIENT_BIT) ? i915_fast_ok(request) && i915_fast_take(s)    /* the Intel GPU's render node */
-                                        : drm_fast_ok(request) && drm_fast_take(s);      /* virtio-gpu */
-        if (ok) slot = s;
-    }
-    spin_unlock_irqrestore(&g_fdtab_lock, f);
-    if (!slot) return false;
-    uint32_t s = slot;
-    *out = drm_ioctl(&s, request, argp);
-    drm_release(slot, proc->pid, true);
-    return *out != I915_NEEDS_BKL;   /* (that one: again, with the big lock) */
+/* The GPU's files -- a DRM node, a dma-buf, a GPU fence -- need no big
+   kernel lock: the drivers have their own (drivers/video/virtgpu_drm.c,
+   drivers/gpu/i915_uapi.c). The file is held by the dispatcher (fd_hold()),
+   and with it the client. false: another file, or not a request of theirs. */
+static VfsFile *gpu_held(uint64_t fd) {
+    Thread *t = sched_current();
+    VfsFile *f = t->held_n && t->held_no[0] == fd ? t->held_file[0] : NULL;
+    return f && gpu_file(f->node.first_cluster) ? f : NULL;
+}
+static bool gpu_ioctl(uint64_t fd, uint64_t request, uint64_t argp, int64_t *out) {
+    extern int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp);
+    extern int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp);
+    VfsFile *f = gpu_held(fd);
+    if (!f || ((request >> 8) & 0xFF) == 'T') return false;      /* FIONBIO, FIOCLEX and the like: any file's */
+    const uint32_t fc = f->node.first_cluster;
+    if (IS_DRM_DEV(fc)) *out = drm_ioctl(&f->current_cluster, request, argp);
+    else if (fc == DRM_SYNC_FD) *out = i915_syncfile_ioctl(f->current_cluster, request, argp);
+    else if (((request >> 8) & 0xFF) == 'b') *out = i915_dmabuf_ioctl(f->current_cluster, request, argp);
+    else return false;
+    return true;
+}
+static bool gpu_read(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
+    VfsFile *f = gpu_held(fd);
+    if (!f || !IS_DRM_DEV(f->node.first_cluster)) return false;
+    *out = drm_read(f->current_cluster, ubuf, len, (sched_current()->proc->fd_oflags[fd] & LINUX_O_NONBLOCK) != 0);
+    return true;
 }
 
 /* write() and ioctl() on /dev/dsp without the big kernel lock: the sound
@@ -4067,13 +4057,8 @@ void process_teardown(Process *proc) {
         proc->fd_table[i] = NULL;
         spin_unlock_irqrestore(&g_fdtab_lock, fl);
         if (!f) continue;
-        if (IS_DRM_DEV(f->node.first_cluster)) {
-            /* can't wait for the host from here: deferred to the next ioctl */
-            const bool big = bkl_take();
-            drm_release(f->current_cluster, proc->pid, false);
-            f->current_cluster = 0;   /* (done: not again in kfile_close()) */
-            if (big) bkl_drop();
-        }
+        /* (its own wrapper: every process has one of its own per fd) */
+        if (IS_DRM_DEV(f->node.first_cluster)) __atomic_or_fetch(&f->flags, VFS_F_TEARDOWN, __ATOMIC_RELAXED);
         kfile_close(f);
     }
     process_files_free(proc);
@@ -4227,8 +4212,8 @@ static void lockfree_init(void)
         96,   /* gettimeofday */
         201,  /* time */
         202,  /* futex (its own lock: kernel/futex.c) */
-        16,   /* ioctl: a DRM node's per-frame ones (drm_fast(), the
-                 driver's own mutex); anything else takes the big lock */
+        16,   /* ioctl: the GPU's files (gpu_ioctl()) and the sound's;
+                 anything else takes the big lock */
         0,    /* read, write: on a pipe or an eventfd (pipe_fast()) */
         1,    /*   or a Unix socket (usock_fast()); anything else takes */
         44,   /*   the big lock there -- so do sendto, recvfrom, sendmsg, */
@@ -4348,9 +4333,9 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     KMutex *mem = gate->proc && (num == 9 || num == 10 || num == 11 || num == 12 || num == 25 || num == 27 || num == 28 ||
                                  num == 30 || num == 67 || num == 329 || (num >= 149 && num <= 152) || num == 325) ? gate->proc->mm : NULL;
     if (num == 9 && h2) {
-        /* a device's memory: the big lock's still (taken before the
-           process's memory, never with it held) */
-        if (h2->node.first_cluster >= 0xFFFFFF00u && h2->node.first_cluster != MEMFD_FD) bkl_lock();
+        /* a device's memory (not the GPU's): the big lock's still (taken
+           before the process's memory, never with it held) */
+        if (h2->node.first_cluster >= 0xFFFFFF00u && h2->node.first_cluster != MEMFD_FD && !gpu_file(h2->node.first_cluster)) bkl_lock();
         gate->mmap_phys = gpu_pin(h2, a2, regs->r9);                   /* (before the memory: the driver's mutex) */
     }
     if (mem) {
@@ -4549,6 +4534,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (pipe_fast(false, a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (usock_fast(0, a1, a2, a3, 0, 0, regs, &pr)) return (uint64_t)pr;
                 if (timer_read_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
+                if (gpu_read(a1, a2, a3, &pr)) return (uint64_t)pr;
                 if (file_fast(false, a1, a2, a3, AT_POS, &pr)) return (uint64_t)pr;
                 if (random_fast(a1, a2, a3, &pr)) return (uint64_t)pr;
                 bkl_lock();
@@ -4595,10 +4581,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (copy_to_user((void *)a2, kb + pf->offset, c) != 0) return (uint64_t)-14;
                 pf->offset += (uint32_t)c;
                 return c;
-            }
-            if (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && IS_DRM_DEV(fd_file(fd_table, a1)->node.first_cluster)) {
-                return (uint64_t)drm_read(fd_file(fd_table, a1)->current_cluster, a2, a3,
-                                          (fd_oflags[a1] & LINUX_O_NONBLOCK) != 0);
             }
             if ((a1 == 0 && std_console(proc, 0)) ||
                 (a1 < MAX_OPEN_FILES && fd_file(fd_table, a1) && fd_file(fd_table, a1)->node.first_cluster == DEV_TTY))
@@ -6797,9 +6779,9 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
             }
 
         case 16: // SYS_ioctl (Linux standard) — stub for terminal/device control
-            {   /* a DRM node's per-frame ioctls: outside the big lock (drm_fast()) */
+            {   /* outside the big lock */
                 int64_t dr;
-                if (drm_fast(a1, a2, a3, &dr)) return (uint64_t)dr;
+                if (gpu_ioctl(a1, a2, a3, &dr)) return (uint64_t)dr;
                 if (dsp_fast(false, a1, a2, a3, &dr)) return (uint64_t)dr;
                 bkl_lock();
             }
@@ -6886,23 +6868,6 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                     fd_file(fd_table, (uint64_t)fd)->node.first_cluster == INOTIFY_FD) {
                     int n = (int)inotify_pending((int)fd_file(fd_table, (uint64_t)fd)->current_cluster);
                     return copy_to_user(argp, &n, 4) ? (uint64_t)-14 : 0;
-                }
-                /* DRM render/card node: straight to the virtio-gpu DRM layer
-                   (hot path -- EXECBUFFER per draw batch -- so before the
-                   per-call serial log below). */
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
-                    IS_DRM_DEV(fd_file(fd_table, (uint64_t)fd)->node.first_cluster)) {
-                    return (uint64_t)drm_ioctl(&fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
-                }
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
-                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DRM_SYNC_FD) {
-                    extern int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp);
-                    return (uint64_t)i915_syncfile_ioctl(fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
-                }
-                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&
-                    fd_file(fd_table, (uint64_t)fd)->node.first_cluster == DRM_PRIME_FD && ((request >> 8) & 0xFF) == 'b') {
-                    extern int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp);
-                    return (uint64_t)i915_dmabuf_ioctl(fd_file(fd_table, (uint64_t)fd)->current_cluster, request, a3);
                 }
                 /* /dev/dsp: OSS ioctls to the HD Audio driver */
                 if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, (uint64_t)fd) != NULL &&

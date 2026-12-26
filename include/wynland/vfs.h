@@ -26,6 +26,7 @@
    stays readable and writable through its fds, as on Linux */
 #define VFS_F_PINNED  0x80000000u
 #define VFS_F_CREATED 0x02000000u  /* vfs_open_flags() made the file (for its caller, who clears it) */
+#define VFS_F_TEARDOWN 0x00800000u /* closed by its process's end: a GPU client's own end is left for later */
 #define VFS_F_REUSE   0x01000000u  /* a UDP socket: SO_REUSEADDR (its port may be shared) */
 #define VFS_F_ROMNT   0x40000000u  /* opened on a read-only mount: no changes through it */
 #define VFS_F_NBFLIGHT 0x20000000u /* an SCM_RIGHTS copy whose sender had O_NONBLOCK (cleared once installed) */

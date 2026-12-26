@@ -2320,7 +2320,11 @@ void fb0_hold(int delta)
 {
     extern bool g_quiet_console;
     int n = __atomic_add_fetch(&g_fb0_holders, delta, __ATOMIC_ACQ_REL);
-    g_quiet_console = n > 0;
+    for (int now; ; n = now) {                 /* (two at once: the later count is what stays) */
+        __atomic_store_n(&g_quiet_console, n > 0, __ATOMIC_SEQ_CST);
+        now = __atomic_load_n(&g_fb0_holders, __ATOMIC_SEQ_CST);
+        if (now == n) break;
+    }
 }
 
 /* The GPU's nodes: outside the filesystem's mutex -- nothing of the disk's,
@@ -2929,17 +2933,6 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
         if (n && k[0] == 'c') {
             serial_write_string("sysrq: a kernel crash, as asked\r\n");
             __asm__ volatile("ud2");
-        }
-        /* "G[mask]" / "g": the Intel GPU's fast path on (those groups, all
-           by default) / off -- drivers/gpu/i915_uapi.c i915_set_fast() */
-        if (n && (k[0] == 'G' || k[0] == 'g')) {
-            uint32_t m = k[0] == 'g' ? 0 : 31;
-            if (k[0] == 'G' && k[1] >= '0' && k[1] <= '9') {
-                m = 0;
-                for (uint32_t i = 1; i < n && k[i] >= '0' && k[i] <= '9'; i++) m = m * 10 + (uint32_t)(k[i] - '0');
-            }
-            extern void i915_set_fast(uint32_t mask);
-            i915_set_fast(m);
         }
         return (int)size;
     }
