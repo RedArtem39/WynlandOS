@@ -5,6 +5,7 @@
  * Provides Ethernet frame send/receive over QEMU's virtio-net device.
  */
 
+#include <wynland/spinlock.h>
 #include <wynland/types.h>
 #include <wynland/virtio.h>
 #include <wynland/net.h>
@@ -428,57 +429,46 @@ bool virtio_net_send(const void *data, uint32_t len)
     if (len > ETH_FRAME_MAX)
         return false;
 
-    /* Allocate a TX descriptor */
-    uint16_t desc_idx = vq_alloc_desc(&txq);
-    if (desc_idx == 0xFFFF) {
-        log_str("VIRTIO-NET: TX queue full!\r\n");
-        return false;
+    /* A descriptor is the card's until it says so in the used ring. (It was
+       waited for, 200 ms at most, and then taken back anyway: when the host
+       stood still for a moment, the card later read a descriptor already on
+       the free list -- a loop to it -- and took no packet ever again.) */
+    static Spinlock lock = SPINLOCK_INIT("virtio-net tx");
+    uint64_t f = spin_lock_irqsave(&lock);
+    uint64_t deadline = 0;
+    for (;;) {
+        while (*(volatile uint16_t *)&txq.used->idx != txq.last_used) {
+            __asm__ volatile("lfence" ::: "memory");
+            vq_free_desc(&txq, (uint16_t)txq.used->ring[txq.last_used % txq.size].id);
+            txq.last_used++;
+        }
+        if (txq.num_free) break;
+        if (!deadline) deadline = net_deadline_ms(200);
+        if (net_past(deadline)) {
+            spin_unlock_irqrestore(&lock, f);
+            log_str("VIRTIO-NET: TX queue full!\r\n");
+            return false;
+        }
+        __asm__ volatile("pause" ::: "memory");
     }
+    uint16_t desc_idx = vq_alloc_desc(&txq);
 
     /* Build the TX buffer: VirtioNetHdr (10 bytes, zeroed) + packet data */
     uint8_t *buf = tx_buffers[desc_idx];
-    memset(buf, 0, VIRTIO_NET_HDR_SIZE);             /* Zero the virtio-net header */
-    memcpy(buf + VIRTIO_NET_HDR_SIZE, data, len);     /* Copy the packet data */
-
-    /* Set up the descriptor */
+    memset(buf, 0, VIRTIO_NET_HDR_SIZE);
+    memcpy(buf + VIRTIO_NET_HDR_SIZE, data, len);
     txq.desc[desc_idx].addr  = V2P(buf);
     txq.desc[desc_idx].len   = VIRTIO_NET_HDR_SIZE + len;
     txq.desc[desc_idx].flags = 0;   /* No WRITE (device reads), no NEXT (single buffer) */
     txq.desc[desc_idx].next  = 0;
 
-    /* Add to TX available ring */
-    uint16_t avail_idx = txq.avail->idx % txq.size;
-    txq.avail->ring[avail_idx] = desc_idx;
-
-    /* Memory barrier before updating idx */
-    __asm__ volatile("mfence" ::: "memory");
-
+    txq.avail->ring[txq.avail->idx % txq.size] = desc_idx;
+    __asm__ volatile("mfence" ::: "memory");      /* the entry before the index */
     txq.avail->idx++;
-
-    /* Notify device of TX queue activity */
+    __asm__ volatile("mfence" ::: "memory");
     outw(io_base + VIRTIO_PCI_QUEUE_NOTIFY, TX_QUEUE);
-
-    /* Poll the used ring for completion with timeout */
-    /* volatile: the device writes used->idx behind the compiler's back --
-       a plain read could be hoisted out of this loop, and a TX the host
-       completes asynchronously (not inside the notify exit) then "timed
-       out" and the packet counted as lost. Bounded in time, not loop
-       iterations (fast under KVM). */
-    uint64_t tx_deadline = net_deadline_ms(200);
-    for (uint32_t i = 0; !net_past(tx_deadline); i++) {
-        if (*(volatile uint16_t *)&txq.used->idx != txq.last_used) {
-            txq.last_used++;
-            /* Return the descriptor to the free list */
-            vq_free_desc(&txq, desc_idx);
-            return true;
-        }
-        __asm__ volatile("pause" ::: "memory");
-    }
-
-    /* Timeout - return descriptor anyway to avoid leak */
-    log_str("VIRTIO-NET: TX timeout!\r\n");
-    vq_free_desc(&txq, desc_idx);
-    return false;
+    spin_unlock_irqrestore(&lock, f);
+    return true;
 }
 
 /* ============================================================
