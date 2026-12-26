@@ -9,20 +9,33 @@
 extern uint64_t timer_get_ms(void);
 extern void stuck_mutex(KMutex *m, Thread *waiter);   /* kernel/stallwatch.c */
 
-/* until it is free, as long as its owner runs on another core; 50 us at most */
-static void spin_for(KMutex *m)
+#define NOT_MINE(m, me) ((m)->owner || ((m)->heir && (m)->heir != (me)))
+
+/* Most are held for a microsecond: going to sleep and being woken costs more
+   than that. So it is waited for awake, as long as whoever has it runs on
+   another core, 50 us at most -- however many go before (one look, and to
+   sleep when a third thread was quicker: four programs opening files did a
+   sixth of what one did). m->lock is held on entry and on return. */
+static void spin_for(KMutex *m, const Thread *me, uint64_t *f)
 {
     const uint64_t t0 = sched_clock_ns();
-    for (;;) {
-        for (int i = 0; i < 32; i++) {
-            if (!__atomic_load_n(&m->owner, __ATOMIC_RELAXED)) return;
-            __asm__ volatile("pause");
+    m->spinners++;
+    while (NOT_MINE(m, me) && !m->heir) {
+        spin_unlock_irqrestore(&m->lock, *f);
+        bool go_on = false;
+        for (;;) {
+            const struct Thread *o = NULL;
+            for (int i = 0; i < 32 && (o = __atomic_load_n(&m->owner, __ATOMIC_RELAXED)); i++) __asm__ volatile("pause");
+            smp_tlb_poll();       /* (interrupts are off: whoever has it may be waiting for this core's answer) */
+            if (!o) { go_on = true; break; }
+            bool runs = false;
+            for (uint32_t c = 0; c < g_cpu_count && !runs; c++) runs = g_cpus[c].current == o;
+            if (!runs || __atomic_load_n(&m->heir, __ATOMIC_RELAXED) || sched_clock_ns() - t0 > 50000) break;
         }
-        const struct Thread *o = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
-        bool runs = !o;
-        for (uint32_t c = 0; c < g_cpu_count && !runs; c++) runs = g_cpus[c].current == o;
-        if (!runs || m->heir || sched_clock_ns() - t0 > 50000) return;
+        *f = spin_lock_irqsave(&m->lock);
+        if (!go_on) break;
     }
+    m->spinners--;
 }
 
 void kmutex_lock(KMutex *m)
@@ -39,18 +52,13 @@ void kmutex_lock(KMutex *m)
         spin_unlock_irqrestore(&m->lock, f);
         return;
     }
-    #define NOT_MINE(m) ((m)->owner || ((m)->heir && (m)->heir != me))
-    /* most are held for microseconds: going to sleep and being woken costs
-       more than that. Not with the big lock (its owner may want it). */
-    if (NOT_MINE(m) && !m->heir && g_cpu_count > 1 && g_bkl_owner != (int32_t)this_cpu()->id && !sched_dying()) {
-        spin_unlock_irqrestore(&m->lock, f);
-        spin_for(m);
-        f = spin_lock_irqsave(&m->lock);
-    }
-    bool wait = NOT_MINE(m);
+    /* not with the big lock (its owner may want it) */
+    if (NOT_MINE(m, me) && !m->heir && g_cpu_count > 1 && g_bkl_owner != (int32_t)this_cpu()->id && !sched_dying())
+        spin_for(m, me, &f);
+    bool wait = NOT_MINE(m, me);
     uint64_t t0 = wait ? timer_get_ms() : 0, w0 = wait ? sched_clock_ns() : 0;
     bool told = false;
-    while (NOT_MINE(m)) {
+    while (NOT_MINE(m, me)) {
         if (!m->heir && sched_clock_ns() - w0 > 2000000) m->heir = me;
         /* parked before the lock goes (no lost wake-up); a dying thread
            is not parked at all -- it still needs the mutex to finish
@@ -95,6 +103,14 @@ void kmutex_unlock(KMutex *m)
     if (last) m->owner = NULL;
     bool wake = last && m->waiters;
     Thread *heir = m->heir;
+    /* somebody awake takes it next, and wakes the sleepers in their turn --
+       but these get a look every half a millisecond (after 2 ms one of them
+       is the heir: nobody goes before it) */
+    if (wake && !heir && m->spinners) {
+        uint64_t now = sched_clock_ns();
+        if (now - m->woke_ns < 500000) wake = false;
+        else m->woke_ns = now;
+    }
     if (last && __builtin_expect(g_lockdep, 0)) lockdep_drop(m->name, false);
     spin_unlock_irqrestore(&m->lock, f);
     if (wake) waitqueue_wake_one(&m->wq, heir);

@@ -233,6 +233,34 @@ static void print_reg(BootInfo *info, const char *name, uint64_t val)
 
 static void exception_handler_main(InterruptRegisters *regs);
 
+/* A fault the page tables allow by now: this core's TLB still had the
+   page's old, narrower entry -- another core's thread of the process
+   resolved the COW, brought the page in, or mprotect() widened it (an
+   upgrade sends no shootdown). The fault dropped that entry; the access runs
+   again, as often as it takes: threads writing to one page while another
+   forks lose that race all the time (five in 20 ms were taken for a broken
+   page, and the program crashed at an innocent instruction). Only the same
+   instruction faulting without a pause, a hundred thousand times, is one. */
+static bool fault_is_stale(const InterruptRegisters *regs, uint64_t cr2)
+{
+    if (!(regs->err_code & 0x1) || (regs->err_code & 0x8)) return false;     /* (8: reserved bits, a real fault) */
+    uint64_t f = vmm_get_page_flags(vmm_get_current_pml4(), cr2);
+    if (!(f & PAGE_PRESENT)) return true;                /* (it went to swap meanwhile: faults anew, as absent) */
+    if (f & PAGE_COW) return false;
+    if ((regs->err_code & 0x2) && !(f & PAGE_WRITE)) return false;
+    if ((regs->err_code & 0x4) && !(f & PAGE_USER)) return false;
+    if ((regs->err_code & 0x10) && PAGE_NX && (f & PAGE_NX)) return false;
+    Thread *t = sched_current();
+    if (!t) return false;
+    uint64_t now = __builtin_ia32_rdtsc();
+    if (t->spurious_addr == regs->rip && now - t->spurious_tsc < 1000000ULL) t->spurious_n++;
+    else { t->spurious_addr = regs->rip; t->spurious_n = 1; }
+    t->spurious_tsc = now;
+    if (t->spurious_n > 100000) return false;
+    __asm__ volatile("invlpg (%0)" :: "r"(cr2) : "memory");
+    return true;
+}
+
 /* A page fault in the kernel on a user address, from code outside the big
    kernel lock (a lock-free syscall's copy, kernel/usercopy.c): resolving
    it changes page tables, which are the lock's -- taken for the handling,
@@ -260,7 +288,7 @@ void exception_handler(InterruptRegisters *regs)
             uint64_t t0 = __builtin_ia32_rdtsc();
             KMutex *mm = t->proc->mm;
             kmutex_lock(mm);
-            bool done = vma_fault_fast(t->proc, cr2, access, regs->err_code);
+            bool done = vma_fault_fast(t->proc, cr2, access, regs->err_code) || fault_is_stale(regs, cr2);
             kmutex_unlock(mm);
             if (done) {
                 t->proc->st_faults++;
@@ -356,32 +384,8 @@ static void exception_handler_main(InterruptRegisters *regs)
         }
     }
 
-    /* A fault the page tables allow by now: this core's TLB still had the
-       page's old, narrower entry -- another core's thread of the process
-       resolved the COW, brought the page in, or mprotect() widened it (an
-       upgrade sends no shootdown). The fault dropped that entry; the
-       access runs again. A few times in a row at one address is no stale
-       entry: the fatal path. */
-    if (regs->int_no == 14 && (regs->err_code & 0x1) &&
-        ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL)) {
-        uint64_t f = vmm_get_page_flags(vmm_get_current_pml4(), pf_cr2);
-        bool allowed = (f & PAGE_PRESENT) && !(f & PAGE_COW);
-        if ((regs->err_code & 0x2) && !(f & PAGE_WRITE)) allowed = false;
-        if ((regs->err_code & 0x4) && !(f & PAGE_USER)) allowed = false;
-        if ((regs->err_code & 0x10) && PAGE_NX && (f & PAGE_NX)) allowed = false;
-        if (regs->err_code & 0x8) allowed = false;          /* reserved bits: a real fault */
-        Thread *ft = sched_current();
-        if (allowed && ft) {
-            uint64_t pg = pf_cr2 & ~0xFFFULL, now = __builtin_ia32_rdtsc();
-            if (ft->spurious_addr == pg && now - ft->spurious_tsc < 100000000ULL) ft->spurious_n++;
-            else { ft->spurious_addr = pg; ft->spurious_n = 1; }
-            ft->spurious_tsc = now;
-            if (ft->spurious_n <= 4) {
-                __asm__ volatile("invlpg (%0)" :: "r"(pf_cr2) : "memory");
-                return;
-            }
-        }
-    }
+    if (regs->int_no == 14 && ((regs->cs & 0x03) == 3 || pf_cr2 < 0x0000800000000000ULL) &&
+        fault_is_stale(regs, pf_cr2)) return;
 
     if (uaccess_fault_fixup(regs)) return;   /* a lock-free copy: -EFAULT */
 

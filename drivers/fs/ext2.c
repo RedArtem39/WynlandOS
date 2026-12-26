@@ -326,20 +326,18 @@ static void print_hex32(uint32_t v) {
    (those really are root-owned bootstrap files). */
 /* Set while the kernel itself writes on a user's behalf (/etc/shadow for
    `ary`): those writes are root's, whoever made the call. */
-void *g_vfs_root_override;   /* the thread doing it; NULL = nobody */
+static bool as_root(const Thread *t) { return t && t->fs_as_root; }   /* (that thread only) */
 
 static uint32_t current_uid_or_root(void) {
     Thread *t = sched_current();
-    /* only that thread: a global flag gave root to anyone who ran while
-       the write blocked */
-    if (g_vfs_root_override && g_vfs_root_override == (void *)t) return 0;
+    if (as_root(t)) return 0;
     if (t && t->proc) return t->proc->uid;
     return 0;
 }
 
 static uint32_t current_gid_or_root(void) {
     Thread *t = sched_current();
-    if (g_vfs_root_override && g_vfs_root_override == (void *)t) return 0;
+    if (as_root(t)) return 0;
     if (t && t->proc) return t->proc->gid;
     return 0;
 }
@@ -351,8 +349,7 @@ uint32_t vfs_perm_for(uint32_t i_uid, uint32_t i_gid, uint32_t i_mode) {
     if (uid == 0) return 7;
     if (i_uid == uid) return (i_mode >> 6) & 7;
     Thread *t = sched_current();
-    bool root_override = g_vfs_root_override && g_vfs_root_override == (void *)t;
-    if (!root_override && t && t->proc && process_in_group(t->proc, i_gid)) return (i_mode >> 3) & 7;
+    if (!as_root(t) && t && t->proc && process_in_group(t->proc, i_gid)) return (i_mode >> 3) & 7;
     return i_mode & 7;
 }
 
@@ -397,6 +394,8 @@ typedef struct {
     uint32_t block;
     bool     valid;
     bool     dirty;      /* newer than the disk */
+    bool     writing;    /* a copy of it is on its way to the disk (g_flight): the disk has the old one yet */
+    bool     redo;       /* that write failed: dirty again */
     uint8_t *data;
 } BCacheSlot;
 static BCacheSlot g_bcache[BCACHE_SLOTS];
@@ -405,6 +404,11 @@ static volatile uint32_t g_dirty_blocks;
 static volatile bool g_sb_dirty;
 static bool g_gdt_dirty;       /* the group descriptors: rewritten once a flush, not once a block */
 static void ext2_write_gdt(void);
+
+/* Held while a flush's command is on its way, with the filesystem let go.
+   Taken inside g_fs_mutex, which is never asked for under it. */
+static KMutex g_flight = KMUTEX_INIT("disk flush");
+static uint32_t g_flight_errors;
 
 static BCacheSlot *bcache_slot(uint32_t block) {
     return &g_bcache[(block * 2654435761u) % BCACHE_SLOTS];
@@ -420,11 +424,29 @@ static bool bcache_writeout(BCacheSlot *e) {
     return ok;
 }
 
+static void bcache_landed(BCacheSlot *e) {
+    if (!e->redo) return;
+    e->redo = false;
+    if (!e->dirty) { e->dirty = true; g_dirty_blocks++; }
+}
+
+/* The slot is wanted for another block: the write under way must be over
+   first (this block, read back before that, would be the old one). */
+static void bcache_wait(BCacheSlot *e) {
+    if (!__atomic_load_n(&e->writing, __ATOMIC_ACQUIRE) && !e->redo) return;
+    kmutex_lock(&g_flight);
+    kmutex_unlock(&g_flight);
+    bcache_landed(e);
+}
+
 /* Interrupts off. Cache `buf` as `block`; dirty = it is a write. False
    only when a write could not be cached (the caller writes it through). */
 static bool bcache_put(uint32_t block, const void *buf, bool dirty) {
     BCacheSlot *e = bcache_slot(block);
-    if (e->valid && e->dirty && e->block != block && !bcache_writeout(e)) return false;
+    if (e->valid && e->block != block) {
+        bcache_wait(e);
+        if (!bcache_writeout(e)) return false;
+    }
     if (!e->data) {
         e->data = (uint8_t *)kmalloc(g_block_size);
         if (!e->data) return false;
@@ -439,7 +461,14 @@ static bool bcache_put(uint32_t block, const void *buf, bool dirty) {
     return true;
 }
 
-/* A dirty cached copy of `block`, if there is one (interrupts off). */
+/* The cached copy of `block`, if there is one (interrupts off): what the
+   disk has is that, or older. */
+static const uint8_t *bcache_copy(uint32_t block) {
+    BCacheSlot *e = bcache_slot(block);
+    return (e->valid && e->block == block && e->data) ? e->data : NULL;
+}
+
+/* The same, if the disk's is older and nobody writes it yet. */
 static const uint8_t *bcache_dirty(uint32_t block) {
     BCacheSlot *e = bcache_slot(block);
     return (e->valid && e->dirty && e->block == block && e->data) ? e->data : NULL;
@@ -478,7 +507,7 @@ static bool ext2_read_block(uint32_t block, void *buf) {
         /* a caller with interrupts on can be preempted during the disk
            read, and a writer may cache a newer, dirty version meanwhile:
            that one wins (it used to be overwritten by the stale read) */
-        const uint8_t *newer = bcache_dirty(block);
+        const uint8_t *newer = bcache_copy(block);
         if (newer) memcpy(buf, newer, g_block_size);
         else bcache_put(block, buf, false);
         g_bcache_misses++;
@@ -561,42 +590,62 @@ static bool ext2_write_sb(void) {
 }
 
 /* Write every block dirty now, and the superblock, to the disk: the flusher
-   thread's, and sync()'s. Neighbours go in one command, and the filesystem
-   is let go after every few: it was held for all 4096 blocks, one command
-   each, and nobody could so much as open a file for most of a second. (No
-   writer between a run's copy and the end of its write: an older copy would
-   land on the disk after a newer one.) False: the disk refused something. */
+   thread's, and sync()'s. Neighbours go in one command. The filesystem is
+   held to copy them, not while the disk works: it was, and after a big
+   delete everybody else's calls got through one by one between the commands
+   for seconds. A block on its way is marked `writing`; two flushes take
+   turns, so an older copy never lands after a newer one. False: the disk
+   refused something. */
 #define FLUSH_RUN 32
 bool ext2_flush(void) {
     uint8_t *tmp = (uint8_t *)kmalloc((uint64_t)FLUSH_RUN * g_block_size);
     if (!tmp) return false;
-    bool all_ok = true;
+    const uint32_t errors = __atomic_load_n(&g_flight_errors, __ATOMIC_RELAXED);
     { FS_GUARD(); if (g_gdt_dirty) { g_gdt_dirty = false; ext2_write_gdt(); } }
     for (uint32_t i = 0; i < BCACHE_SLOTS && g_dirty_blocks; ) {
-        FS_GUARD();
-        for (int cmds = 0; i < BCACHE_SLOTS && cmds < 4; i++) {
+        uint32_t first = 0, n = 0;
+        kmutex_lock(&g_fs_mutex);
+        kmutex_lock(&g_flight);
+        for (; i < BCACHE_SLOTS && !n; i++) {
             const BCacheSlot *e = &g_bcache[i];
             if (!e->valid || !e->dirty || !e->data) continue;
-            uint32_t first = e->block, n = 0;
+            first = e->block;
             for (uint32_t k = 1; k < FLUSH_RUN && first && bcache_dirty(first - 1); k++) first--;
-            for (const uint8_t *d; n < FLUSH_RUN && (d = bcache_dirty(first + n)); n++)
+            for (const uint8_t *d; n < FLUSH_RUN && (d = bcache_dirty(first + n)); n++) {
                 memcpy(tmp + (uint64_t)n * g_block_size, d, g_block_size);
-            cmds++;
-            if (!ahci_write(mbr_root_partition_lba() + first * g_sectors_per_block, n * g_sectors_per_block, tmp)) {
-                all_ok = false;
-                continue;
+                BCacheSlot *w = bcache_slot(first + n);
+                w->dirty = false;
+                w->writing = true;
             }
-            for (uint32_t k = 0; k < n; k++) bcache_slot(first + k)->dirty = false;
             g_dirty_blocks -= n;
         }
+        kmutex_unlock(&g_fs_mutex);
+        bool ok = !n || ahci_write(mbr_root_partition_lba() + first * g_sectors_per_block, n * g_sectors_per_block, tmp);
+        if (!ok) __atomic_add_fetch(&g_flight_errors, 1, __ATOMIC_RELAXED);
+        for (uint32_t k = 0; k < n; k++) {       /* (nobody else gives these slots away meanwhile) */
+            BCacheSlot *w = bcache_slot(first + k);
+            if (!ok) w->redo = true;
+            __atomic_store_n(&w->writing, false, __ATOMIC_RELEASE);
+        }
+        kmutex_unlock(&g_flight);
+        if (!ok) {
+            FS_GUARD();
+            for (uint32_t k = 0; k < n; k++) bcache_landed(bcache_slot(first + k));
+        }
     }
+    /* the superblock; and what another flush had under way has landed */
+    kmutex_lock(&g_fs_mutex);
+    kmutex_lock(&g_flight);
+    const bool sb = g_sb_dirty;
+    if (sb) { g_sb_dirty = false; memcpy(tmp, &g_sb, 1024); }
+    kmutex_unlock(&g_fs_mutex);
+    if (sb && !ahci_write(mbr_root_partition_lba() + 2, 2, tmp)) {
+        g_sb_dirty = true;
+        __atomic_add_fetch(&g_flight_errors, 1, __ATOMIC_RELAXED);
+    }
+    kmutex_unlock(&g_flight);
     kfree(tmp);
-    FS_GUARD();
-    if (g_sb_dirty) {
-        g_sb_dirty = false;
-        if (!ahci_write(mbr_root_partition_lba() + 2, 2, &g_sb)) { g_sb_dirty = true; all_ok = false; }
-    }
-    return all_ok;
+    return __atomic_load_n(&g_flight_errors, __ATOMIC_RELAXED) == errors;
 }
 
 bool ext2_has_dirty(void) { return g_dirty_blocks || g_sb_dirty || g_gdt_dirty; }
@@ -1178,8 +1227,8 @@ uint32_t ext2_read_file_data(const Ext2Inode *inode, uint64_t offset, uint32_t l
                                     run * g_sectors_per_block, g_run_buf);
                 if (ok) {
                     /* the disk may be behind the cache (write-back) */
-                    for (uint32_t r = 0; r < run && g_dirty_blocks; r++) {
-                        const uint8_t *d = bcache_dirty(phys_block + r);
+                    for (uint32_t r = 0; r < run; r++) {
+                        const uint8_t *d = bcache_copy(phys_block + r);
                         if (d) memcpy(g_run_buf + r * g_block_size, d, g_block_size);
                     }
                     memcpy(out + bytes_read, g_run_buf, run * g_block_size);
@@ -3952,10 +4001,7 @@ static void in_file(VfsFile *f, uint32_t mask) {
         name = b;
         if (!f->dir_entry_sector) {
             InWhere w;
-            bool had = g_bkl_owner == (int32_t)this_cpu()->id;
-            bkl_lock();                  /* (looking up names is still the big lock's) */
             if (in_where(f->path->s, true, &w) && w.inum == inum) f->dir_entry_sector = w.dir;
-            if (!had) bkl_drop();
         }
     }
     char nm[MAX_FILENAME];

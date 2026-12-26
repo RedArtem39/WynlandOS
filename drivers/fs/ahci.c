@@ -2,6 +2,7 @@
  * WynlandOS - AHCI SATA Driver Implementation
  */
 
+#include <wynland/kmutex.h>
 #include <wynland/smp.h>
 #include <wynland/sched.h>
 #include <wynland/sched.h>
@@ -235,8 +236,9 @@ static uint8_t *bounce(void)
 
 /* Every caller waits for its command with interrupts on -- the clock,
    sound and network keep going while the disk is slow (a write to an
-   image on a Windows drive can take seconds). One command at a time: the
-   callers hold the filesystem's mutex (drivers/fs/ext2.c g_fs_mutex).
+   image on a Windows drive can take seconds). One command at a time, by
+   g_disk: the filesystem's mutex does not see to that, its flush writes
+   without it. The innermost one: nothing else is asked for under it.
    A thread whose filesystem work touches nothing of the big kernel lock's
    (Thread.fs_unlocked) gives the big lock back for the wait: the other
    cores go on meanwhile. Any other waits in the big lock, and is not
@@ -250,7 +252,7 @@ static uint64_t g_disk_t0;
 
 /* True: a wait others run beside -- the big lock given back if it was held
    (disk_wait_end() retakes it then), or never taken */
-static bool g_disk_had;       /* (one command at a time: the filesystem's mutex) */
+static bool g_disk_had;       /* (one command at a time: g_disk) */
 bool disk_wait_begin(void)
 {
     Thread *t = sched_current();
@@ -274,8 +276,27 @@ void disk_wait_step(void)
     if (g_ahci_irq_ok) __asm__ volatile("sti; pause; cli" ::: "memory");
 }
 
+static KMutex g_disk = KMUTEX_INIT("disk");
+static bool disk_read(uint32_t lba, uint32_t count, void *buf);
+static bool disk_write(uint32_t lba, uint32_t count, const void *buf);
+
 bool ahci_read(uint32_t lba, uint32_t count, void *buf) {
     if (g_ram) return ram_io(lba, count, (uint8_t *)buf, false);
+    kmutex_lock(&g_disk);
+    bool ok = disk_read(lba, count, buf);
+    kmutex_unlock(&g_disk);
+    return ok;
+}
+
+bool ahci_write(uint32_t lba, uint32_t count, const void *buf) {
+    if (g_ram) return ram_io(lba, count, (uint8_t *)buf, true);
+    kmutex_lock(&g_disk);
+    bool ok = disk_write(lba, count, buf);
+    kmutex_unlock(&g_disk);
+    return ok;
+}
+
+static bool disk_read(uint32_t lba, uint32_t count, void *buf) {
     if (nvme_ok()) return nvme_read(lba, count, buf);
     /* Everything uses command slot 0: a second command started while one
        is in flight (a kernel thread preempted mid-command, then a syscall
@@ -402,8 +423,7 @@ bool ahci_read_hw(uint32_t lba, uint32_t count, void *buf) {
 
 static bool ahci_write_hw(uint32_t lba, uint32_t count, const void *buf);
 
-bool ahci_write(uint32_t lba, uint32_t count, const void *buf) {
-    if (g_ram) return ram_io(lba, count, (uint8_t *)buf, true);
+static bool disk_write(uint32_t lba, uint32_t count, const void *buf) {
     if (nvme_ok()) return nvme_write(lba, count, buf);
     uint64_t rflags;   /* see ahci_read(): one command at a time, contiguous DMA */
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(rflags) :: "memory");

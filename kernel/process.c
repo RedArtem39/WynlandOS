@@ -269,16 +269,14 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
     Process *caller = sched_current()->proc;
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
         if (caller->fd_table[i] && !(caller->fd_flags[i] & FD_CLOEXEC)) {
-            VfsFile *copy = (VfsFile *)kmalloc(sizeof(VfsFile));
-            /* OOM partway through inheritance: stop copying rather than
-               dereference a NULL kmalloc result -- the process still gets
-               created with whatever fds copied so far (same best-effort
-               tolerance this loop already had for running out of memory
-               entirely, just without the crash). */
+            /* a copy of the wrapper, one position for both, as fork's. OOM
+               partway through inheritance: the process still gets created
+               with whatever fds copied so far. */
+            extern VfsFile *kfile_dup_fd(Process *p, uint64_t fd, int64_t *err);
+            int64_t de;
+            VfsFile *copy = kfile_dup_fd(caller, (uint64_t)i, &de);
+            if (!copy && de == -9) continue;      /* closed meanwhile by another thread */
             if (!copy) break;
-            kfile_share_pos(caller->fd_table[i]);   /* one position for both, as fork's */
-            *copy = *caller->fd_table[i];
-            kfile_get(copy); /* sockets/memfds count their fds (kfile.h) */
             p->fd_table[i]  = copy;
             p->fd_flags[i]  = caller->fd_flags[i];
             p->fd_oflags[i] = caller->fd_oflags[i];
@@ -378,9 +376,12 @@ Process *process_spawn_env(const char *path, const char **argv, const char **env
 
 bool process_exe_busy(uint32_t inum)
 {
-    for (Process *p = g_process_list; p && inum; p = p->next)
-        if (p->exe_inum == inum && !p->exited) return true;
-    return false;
+    bool busy = false;
+    uint64_t f = tasks_lock();
+    for (Process *p = g_process_list; p && inum && !busy; p = p->next)
+        busy = p->exe_inum == inum && !p->exited;
+    tasks_unlock(f);
+    return busy;
 }
 
 /* Debugging (the thread dump, syscall 1000): processes that have exited

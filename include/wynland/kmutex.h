@@ -26,9 +26,11 @@ typedef struct KMutex {
     struct Thread *heir;     /* waited too long: the next owner is this one */
     WaitQueue wq;
     const char *name;
+    uint32_t spinners;       /* waiting awake (kernel/kmutex.c spin_for()) */
+    uint64_t woke_ns;        /* when a sleeper was last woken beside them */
 } KMutex;
 
-#define KMUTEX_INIT(n) { SPINLOCK_INIT("kmutex"), 0, 0, 0, 0, { 0 }, (n) }
+#define KMUTEX_INIT(n) { SPINLOCK_INIT("kmutex"), 0, 0, 0, 0, { 0 }, (n), 0, 0 }
 
 void kmutex_lock(KMutex *m);
 void kmutex_unlock(KMutex *m);

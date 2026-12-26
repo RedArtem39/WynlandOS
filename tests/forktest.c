@@ -1423,6 +1423,156 @@ static void test_names(void) {
     check(system(q) == 0 && stat(D, &st) == -1, "rm -r");
 }
 
+/* names and descriptors from many threads and programs at once: each finds
+   its own file behind the name and the number it was given */
+#include <sys/mount.h>
+static int g_mn_stop, g_mn_bad, g_mn_n, g_mn_forks;
+static void mn_bad(void) { __atomic_add_fetch(&g_mn_bad, 1, __ATOMIC_RELAXED); }
+static void *mn_files(void *arg) {
+    long me = (long)arg;
+    char p[64], l[64], t[64];
+    struct stat st, fs;
+    snprintf(p, sizeof p, "/tmp/ft-mn/f%ld", me);
+    snprintf(l, sizeof l, "/tmp/ft-mn/l%ld", me);
+    int fd = open(p, O_CREAT | O_RDWR, 0644);
+    if (fd < 0 || write(fd, &me, sizeof me) != sizeof me || fstat(fd, &st) != 0 || (symlink(p, l) && errno != EEXIST)) { mn_bad(); return NULL; }
+    close(fd);
+    for (unsigned i = 0; !__atomic_load_n(&g_mn_stop, __ATOMIC_RELAXED); i++) {
+        long got = -1;
+        int a = open(i & 1 ? p : l, O_RDONLY), b;
+        if (a < 0 || fstat(a, &fs) != 0 || fs.st_ino != st.st_ino) mn_bad();
+        b = i & 2 ? dup(a) : fcntl(a, F_DUPFD_CLOEXEC, 10);
+        if (close(a) != 0) mn_bad();
+        if (b < 0 || pread(b, &got, sizeof got, 0) != sizeof got || got != me) mn_bad();
+        if (close(b) != 0) mn_bad();
+        if (stat(l, &fs) != 0 || fs.st_ino != st.st_ino) mn_bad();
+        if (readlink(l, t, sizeof t) != (ssize_t)strlen(p)) mn_bad();
+        if (access(p, R_OK) != 0) mn_bad();
+        if (i % 16 == 0) {
+            snprintf(t, sizeof t, "%s-x", p);
+            if (rename(p, t) != 0 || stat(p, &fs) == 0 || rename(t, p) != 0) mn_bad();
+        }
+        __atomic_add_fetch(&g_mn_n, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+/* forks copy the table the others open and close in; one number is
+   replaced all the time (dup2) while others read through it */
+static void *mn_forks(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_mn_stop, __ATOMIC_RELAXED)) {
+        pid_t c = fork();
+        if (c == 0) _exit(0);
+        int w = 0;
+        if (c < 0 || waitpid(c, &w, 0) != c || w) mn_bad();
+        __atomic_add_fetch(&g_mn_forks, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static void *mn_dup2(void *arg) {
+    long k = (long)arg;
+    int fd = open("/etc/passwd", O_RDONLY);
+    char b[8];
+    while (!__atomic_load_n(&g_mn_stop, __ATOMIC_RELAXED)) {
+        if (k ? pread(900, b, 1, 0) != 1 : dup2(fd, 900) != 900) mn_bad();
+    }
+    close(fd);
+    return NULL;
+}
+static void *mn_mounted(void *arg) {
+    (void)arg;
+    struct stat st;
+    while (!__atomic_load_n(&g_mn_stop, __ATOMIC_RELAXED)) {
+        if (stat("/tmp/ft-mn/b/x", &st) != 0 || (st.st_size != 1 && st.st_size != 2)) mn_bad();   /* b's own, or a's over it */
+        if (stat("/tmp/ft-mn/b/../b/../f1", &st) != 0) mn_bad();
+        __atomic_add_fetch(&g_mn_n, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+static double mn_rate(int progs) {
+    int q[2];
+    if (pipe(q)) return 0;
+    for (int k = 0; k < progs; k++)
+        if (fork() == 0) {
+            char p[64];
+            struct stat st;
+            snprintf(p, sizeof p, "/tmp/ft-mn/f%d", k + 1);
+            long n = 0;
+            for (double t0 = ep_now(); ep_now() - t0 < 400; )
+                for (int i = 0; i < 100; i++, n++) { int fd = open(p, O_RDONLY); close(fd); stat(p, &st); }
+            (void)!write(q[1], &n, sizeof n);
+            _exit(0);
+        }
+    long sum = 0, n;
+    for (int k = 0; k < progs; k++) if (read(q[0], &n, sizeof n) == sizeof n) sum += n;
+    while (wait(NULL) > 0) { }
+    close(q[0]); close(q[1]);
+    return sum / 0.4;
+}
+static void mn_run(void *(*const f[])(void *), int n, int ms) {
+    pthread_t th[8];
+    g_mn_stop = g_mn_bad = g_mn_n = g_mn_forks = 0;
+    for (long k = 0; k < n; k++) pthread_create(&th[k], NULL, f[k], (void *)(k + (f[k] == mn_files)));
+    for (double end = ep_now() + ms; ep_now() < end; ) usleep(5000);      /* (a SIGCHLD cuts one short) */
+    __atomic_store_n(&g_mn_stop, 1, __ATOMIC_RELAXED);
+    for (int k = 0; k < n; k++) pthread_join(th[k], NULL);
+}
+static void mn_rates(void) {
+    mkdir("/tmp/ft-mn", 0755);
+    for (int k = 1; k <= 4; k++) { char p[64]; snprintf(p, sizeof p, "/tmp/ft-mn/f%d", k); fn_put(p, "x"); }
+    double one = mn_rate(1), four = mn_rate(4);
+    fprintf(stderr, "[forktest] open+close+stat: %.0f a second by one program, %.0f by four together\n", one, four);
+}
+static void test_names_at_once(void) {
+    mkdir("/tmp/ft-mn", 0755);
+    {
+        void *(*const f[])(void *) = { mn_files, mn_files, mn_files, mn_files, mn_forks };
+        mn_run(f, 5, 2500);
+        fprintf(stderr, "[forktest] names at once: %d rounds, %d forks, %d wrong\n", g_mn_n, g_mn_forks, g_mn_bad);
+        check(g_mn_n > 100 && !g_mn_bad, "threads open, dup, rename and close files at once, a fork meanwhile");
+    }
+    {
+        int fd = open("/etc/passwd", O_RDONLY);
+        dup2(fd, 900);
+        void *(*const f[])(void *) = { mn_dup2, mn_dup2, mn_dup2, mn_dup2 };
+        mn_run(f, 4, 700);
+        check(!g_mn_bad, "a descriptor replaced by dup2() is never seen empty");
+        close(900); close(fd);
+    }
+    {
+        int e = open("/etc/passwd", O_RDONLY), ep = epoll_create1(0);
+        struct epoll_event ev = { .events = EPOLLIN };
+        check(epoll_ctl(ep, EPOLL_CTL_ADD, e, &ev) == -1 && errno == EPERM, "epoll_ctl: a file on the disk is refused (EPERM)");
+        close(e); close(ep);
+    }
+    if (geteuid() == 0) {
+        fn_put("/tmp/ft-mn/f1", "f");
+        mkdir("/tmp/ft-mn/a", 0755); mkdir("/tmp/ft-mn/b", 0755);
+        fn_put("/tmp/ft-mn/a/x", "1"); fn_put("/tmp/ft-mn/b/x", "22");
+        pid_t c = fork();
+        if (c == 0) {
+            if (unshare(CLONE_NEWNS) != 0) _exit(2);
+            pthread_t th[3];
+            g_mn_stop = g_mn_bad = g_mn_n = 0;
+            for (int k = 0; k < 3; k++) pthread_create(&th[k], NULL, mn_mounted, NULL);
+            int r = 0, n = 0;
+            for (double t0 = ep_now(); ep_now() - t0 < 1500 && !r; n++) {
+                if (mount("/tmp/ft-mn/a", "/tmp/ft-mn/b", NULL, MS_BIND, NULL) != 0) r = 3;
+                else if (umount2("/tmp/ft-mn/b", MNT_DETACH) != 0) r = 4;
+            }
+            __atomic_store_n(&g_mn_stop, 1, __ATOMIC_RELAXED);
+            for (int k = 0; k < 3; k++) pthread_join(th[k], NULL);
+            fprintf(stderr, "[forktest] mounts: %d on and off, %d looks, %d wrong\n", n, g_mn_n, g_mn_bad);
+            _exit(r ? r : g_mn_bad ? 5 : g_mn_n < 100 ? 6 : 0);
+        }
+        int w = 0;
+        waitpid(c, &w, 0);
+        check(WIFEXITED(w) && WEXITSTATUS(w) == 0, "names looked up while a mount comes and goes");
+    }
+    mn_rates();
+    (void)!system("rm -rf /tmp/ft-mn");
+}
+
 /* A short symlink's target lies where a file has its block numbers: removing
    the link freed the blocks its text spelled, whoever's they were */
 static void test_symlink_blocks(void) {
@@ -1776,7 +1926,17 @@ int main(int argc, char **argv)
         printf("%d %lu %lu %s\n", argc, bytes, vars, argv[argc - 1]);
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--rates") == 0) { mn_rates(); mn_rates(); return 0; }
+    if (argc > 1 && strcmp(argv[1], "--names") == 0) {
+        size_t mb = argc > 2 ? (size_t)atoi(argv[2]) << 20 : 0;       /* a program of some size: its forks take a while */
+        if (mb) memset(malloc(mb), 1, mb);
+        test_names_at_once(); return g_fail; }
     if (argc > 1 && strcmp(argv[1], "--exe-again") == 0) { printf("again\n"); return 0; }
+    {   /* first of all: started by init, 0-2 are the console nobody opened yet (python would not start) */
+        int d = fcntl(0, F_DUPFD_CLOEXEC, 3);
+        check(d >= 3 && fcntl(1, F_GETFL) >= 0, "fcntl() duplicates the console's descriptor");
+        if (d >= 0) close(d);
+    }
     {   /* Linux thread ids: the main thread's is the pid (WebKit finds its
            main thread that way), another thread's is neither */
         pid_t other = 0;
@@ -2733,9 +2893,12 @@ int main(int argc, char **argv)
             run_capture("/usr/bin/rc-service", "testuser", "restart", out, sizeof(out));
             fprintf(stderr, "[forktest] rc-service testuser restart: %.80s\n", out);
             bool denied = strstr(out, "permission denied") != NULL;
-            run_capture("/usr/bin/rc-service", "forktest", "start", out, sizeof(out));
-            fprintf(stderr, "[forktest] rc-service forktest start: %.80s\n", out);
-            bool own = strstr(out, "ok:") != NULL || getppid() != 1;   /* (its own only as a service: test-wyn runs it by hand) */
+            bool own = true;
+            if (getppid() == 1) {          /* (its own only as a service: by hand that would be a second one beside this) */
+                run_capture("/usr/bin/rc-service", "forktest", "start", out, sizeof(out));
+                fprintf(stderr, "[forktest] rc-service forktest start: %.80s\n", out);
+                own = strstr(out, "ok:") != NULL;
+            }
             usleep(500000);
             check(bad_name && access("/tmp/rcx-ran", F_OK) != 0, "wynrc refuses a service outside its directory");
             check(denied && own, "wynrc: root's services refused, its own allowed");
@@ -3079,6 +3242,7 @@ int main(int argc, char **argv)
     test_rt_epoll();
     test_paths();
     test_names();
+    test_names_at_once();
     test_symlink_blocks();
     test_signals();
     test_fork_speed();

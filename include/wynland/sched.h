@@ -153,6 +153,7 @@ typedef struct Thread {
        its own (data through a kernel buffer): a disk command gives the big
        lock back while it waits (drivers/fs/ahci.c) */
     bool     fs_unlocked;
+    bool     fs_as_root;             /* the kernel's own file work on its behalf: root's (kernel/sandbox.c kernel_fs()) */
     /* the open files its system call works on (kernel/syscall.c fd_hold()):
        their numbers, and the wrappers those meant when the call began */
     uint64_t        mem_wait_ms;    /* since when it waits for RAM (kernel/vma.c, mem_wait()) */

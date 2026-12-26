@@ -8,6 +8,7 @@
 #include <wynland/sandbox.h>
 #include <wynland/types.h>
 #include <wynland/heap.h>
+#include <wynland/kmutex.h>
 #include <wynland/process.h>
 #include <wynland/sched.h>
 #include <wynland/smp.h>
@@ -755,7 +756,14 @@ int64_t sandbox_unshare(uint64_t flags) {
         mn = mntns_copy(mntns_of(p), un ? un : p->userns);
         if (!mn) { if (un) kfree(un); if (pn) kfree(pn); return -ENOMEM; }
     }
-    if (mn) { mntns_unref(p->mntns); p->mntns = mn; }
+    if (mn) {                    /* (another thread may be looking a name up) */
+        extern KMutex g_fs_mutex;
+        kmutex_lock(&g_fs_mutex);
+        MntNs *was = p->mntns;
+        p->mntns = mn;
+        mntns_unref(was);
+        kmutex_unlock(&g_fs_mutex);
+    }
     if (un) {                    /* the new user namespace's creator has every capability in it */
         p->userns = un;
         p->caps_set = true;
@@ -975,11 +983,16 @@ static int g_nreap;
 static uint32_t g_tmp_seq;
 static bool g_tmp_cleaned;
 
-extern void *g_vfs_root_override;
+/* The mounts are what path lookups walk, and those hold the filesystem's
+   mutex, not the big lock: under it they change too (it nests). */
+extern KMutex g_fs_mutex;
+static inline int mnt_step_begin(void) { kmutex_lock(&g_fs_mutex); return 0; }
+static inline void mnt_step_end(int *x) { (void)x; kmutex_unlock(&g_fs_mutex); }
+#define MNT_STEP() int _mnt_step __attribute__((cleanup(mnt_step_end), unused)) = mnt_step_begin()
 
 /* as root, at the real root (whoever asks, wherever its root is) */
 static void kernel_fs(bool on) {
-    g_vfs_root_override = on ? (void *)sched_current() : NULL;
+    sched_current()->fs_as_root = on;
     sandbox_real_root(on);
 }
 
@@ -1089,9 +1102,11 @@ void sandbox_mnt_reap(void) {
     }
     while (g_nreap > 0) {
         char p[40];
+        kmutex_lock(&g_fs_mutex);
         int i = --g_nreap, k = 0;
         while (g_reap[i][k]) { p[k] = g_reap[i][k]; k++; }
         p[k] = 0;
+        kmutex_unlock(&g_fs_mutex);
         kernel_fs(true);
         rm_rf(p, 0);
         kernel_fs(false);
@@ -1111,7 +1126,8 @@ static void mnt_free_list(Mount *m) {
 }
 
 static void mntns_unref(MntNs *ns) {
-    if (!ns || ns == &g_init_mnt || --ns->refs) return;
+    if (!ns || ns == &g_init_mnt || __atomic_sub_fetch(&ns->refs, 1, __ATOMIC_ACQ_REL)) return;
+    MNT_STEP();
     mnt_free_list(ns->mounts);
     kfree(ns);
 }
@@ -1120,6 +1136,7 @@ static void mntns_unref(MntNs *ns) {
    capabilities; inherited into a less privileged namespace, they are
    locked (cannot be unmounted, nor made writable) */
 static MntNs *mntns_copy(MntNs *from, UserNs *owner) {
+    MNT_STEP();
     MntNs *ns = (MntNs *)kmalloc(sizeof(MntNs));
     if (!ns) return NULL;
     memset(ns, 0, sizeof(*ns));
@@ -1222,6 +1239,7 @@ static int64_t add_mount(uint32_t mp, uint32_t mp_parent, uint32_t root, const v
 }
 
 int64_t sandbox_mount(const char *src, const char *tgt, const char *type, uint64_t flags) {
+    MNT_STEP();
     Process *p = cur();
     if (!may_mount(p)) return -EPERM;
     uint32_t tino, tpar;
@@ -1290,6 +1308,7 @@ int64_t sandbox_mount(const char *src, const char *tgt, const char *type, uint64
 #define MNT_DETACH 2
 
 int64_t sandbox_umount(const char *tgt, int flags) {
+    MNT_STEP();
     (void)flags;
     Process *p = cur();
     if (!may_mount(p)) return -EPERM;
@@ -1346,6 +1365,7 @@ static uint32_t put_n(char *o, uint32_t n, uint32_t cap, uint32_t v) {
 }
 
 uint32_t sandbox_mountinfo(char *out, uint32_t cap, bool mountinfo) {
+    MNT_STEP();
     Process *p = cur();
     MntNs *ns = mntns_of(p);
     uint32_t root = sandbox_lookup_root();
@@ -1381,12 +1401,8 @@ uint32_t sandbox_mountinfo(char *out, uint32_t cap, bool mountinfo) {
         PATH_BUF(what);
         what[0] = '/'; what[1] = 0;
         if (!m->tmp) {
-            sandbox_real_root(true);
-            Process *self = p;
-            MntNs *keep = self->mntns;
-            self->mntns = NULL;                  /* the plain filesystem, no mounts */
+            sandbox_real_root(true);             /* the plain filesystem, none of its mounts */
             if (!vfs_dir_path(m->root, what, MAX_PATH)) { what[0] = '/'; what[1] = 0; }
-            self->mntns = keep;
             sandbox_real_root(false);
         }
         const char *opts = m->ro ? "ro,relatime" : "rw,relatime";
@@ -1425,6 +1441,7 @@ uint32_t sandbox_mountinfo(char *out, uint32_t cap, bool mountinfo) {
 }
 
 int64_t sandbox_pivot_root(const char *new_root, const char *put_old) {
+    MNT_STEP();
     Process *p = cur();
     if (!may_mount(p) || !p->mntns) return -EPERM;           /* only in a namespace of its own */
     uint32_t nino, oino, opar;
@@ -1469,7 +1486,7 @@ void sandbox_fork(Process *child, Process *parent) {
     child->userns = parent->userns;
     child->netns = parent->netns;
     child->mntns = parent->mntns;
-    if (child->mntns) child->mntns->refs++;
+    if (child->mntns) __atomic_add_fetch(&child->mntns->refs, 1, __ATOMIC_RELAXED);
     child->nondumpable = parent->nondumpable;
     /* the pid namespace: the parent's for children (unshare), or a new one
        (clone(CLONE_NEWPID)) */
