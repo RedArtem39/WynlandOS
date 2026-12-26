@@ -162,16 +162,17 @@ main { padding-bottom: 24px; }
 @media (hover: hover) { .card:hover .badge .ms { transform: scale(1.12); } }
 
 /* time without the big kernel lock: one connected group, the numbers beside the sleeping manul */
-.bkl { display: grid; grid-template-columns: minmax(0, 1fr) 200px 200px; gap: 4px; }
+.bkl { display: grid; grid-template-columns: minmax(0, 1fr) 180px 180px; gap: 4px; }
 .bkl > * { border-radius: var(--r-sm); }
-.bkl-main { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 28px; background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.bkl-main { grid-row: span 2; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 28px; background: var(--md-primary-container); color: var(--md-on-primary-container); }
 .bkl > :first-child { border-radius: var(--r-xl) var(--r-sm) var(--r-sm) var(--r-xl); }
-.bkl > :last-child { border-radius: var(--r-sm) var(--r-xl) var(--r-xl) var(--r-sm); }
+.bkl > :nth-child(3) { border-radius: var(--r-sm) var(--r-xl) var(--r-sm) var(--r-sm); }
+.bkl > :last-child { border-radius: var(--r-sm) var(--r-sm) var(--r-xl) var(--r-sm); }
 .bkl p { margin: 0; }
 .bkl time { font-weight: 650; }
-.bkl-num { display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 28px 12px; background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
-.bkl-num b { font-size: 80px; line-height: 1; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
-.bkl-num > span { margin-top: 8px; font-size: 18px; font-weight: 600; }
+.bkl-num { display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px 12px; background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+.bkl-num b { font-size: 64px; line-height: 1; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.bkl-num > span { margin-top: 6px; font-size: 16px; font-weight: 600; }
 .sleeper { flex: none; width: 256px; }
 .sleeper img { --px: 4px; width: calc(var(--px) * 64); height: calc(var(--px) * 64); max-width: none; margin: 0 auto; image-rendering: pixelated; }
 
@@ -294,11 +295,10 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .cards > :last-child, .links > :last-child { --bl: var(--out); --br: var(--out); }
   .spec { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .bkl { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .bkl-main { grid-column: 1 / -1; flex-direction: column; align-items: flex-start; }
+  .bkl-main { grid-row: auto; grid-column: 1 / -1; flex-direction: column; align-items: flex-start; }
   .bkl > :first-child { border-radius: var(--r-xl) var(--r-xl) var(--r-sm) var(--r-sm); }
-  .bkl > :nth-child(2) { border-radius: var(--r-sm) var(--r-sm) var(--r-sm) var(--r-xl); }
-  .bkl > :last-child { border-radius: var(--r-sm) var(--r-sm) var(--r-xl) var(--r-sm); }
-  .bkl-num b { font-size: 64px; }
+  .bkl > :nth-child(3) { border-radius: var(--r-sm); }
+  .bkl > :nth-child(4) { border-radius: var(--r-sm) var(--r-sm) var(--r-sm) var(--r-xl); }
   .sleeper { align-self: center; width: 192px; }
   .sleeper img { --px: 3px; }
   .pagehero .mark { display: none; }
