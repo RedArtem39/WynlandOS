@@ -329,11 +329,10 @@ irq_common_stub:
     ; SSE). CS sits after 15 saved GPRs + vector + error code + RIP.
     ; From user mode also this core's data (GS).
     test qword [rsp + 144], 3
-    jz .irq_handler_nosave
+    jz .irq_from_kernel
     swapgs
     mov rbx, [gs:CPU_FX_USER]
     FPU_SAVE rbx
-.irq_handler_nosave:
 
     ; First argument to System V ABI is RDI (pointer to registers on stack)
     mov rdi, rsp
@@ -373,6 +372,26 @@ irq_common_stub:
     ; Return from interrupt
     iretq
 
+; Interrupted KERNEL code: it uses SSE too, and what runs here would leave
+; its own values in the registers. Rare (the kernel runs with interrupts off
+; but for idle, short openings and loaded drivers' long work), and the
+; interrupted code goes on right after (kernel code is not preempted): the
+; state waits on this stack.
+.irq_from_kernel:
+    mov rbx, rsp
+    sub rsp, 1024                ; FPU_AREA_MAX
+    and rsp, -64
+    lea rdi, [rsp + 512]         ; XSAVE's header: zero but for what it writes
+    xor eax, eax
+    mov ecx, 8
+    rep stosq
+    FPU_SAVE rsp
+    mov rdi, rbx
+    call irq_handler
+    FPU_RESTORE rsp
+    mov rsp, rbx
+    jmp .irq_handler_norestore
+
 %macro IRQ_STUB 2
 global irq%1
 irq%1:
@@ -405,6 +424,7 @@ IRQ_STUB lapic_timer, 0x40
 IRQ_STUB ipi_wake,    0x41
 IRQ_STUB ipi_tlb,     0x42
 IRQ_STUB gpu,         0x50   ; the Intel GPU's MSI
+IRQ_STUB module, 0x51
 
 ; The APIC's spurious vector: no handler, no EOI.
 global irq_spurious

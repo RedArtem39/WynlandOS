@@ -17,7 +17,11 @@
     },
     "modules": [
         "title", "separator",
-        "os", "host", "kernel", "uptime", "packages", "shell", "display", "wm",
+        "os", "host",
+        // our kernel by its own name: uname says "Linux 6.8.0" for the programs
+        // that look at it, the version here is os-release's VERSION_ID
+        { "type": "os", "key": "Kernel", "format": "Canopy {version-id}" },
+        "uptime", "packages", "shell", "display", "wm",
         "terminal", "cpu", "gpu", "memory", "disk", "localip", "locale",
         "break", "colors"
     ]

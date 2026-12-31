@@ -33,7 +33,7 @@ extern void *memset(void *d, int c, size_t n);
 #define MODULE_BASE  0xFFFFFFFFA0000000ULL            /* the kernel image ends far below */
 #define MODULE_LIMIT 0xFFFFFFFFC0000000ULL
 #define MAX_MODULES  32
-#define MAX_IMAGE    (16u << 20)
+#define MAX_IMAGE    (64u << 20)                      /* (nvidia.ko: 20 MB) */
 
 /* the kernel's symbols (tools/ksyms.py -> build/ksyms.c, linked last) */
 typedef struct { uint64_t addr; const char *name; } KSym;

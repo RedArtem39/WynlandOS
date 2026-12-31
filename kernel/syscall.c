@@ -3,6 +3,7 @@
 #include "sysargs32.h"
 #include <wynland/sched.h>
 #include <wynland/vfs.h>
+#include <wynland/moddev.h>
 #include <wynland/random.h>
 #include <wynland/hda.h>
 #include <wynland/vmm.h>
@@ -1129,6 +1130,10 @@ static void fill_stat_from_fd(struct linux_stat *st, VfsFile *file) {
     } else if (file->node.first_cluster == 0xFFFFFFF0) {
         st->st_mode = S_IFCHR | 0666;
         st->st_rdev = ((uint64_t)29 << 8) | 0; /* major 29, minor 0 */
+    } else if (fc == DEV_MODULE) {
+        st->st_mode = S_IFCHR | 0666;
+        st->st_size = 0; st->st_blocks = 0;
+        st->st_rdev = moddev_rdev(file->current_cluster);
     } else if (file->node.first_cluster == DRM_DEV_RENDER) {
         st->st_mode = S_IFCHR | 0666;
         st->st_rdev = ((uint64_t)226 << 8) | 128;
@@ -1672,6 +1677,8 @@ static bool proc_info_text(const char *path, PText *t) {
         pt_s(t, "0.00 0.00 0.00 1/1 1\n");
         return true;
     }
+    int n = path_is_under(path, "/proc/") ? moddev_read_text(path, t->b, t->cap) : -1;     /* a loaded module's */
+    if (n >= 0) { t->n = (uint32_t)n < t->cap ? (uint32_t)n : t->cap - 1; return true; }
     return false;
 }
 
@@ -2231,6 +2238,13 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 }
                 continue;
             }
+            if (kind == DEV_MODULE) {
+                WaitQueue *wq = NULL;
+                uint32_t rev = moddev_poll(file->current_cluster, &wq) & ((fds ? (uint32_t)(uint16_t)fds[i].events : 1u) | UPOLLERR | UPOLLHUP);
+                if (rev) { if (fds) fds[i].revents |= (short)rev; ready++; }
+                else single_wq = wq;
+                continue;
+            }
             if (IS_DRM_DEV(kind)) {
                 /* readable = a page-flip event is waiting */
                 if (drm_poll_ready(file->current_cluster)) {
@@ -2472,6 +2486,7 @@ void kfile_get(VfsFile *f) {
     else if (fc == DRM_PRIME_FD) drm_prime_get(f->current_cluster);
     else if (fc == DRM_SYNC_FD) { extern void i915_syncfile_get(uint32_t i); i915_syncfile_get(f->current_cluster); }
     else if (IS_DRM_DEV(fc)) drm_client_ref(f->current_cluster);
+    else if (fc == DEV_MODULE) moddev_get(f->current_cluster);
     else if ((fc == 0xFFFFFFFA || fc == 0xFFFFFFFB) && f->current_cluster < MAX_PIPES &&
              g_pipes[f->current_cluster]) {
         uint64_t pf = spin_lock_irqsave(&g_pipe_lock);
@@ -2834,6 +2849,9 @@ void kfile_close(VfsFile *f) {
         kfree(f);
     } else if (fc == EPOLL_FD) {
         epoll_unref(f->current_cluster);
+        kfree(f);
+    } else if (fc == DEV_MODULE) {
+        moddev_put(f->current_cluster, !(f->flags & VFS_F_TEARDOWN));
         kfree(f);
     } else if (fc == DRM_PRIME_FD) {
         drm_prime_put(f->current_cluster);
@@ -3311,6 +3329,12 @@ static VfsFile *gpu_held(uint64_t fd) {
 static bool gpu_ioctl(uint64_t fd, uint64_t request, uint64_t argp, int64_t *out) {
     extern int64_t i915_syncfile_ioctl(uint32_t i, uint64_t request, uint64_t argp);
     extern int64_t i915_dmabuf_ioctl(uint32_t idx, uint64_t request, uint64_t argp);
+    Thread *mt = sched_current();
+    VfsFile *mf = mt->held_n && mt->held_no[0] == fd ? mt->held_file[0] : NULL;
+    if (mf && mf->node.first_cluster == DEV_MODULE && ((request >> 8) & 0xFF) != 'T') {
+        *out = moddev_ioctl(mf->current_cluster, (uint32_t)request, argp);
+        return true;
+    }
     VfsFile *f = gpu_held(fd);
     if (!f || ((request >> 8) & 0xFF) == 'T') return false;      /* FIONBIO, FIOCLEX and the like: any file's */
     const uint32_t fc = f->node.first_cluster;
@@ -4125,7 +4149,7 @@ void process_teardown(Process *proc) {
         spin_unlock_irqrestore(&g_fdtab_lock, fl);
         if (!f) continue;
         /* (its own wrapper: every process has one of its own per fd) */
-        if (IS_DRM_DEV(f->node.first_cluster)) __atomic_or_fetch(&f->flags, VFS_F_TEARDOWN, __ATOMIC_RELAXED);
+        if (IS_DRM_DEV(f->node.first_cluster) || f->node.first_cluster == DEV_MODULE) __atomic_or_fetch(&f->flags, VFS_F_TEARDOWN, __ATOMIC_RELAXED);
         kfile_close(f);
     }
     process_files_free(proc);
@@ -4315,6 +4339,11 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     if (num == 9 && h2) {
         gate->mmap_phys = gpu_pin(h2, a2, regs->r9);                   /* (before the memory: the driver's mutex) */
     }
+    uint64_t *was_pte = gate->mmap_pte;
+    const uint64_t npte = num == 9 ? a2 / PAGE_SIZE + (a2 % PAGE_SIZE != 0) : 0;
+    gate->mmap_pte = NULL;
+    if (num == 9 && h2 && h2->node.first_cluster == DEV_MODULE)
+        gate->mmap_pte = moddev_mmap(h2->current_cluster, regs->r9, npte, (uint32_t)a3, &gate->mmap_err);
     if (mem) kmutex_lock(mem);
     const bool named = takes_path(num);
     if (named) gate->lookup_err = 0;
@@ -4325,6 +4354,8 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         for (uint64_t i = 0; i < a2; i += PAGE_SIZE) pmm_free_page((void *)(uintptr_t)(gate->mmap_phys + i));
         gate->mmap_phys = 0;
     }
+    if (gate->mmap_pte) moddev_unpin(gate->mmap_pte, npte);           /* refused */
+    gate->mmap_pte = was_pte;
     gate->held_n = was_n;
     for (int i = 0; i < 2; i++) { gate->held_no[i] = was_no[i]; gate->held_file[i] = was_file[i]; }
     fd_release(h1);
@@ -4860,6 +4891,28 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                         vmm_map_page(pml4, virt_addr + i * PAGE_SIZE, bo_phys + i * PAGE_SIZE, pflags);
                     }
                     sched_current()->mmap_phys = 0;      /* the references are the mapping's */
+                    return virt_addr;
+                }
+
+                /* a module's device (kernel/moddev.c): the entries it gave */
+                if (fd >= 0 && fd < MAX_OPEN_FILES && fd_file(fd_table, a5) != NULL &&
+                    fd_file(fd_table, a5)->node.first_cluster == DEV_MODULE) {
+                    uint64_t *pte = sched_current()->mmap_pte;
+                    if (!pte) return (uint64_t)sched_current()->mmap_err;
+                    uint64_t virt_addr = addr & ~(uint64_t)(PAGE_SIZE - 1);
+                    if (!(flags & 0x10) || virt_addr == 0) {
+                        virt_addr = mmap_bump(MMAP_SLOT_DRM, size_aligned);
+                        if (!virt_addr) return (uint64_t)-12;
+                    }
+                    PageTable *pml4 = vmm_get_current_pml4();
+                    for (uint64_t i = 0; i < pages; i++) {
+                        user_unmap_page(pml4, virt_addr + i * PAGE_SIZE);
+                        vmm_map_page(pml4, virt_addr + i * PAGE_SIZE, pte[i] & PAGE_ADDR_MASK,
+                                     (pte[i] & (PAGE_WRITE | PAGE_PAT | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH | PAGE_SHARED_REF)) |
+                                     PAGE_USER | PAGE_NX | PAGE_SHARED_MAP);
+                    }
+                    kfree(pte);                          /* the references are the mapping's */
+                    sched_current()->mmap_pte = NULL;
                     return virt_addr;
                 }
 

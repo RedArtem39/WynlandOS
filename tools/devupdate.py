@@ -27,6 +27,8 @@ def files():
     for n in sorted(os.listdir(os.path.join(ROOT, 'apps/zerp2/qml'))):
         if n.endswith('.qml'):
             yield 'apps/zerp2/qml/' + n, '/usr/share/zerp2/qml/' + n, 0o644
+    yield 'rootfs/etc/os-release', '/etc/os-release', 0o644
+    yield 'rootfs/etc/xdg/fastfetch/config.jsonc', '/etc/xdg/fastfetch/config.jsonc', 0o644
     # the shell's code (its pictures and fonts came with the image)
     yield os.path.join(SHELL, 'shell.qml'), '/usr/share/xvlet/shell.qml', 0o644
     for top in ('components', 'glass', 'lib', 'modules', 'services'):

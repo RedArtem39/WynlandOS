@@ -724,6 +724,13 @@ $(BUILD)/devhost/%.ko: modules/%.c
 	@rm -f $@.o
 .PHONY: modules
 
+# make nvidia: NVIDIA's open driver as a module, and its test with the module
+# inside (tools/nvidia.sh fetches NVIDIA's part; not in the ordinary build)
+nvidia:
+	@bash tools/nvidia.sh
+	@gcc -O2 -static -pthread -Wall -DKO='"$(BUILD)/devhost/nvidia.ko"' tests/nvtest.c -o $(BUILD)/devhost/nvtest
+.PHONY: nvidia
+
 devkernel: kernel
 	@mkdir -p $(BUILD)/devhost
 	@python3 tools/kslot.py $(KERNEL_ELF) $(BUILD)/devhost/kernel.elf $(BUILD)/devhost/kernel.hdr

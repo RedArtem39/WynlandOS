@@ -355,8 +355,18 @@ static inline void preempt(const InterruptRegisters *regs)
     else this_cpu()->resched = true;         /* (on its way out: sched_resched()) */
 }
 
+/* a loaded module's device (modules/nvidia): its MSIs, one handler */
+static void (*g_module_irq)(void);
+void irq_module_handler(void (*fn)(void)) { __atomic_store_n(&g_module_irq, fn, __ATOMIC_RELEASE); }
+
 static void lapic_irq(InterruptRegisters *regs)
 {
+    if (regs->int_no == VEC_MODULE) {
+        void (*fn)(void) = __atomic_load_n(&g_module_irq, __ATOMIC_ACQUIRE);
+        if (fn) fn();
+        lapic_eoi();
+        return;
+    }
     if (regs->int_no == VEC_GPU) {
         /* the GPU: wakes whoever waits for a request */
         extern void i915_irq(void);

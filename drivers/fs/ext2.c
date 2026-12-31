@@ -36,6 +36,7 @@
 #include <wynland/virtio_gpu.h>
 #include <wynland/virtgpu_drm.h>
 #include <wynland/vfs.h>
+#include <wynland/moddev.h>
 #include <wynland/inotify.h>
 #include <wynland/ahci.h>
 #include <wynland/nvme.h>
@@ -2690,7 +2691,7 @@ static uint32_t sysfs_drm_attr(uint32_t kind, char *o, uint32_t cap)
 
 #define IS_USER(p) ((uint64_t)(uintptr_t)(p) < 0x0000800000000000ULL)
 int vfs_read(VfsFile *file, void *buf, uint32_t size) {
-    if (!file || !buf) return -1;
+    if (!file || !buf || file->node.first_cluster == DEV_MODULE) return -1;
     if (IS_DRM_DEV(file->node.first_cluster)) return -1; /* ioctl/mmap only */
     if (file->node.first_cluster == DEV_DSP) return -1;  /* playback only */
     if (file->node.first_cluster == DEV_WIFI) {          /* one event per read, 0 when there is none */
@@ -2880,7 +2881,7 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
         extern int iwx_dev_write(const void *buf, uint32_t len);
         return iwx_dev_write(buf, size);
     }
-    if (IS_DRM_DEV(file->node.first_cluster)) return -1; /* ioctl/mmap only */
+    if (IS_DRM_DEV(file->node.first_cluster) || file->node.first_cluster == DEV_MODULE) return -1; /* ioctl/mmap only */
     if (file->node.first_cluster == DEV_ZERO) return (int)size;
     if (file->node.first_cluster == DEV_BACKLIGHT) {      /* a number: the new level */
         extern void i915_backlight_set(uint32_t v);
@@ -3420,10 +3421,23 @@ static bool supply_hidden(const char *path) {
     return true;
 }
 
+/* a loaded module's device file (kernel/moddev.c): not on the disk */
+static bool module_dev_stat(const char *path, VfsStat *out) {
+    uint32_t rdev;
+    if (!moddev_path(path, &rdev)) return false;
+    memset(out, 0, sizeof *out);
+    out->mode = 0666;
+    out->nlink = 1;
+    out->is_chr = true;
+    out->rdev = rdev;
+    out->first_cluster = 0x70000000u + rdev;
+    return true;
+}
+
 bool vfs_stat(const char *path, VfsStat *out) {
     FS_SHARED();
     if (!out) return false;
-    if (proc_pid_stat(path, out, false)) return true;
+    if (proc_pid_stat(path, out, false) || module_dev_stat(path, out)) return true;
     if (backlight_hidden(path) || supply_hidden(path)) return false;
     uint32_t inum;
     Ext2Inode inode;
@@ -3435,7 +3449,7 @@ bool vfs_stat(const char *path, VfsStat *out) {
 bool vfs_lstat(const char *path, VfsStat *out) {
     FS_SHARED();
     if (!out) return false;
-    if (proc_pid_stat(path, out, true)) return true;
+    if (proc_pid_stat(path, out, true) || module_dev_stat(path, out)) return true;
     if (backlight_hidden(path) || supply_hidden(path)) return false;
     uint32_t inum;
     Ext2Inode inode;
@@ -3944,6 +3958,7 @@ static void in_file(VfsFile *f, uint32_t mask) {
 VfsFile *vfs_open_flags(const char *path, uint32_t flags) {
     if (str_compare(path, "/dev/dri/renderD128") == 0 || str_compare(path, "/dev/dri/card0") == 0)
         return open_drm(path, flags);
+    if (moddev_path(path, NULL)) { int64_t e; return moddev_open(path, flags, &e); }    /* a loaded module's */
     FS_OPEN(flags);
     VfsFile *f = vfs_open_flags_raw(path, flags);
     if (f && inotify_active() && f->node.first_cluster && f->node.first_cluster < 0xFFFFFF00u) {
