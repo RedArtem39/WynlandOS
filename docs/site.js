@@ -215,6 +215,73 @@
     fit(); addEventListener('resize', fit);
   });
 
+  /* ================= New Year =================
+     From 15 December to 14 January by the visitor's clock; ?ny=1 and ?ny=0 show it on or off. Nothing of it is in the
+     pages themselves, so out of season the site is as it was. */
+  (function () {
+    var now = new Date(), m = now.getMonth(), day = now.getDate(), ask = /[?&]ny=([01])/.exec(location.search);
+    if (ask ? ask[1] === '0' : !(m === 11 && day >= 15 || m === 0 && day <= 14)) return;
+    root.classList.add('ny');
+    var year = now.getFullYear() + (m > 5 ? 1 : 0);
+
+    /* the manul puts on a hat */
+    [['.mascot', 'mascot-ny'], ['.sleeper', 'manul-sleep-ny']].forEach(function (p) {
+      var box = document.querySelector(p[0]); if (!box) return;
+      box.querySelector('source').srcset = p[1] + '.png?v=17'; box.querySelector('img').src = p[1] + '.gif?v=17';
+    });
+
+    /* greeting beside the first chip */
+    var chip = document.querySelector('.hero .chip');
+    if (chip) {
+      var hi = document.createElement('span'); hi.className = 'chip rise ny-chip';
+      hi.innerHTML = '<span class="ms" aria-hidden="true">celebration</span><span data-l="ru">С Новым ' + year + ' годом!</span><span data-l="en">Happy New Year ' + year + '!</span>';
+      chip.after(hi);
+    }
+
+    /* a string of lights along the top of the hero; the bulbs are Material shapes */
+    function bulb(name, x, y, size, c, k) {
+      var r = SHAPES[name], d = '';
+      for (var j = 0; j < N; j += 4) d += (j ? 'L' : 'M') + (x + r[j] * size * Math.cos(j / N * TAU)).toFixed(1) + ' ' + (y + r[j] * size * Math.sin(j / N * TAU)).toFixed(1);
+      return '<path class="ny-bulb" style="--k:' + k + '" fill="' + c + '" d="' + d + 'Z"/>';
+    }
+    var COL = ['#ffd75e', '#ff8a80', '#8ff0a4', '#ffffff'], KIND = ['cookie9', 'sunny', 'circle', 'clover4', 'pentagon'];
+    document.querySelectorAll('.hero, .pagehero').forEach(function (h) {
+      var wire = '', lights = '', k = 0, L = 150;
+      for (var s = 0; s < 9; s++) { /* 9 x 150 covers the widest hero */
+        wire += 'M' + s * L + ' -2Q' + (s * L + L / 2) + ' 42 ' + (s + 1) * L + ' -2';
+        [.2, .5, .8].forEach(function (t) {
+          lights += bulb(KIND[k % 5], (s + t) * L, -2 + 88 * t * (1 - t) + 8, 8, COL[k % 4], k % 4); k++;
+        });
+      }
+      h.insertAdjacentHTML('beforeend', '<svg class="ny-lights" width="1350" height="44" viewBox="0 0 1350 44" aria-hidden="true"><path class="ny-wire" d="' + wire + '"/>' + lights + '</svg>');
+    });
+
+    /* square snowflakes, in the manul's pixel style, behind the text */
+    if (!still) document.querySelectorAll('.hero, .pagehero, .bkl-main').forEach(function (h) {
+      var c = document.createElement('canvas'), g = c.getContext('2d'), W = 0, H = 0, flakes = [], on = false;
+      c.className = 'ny-snow'; c.setAttribute('aria-hidden', 'true'); h.appendChild(c);
+      function flake(y) { var s = 2 + Math.floor(Math.random() * 3); return { x: Math.random() * W, y: y, s: s, v: 10 + s * 8 + Math.random() * 10, p: Math.random() * TAU, a: .25 + s * .1 }; }
+      function size() {
+        if (h.clientWidth === W && h.clientHeight === H) return;
+        W = c.width = h.clientWidth; H = c.height = h.clientHeight;
+        var n = Math.min(80, Math.round(W * H / 9000)); flakes = [];
+        while (n--) flakes.push(flake(Math.random() * H));
+      }
+      function snow(dt) {
+        if (!on) return false;
+        g.clearRect(0, 0, W, H); g.fillStyle = '#fff';
+        flakes.forEach(function (f, i) {
+          f.y += f.v * dt; f.p += dt;
+          if (f.y > H) flakes[i] = f = flake(-4);
+          g.globalAlpha = f.a; g.fillRect(Math.round(f.x + Math.sin(f.p) * 8), Math.round(f.y), f.s, f.s);
+        });
+      }
+      size(); addEventListener('resize', size);
+      if (window.ResizeObserver) new ResizeObserver(size).observe(h);
+      visible(h, function (v) { on = v; if (v) run(snow); });
+    });
+  })();
+
   /* ================= loading indicator (M3 Expressive) ================= */
   if (!still) document.querySelectorAll('.loader i').forEach(function (el) {
     var seq = ['softburst', 'cookie9', 'pentagon', 'verysunny', 'cookie4', 'circle', 'clover4'], i = 0, on = false;

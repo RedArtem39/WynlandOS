@@ -1,12 +1,14 @@
 # WynlandOS - the mascot: a pixel-art manul (Pallas's cat), 64x64.
 #   python3 tools/site/manul.py OUT          manul_64.png, manul_512.png, manul_idle.gif
 #   python3 tools/site/manul.py OUT sleep    manul-sleep.png and .gif: the head down on the tail
+#   python3 tools/site/manul.py OUT newyear  mascot-ny and manul-sleep-ny, .png and .gif: both in a red hat
 import math, sys
 from PIL import Image
 W=H=64
 P={'ol':(16,20,44),'dd':(56,58,74),'d':(92,94,110),'m':(136,138,150),'l':(178,180,188),'hl':(212,214,220),'w':(238,240,246),
    'sd':(22,46,150),'sm':(40,92,226),'sl':(96,166,250),'sh':(196,230,255),
-   'eye':(214,196,70),'eyed':(156,138,38),'pup':(18,16,20),'nose':(150,108,112),'nosed':(52,40,44),'pink':(214,150,160)}
+   'eye':(214,196,70),'eyed':(156,138,38),'pup':(18,16,20),'nose':(150,108,112),'nosed':(52,40,44),'pink':(214,150,160),
+   'rl':(244,88,84),'r':(214,40,52),'rd':(150,20,44)}
 def ell(cx,cy,rx,ry): return lambda x,y: ((x-cx)/rx)**2+((y-cy)/ry)**2-1
 def tri(a,b,c):
     def f(x,y):
@@ -21,7 +23,7 @@ def shade(cx,cy,rx,ry,hi=1.0):
         v*=hi
         return 'hl' if v>0.98 else 'l' if v>0.66 else 'm' if v>0.32 else 'd'
     return s
-def render(fr,wind=0.0,yawn=0.0,squint=0.0,sleep=False):
+def render(fr,wind=0.0,yawn=0.0,squint=0.0,sleep=False,hat=False):
     ph=fr/24*2*math.pi
     blink = fr in (15,16) or squint>0.5 or yawn>0.45 or sleep
     breath = 1 if math.sin(ph)>0.3 else 0
@@ -60,6 +62,15 @@ def render(fr,wind=0.0,yawn=0.0,squint=0.0,sleep=False):
     # muzzle + chin
     put('muzzle',ell(32,35+hb,7.5,4.6),lambda x,y:'w' if y<35+hb else 'hl',5)
     put('muzzle',ell(32,39.5+hb,4.5,2.2),lambda x,y:'w',5)
+    if hat: # red hat, its end hanging to the right; to the left in sleep, clear of the Zs
+        m=-1 if sleep else 1
+        for i in range(40):
+            t=i/39
+            x=32+m*(-1*(1-t)**2+2*2*t*(1-t)+14*t*t+0.7*math.sin(ph)*t*t); y=15*(1-t)**2+2*3*t*(1-t)+10.5*t*t+hb
+            r=8.2-6.2*t
+            put('hat',lambda xx,yy,e=ell(x,y,r,r):e(xx,yy) if yy<18.6+hb else 1,lambda xx,yy,x=x,y=y,r=r:'rl' if (xx-x)+(yy-y)<-r*0.75 else 'rd' if (xx-x)*0.6+(yy-y)>r*0.75 else 'r',5.5+t*0.01)
+        put('pom',ell(x+m*0.6,y+1.2,2.7,2.7),lambda xx,yy:'w' if yy<y+1.8 else 'hl',6.2)
+        put('trim',ell(32,18.6+hb,12.6,2.7),lambda xx,yy:'w' if yy<19.2+hb else 'hl',6.2)
     # scarf (Wynland blue), knot + flowing end
     def sc(cy):
         def f(x,y):
@@ -118,6 +129,7 @@ def render(fr,wind=0.0,yawn=0.0,squint=0.0,sleep=False):
                         img[y][x]='dd' if c[1] in ('d','m') else 'd'
     # forehead spots
     for (sx,sy) in ((26,20),(30,19),(34,19),(38,20),(28,22),(32,21),(36,22),(24,23),(40,23),(31,24),(33,24)):
+        if L[sy+hb][sx] and L[sy+hb][sx][0] in ('hat','trim'): continue
         px(sx,sy+hb,'d' if (sx+sy)%2 else 'dd')
     # cheek stripes
     for (a,b) in (((18,31),(14,33)),((19,33),(14,36)),((46,31),(50,33)),((45,33),(50,36))):
@@ -198,6 +210,12 @@ if __name__=='__main__':
         fr=[render(i,sleep=True) for i in range(24)]
         fr[0].save(out+'/manul-sleep.png',optimize=True)
         fr[0].save(out+'/manul-sleep.gif',save_all=True,append_images=fr[1:],duration=150,loop=0,disposal=2)
+        sys.exit()
+    if sys.argv[2:]==['newyear']:
+        for (name,sl,dur) in (('mascot-ny',False,110),('manul-sleep-ny',True,150)):
+            f=[render(i,sleep=sl,hat=True) for i in range(24)]
+            f[0].save(out+'/'+name+'.png',optimize=True)
+            f[0].save(out+'/'+name+'.gif',save_all=True,append_images=f[1:],duration=dur,loop=0,disposal=2)
         sys.exit()
     fr=[render(i) for i in range(24)]
     fr[0].save(out+'/manul_64.png')
