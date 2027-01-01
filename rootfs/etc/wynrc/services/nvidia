@@ -1,0 +1,5 @@
+description=an NVIDIA card's driver, before the login screen (boot.cfg nvidia=0: without it)
+type=oneshot
+exec=/bin/sh /usr/lib/wynland/nvidia-up
+after=persist
+when=nvidia=1

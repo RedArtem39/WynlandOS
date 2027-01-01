@@ -160,7 +160,7 @@ void os_free_mem(void *p)
 
 void *os_map_kernel_space(NvU64 start, NvU64 size, NvU32 mode)
 {
-    if (!start || !size) return NULL;
+    if (!size) return NULL;                           /* (address 0 is one: the BIOS's data) */
     const uint64_t off = start & 0xFFF;
     char *va = nv_vmap(NULL, start - off, NV_PAGES(size + off), mode);
     return va ? va + off : NULL;

@@ -1,0 +1,63 @@
+#!/usr/bin/python3
+# WynlandOS - games: the games on the live stick (put there on Windows by
+# tools/games.py, from 4 GiB on) into /games, for Wine. Into memory, as the
+# rest of a live system, and not saved by persistd: they are on the stick.
+#
+#   games        unpacks them (as root), says where
+import os, struct, sys, tarfile, time, zlib
+AT, HDR, TO = 4 << 30, struct.Struct("<8sQII"), "/games"
+if os.geteuid():
+    os.execvp("ary", ["ary", sys.argv[0]])
+
+
+class In:
+    def __init__(self, fd, n):
+        self.fd, self.left, self.crc = fd, n, 0
+
+    def read(self, n):
+        n = min(n, self.left)
+        b = b""
+        while len(b) < n:
+            c = os.read(self.fd, min(n - len(b), 1 << 20))
+            if not c:
+                sys.exit("games: the stick ends too soon")
+            b += c
+        self.left -= n
+        self.crc = zlib.crc32(b, self.crc)
+        return b
+
+
+try:
+    fd = os.open("/dev/usb0", os.O_RDONLY)
+    os.lseek(fd, AT, os.SEEK_SET)
+    h = os.read(fd, 512)
+except OSError as e:
+    sys.exit("games: no stick (%s)" % e)
+if len(h) < HDR.size or h[:8] != b"WYNGAMES" or zlib.crc32(h[:HDR.size - 4]) != HDR.unpack(h[:HDR.size])[3]:
+    sys.exit("games: none on the stick (tools/games.py puts them there, on Windows)")
+_, n, crc, _ = HDR.unpack(h[:HDR.size])
+mark, tag = TO + "/.from", "%d %08x" % (n, crc)
+if not (os.path.exists(mark) and open(mark).read() == tag):
+    s = os.statvfs("/")
+    if s.f_bavail * s.f_frsize < n + (256 << 20):
+        sys.exit("games: %d MB needed, %d free" % (n >> 20, s.f_bavail * s.f_frsize >> 20))
+    os.makedirs(TO, exist_ok=True)
+    os.chmod(TO, 0o755)
+    t0, f = time.time(), In(fd, n)
+
+    def plain(m, path):                          # everybody's, as on Windows
+        m.uid = m.gid = 0
+        m.uname = m.gname = ""
+        m.mode = 0o777 if m.isdir() else 0o666
+        return tarfile.data_filter(m, path).replace(mode=m.mode, deep=False)
+    with tarfile.open(fileobj=f, mode="r|", bufsize=1 << 20) as t:
+        t.extractall(TO, filter=plain)
+    while f.left:
+        f.read(1 << 20)
+    if f.crc != crc:
+        sys.exit("games: what came off the stick is not what was written")
+    open(mark, "w").write(tag)
+    print("%d MB in %.0f s" % (n >> 20, time.time() - t0))
+for d in sorted(os.listdir(TO)):
+    if d != ".from":
+        print(os.path.join(TO, d))

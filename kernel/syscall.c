@@ -376,7 +376,6 @@ static int64_t pipe_write(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonblo
     spin_unlock_irqrestore(&pipe->lock, f);
     if (written > 0) {
         waitqueue_wake_all(&pipe->read_wq);
-        waitqueue_wake_all(&g_poll_any_wq);
     }
     return written;
 }
@@ -408,7 +407,6 @@ static int64_t pipe_read(KPipe *pipe, uint64_t ubuf, uint32_t size, bool nonbloc
     spin_unlock_irqrestore(&pipe->lock, f);
     if (read_bytes > 0) {
         waitqueue_wake_all(&pipe->write_wq);
-        waitqueue_wake_all(&g_poll_any_wq);
     }
     if (read_bytes && copy_to_user((void *)ubuf, bounce, read_bytes) != 0) return -14;
     return read_bytes;
@@ -428,7 +426,6 @@ static int64_t eventfd_read(KPipe *kp, uint64_t ubuf, uint64_t len, bool nonbloc
     kp->evcount -= v;
     spin_unlock_irqrestore(&kp->lock, f);
     waitqueue_wake_all(&kp->write_wq);
-    waitqueue_wake_all(&g_poll_any_wq);
     if (copy_to_user((void *)ubuf, &v, 8) != 0) return -14;
     return 8;
 }
@@ -450,7 +447,6 @@ static int64_t eventfd_write(KPipe *kp, uint64_t ubuf, uint64_t len, bool nonblo
     spin_unlock_irqrestore(&kp->lock, f);
     if (v) {
         waitqueue_wake_all(&kp->read_wq);
-        waitqueue_wake_all(&g_poll_any_wq);
     }
     return 8;
 }
@@ -887,6 +883,7 @@ static int fd_put(VfsFile **fd_table, int hint, VfsFile *f) {
 
 /* fd's file leaves the table, the caller's to close; NULL: another thread took it first */
 static void epoll_forget(VfsFile **fd_table, VfsFile *f);
+static WaitQueue g_epoll_ctl_wq;
 static VfsFile *fd_take(Process *p, uint64_t fd) {
     if (fd >= MAX_OPEN_FILES) return NULL;
     uint64_t fl = spin_lock_irqsave(&g_fdtab_lock);
@@ -944,6 +941,18 @@ int drm_install_prime_fd(uint32_t idx, uint64_t size, bool cloexec)
     f->current_cluster = idx;
     f->node.size = (uint32_t)size;   /* lseek(SEEK_END) gives the buffer's size, as on Linux */
     if ((fd = fd_put(p->fd_table, fd, f)) < 0) { kfree(f); return -24; }   /* (what it is of: still the caller's) */
+    p->fd_flags[fd] = cloexec ? 1 : 0;
+    p->fd_oflags[fd] = LINUX_O_RDWR;
+    return fd;
+}
+
+/* a new open file under a free number of the caller's; -errno: f is still
+   the caller's (kernel/moddev.c) */
+int kfile_install(VfsFile *f, bool cloexec)
+{
+    Process *p = sched_current()->proc;
+    int fd = get_free_fd(p->fd_table);
+    if (fd < 0 || (fd = fd_put(p->fd_table, fd, f)) < 0) return -24; /* -EMFILE */
     p->fd_flags[fd] = cloexec ? 1 : 0;
     p->fd_oflags[fd] = LINUX_O_RDWR;
     return fd;
@@ -2197,23 +2206,42 @@ static uint64_t readlink_fallback(const char *path, uint64_t ubuf, uint64_t bufs
     return (uint64_t)n;
 }
 
+/* what ends the wait of the poll() or epoll_wait() this thread is in */
+static WaitQueue g_epoll_ctl_wq;                /* a set of an epoll changed */
+static inline void wait_for(WaitQueue *q) { PollSet *ps = sched_current()->poll_into; if (ps) pollset_add(ps, q); }
+
+static int poll_look(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int64_t timeout_ms, PollSet *ps);
 static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int64_t timeout_ms) {
+    if (timeout_ms == 0) return poll_look(fd_table, fds, nfds, 0, NULL);
+    PollSet ps;
+    pollset_init(&ps);
+    Thread *me = sched_current();
+    void *was = me->poll_into;
+    me->poll_into = &ps;
+    const int r = poll_look(fd_table, fds, nfds, timeout_ms, &ps);
+    me->poll_into = was;
+    pollset_end(&ps);
+    return r;
+}
+
+/* ps: NULL for one look only (then, inside an epoll_wait(), what to wait for
+   goes into that one's) */
+static int poll_look(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int64_t timeout_ms, PollSet *ps) {
     /* Deadline and sleeps both on the 1 kHz clock: a timeout expires
        neither early nor up to a 100 Hz tick late. */
     uint64_t deadline_ms = (timeout_ms < 0) ? SCHED_NO_DEADLINE : timer_get_ms() + (uint64_t)timeout_ms;
     { extern void stall_report(void); stall_report(); }   /* (what the stall watchdog caught: kernel/stallwatch.c) */
 
     for (;;) {
-        /* read before looking: a wake-up after the look (another
-           core writes to a pipe) keeps the sleep below from starting */
-        uint64_t seq = waitqueue_seq();
+        /* before looking: a wake-up after the look (another core writes to
+           a pipe) keeps the sleep below from starting */
+        if (ps) pollset_begin(ps);
         if (fds) {
             for (uint64_t i = 0; i < nfds; i++) fds[i].revents = 0;
         }
 
         int ready = 0;
         VfsFile *kept HELD = NULL;   /* the one file, held while we sleep on its queue: another thread may close it (as Linux) */
-        WaitQueue *single_wq = NULL; /* only meaningful when nfds == 1 and that one fd isn't ready yet */
         uint64_t timer_wake_ms = 0;  /* earliest watched timerfd expiry; nothing wakes us for it */
 
         for (uint64_t i = 0; i < nfds; i++) {
@@ -2234,24 +2262,21 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 if (i915_syncfile_ready(file->current_cluster, &wq)) {
                     if (fds && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
                 } else {
-                    single_wq = wq;
+                    wait_for(wq);
                 }
                 continue;
             }
             if (kind == DEV_MODULE) {
                 WaitQueue *wq = NULL;
                 uint32_t rev = moddev_poll(file->current_cluster, &wq) & ((fds ? (uint32_t)(uint16_t)fds[i].events : 1u) | UPOLLERR | UPOLLHUP);
+                wait_for(wq);
                 if (rev) { if (fds) fds[i].revents |= (short)rev; ready++; }
-                else single_wq = wq;
                 continue;
             }
             if (IS_DRM_DEV(kind)) {
                 /* readable = a page-flip event is waiting */
-                if (drm_poll_ready(file->current_cluster)) {
-                    if (fds && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
-                } else {
-                    single_wq = drm_event_wq(file->current_cluster);
-                }
+                wait_for(drm_event_wq(file->current_cluster));
+                if (drm_poll_ready(file->current_cluster) && fds && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
                 if (fds && (fds[i].events & 0x0004)) { fds[i].revents |= 0x0004; ready++; }
                 continue;
             }
@@ -2262,11 +2287,12 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 int p_idx = file->current_cluster;
                 if (p_idx >= 0 && p_idx < MAX_PIPES && g_pipes[p_idx] != NULL) {
                     KPipe *p = g_pipes[p_idx];
+                    wait_for(&p->read_wq);
                     if (p->is_eventfd) {
+                        if (fds && (fds[i].events & 0x0004)) wait_for(&p->write_wq);
                         bool r = p->evcount > 0, w = p->evcount < EVENTFD_MAX;
                         if (fds && r && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
                         else if (fds && w && (fds[i].events & 0x0004)) { fds[i].revents |= 0x0004; ready++; }
-                        else single_wq = &p->read_wq;
                         if (fds && r && w && (fds[i].events & 0x0004)) fds[i].revents |= 0x0004;
                         continue;
                     }
@@ -2278,13 +2304,12 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                             fds[i].revents |= 0x0001;
                             ready++;
                         }
-                    } else {
-                        single_wq = &p->read_wq;
                     }
                 }
             }
             else if (kind == 0xFFFFFFFB) { // Pipe Write
                 uint32_t pw = file->current_cluster;
+                if (pw < MAX_PIPES && g_pipes[pw]) wait_for(&g_pipes[pw]->write_wq);
                 if (pw < MAX_PIPES && g_pipes[pw] && g_pipes[pw]->is_pipe && g_pipes[pw]->readers == 0) {
                     if (fds) fds[i].revents |= 0x0008; // POLLERR
                     ready++;
@@ -2292,7 +2317,6 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                            PIPE_CAP - g_pipes[pw]->count < PIPE_BUF_SIZE) {
                     /* full: it said "writable", and a program that waits
                        for room went round at 100 % of a core */
-                    single_wq = &g_pipes[pw]->write_wq;
                 } else if (fds && (fds[i].events & 0x0004)) { // POLLOUT
                     fds[i].revents |= 0x0004;
                     ready++;
@@ -2302,11 +2326,10 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 WaitQueue *wq = NULL;
                 uint32_t rev = pty_poll((int)file->current_cluster, kind == PTY_FD_MASTER,
                                         fds ? (uint32_t)(uint16_t)fds[i].events : 0, &wq);
+                wait_for(wq);
                 if (rev) {
                     if (fds) fds[i].revents |= (int16_t)rev;
                     ready++;
-                } else {
-                    single_wq = wq;
                 }
             }
             else if (kind == USOCK_FD || kind == TIMERFD_FD) {
@@ -2320,11 +2343,10 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                     rev = timerfd_poll((int)file->current_cluster, &wq, &w) & (want | UPOLLERR | UPOLLHUP);
                     if (w && (timer_wake_ms == 0 || w < timer_wake_ms)) timer_wake_ms = w;
                 }
+                if (wq) wait_for(wq);
                 if (rev) {
                     if (fds) fds[i].revents |= (short)rev;
                     ready++;
-                } else {
-                    single_wq = wq;
                 }
             }
             else if (kind == SOCK_FD_UDP) {
@@ -2335,7 +2357,7 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 if (udp_socket_readable((int)file->current_cluster)) rev |= (short)(ev & 0x0001);
                 if (fds) fds[i].revents |= rev;
                 if (rev) ready++;
-                else single_wq = udp_socket_wq((int)file->current_cluster);
+                wait_for(udp_socket_wq((int)file->current_cluster));
             }
             else if (kind == SOCK_FD_TCP) {
                 /* Real readiness: "always readable" made a non-blocking
@@ -2349,15 +2371,18 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 if (rev) {
                     if (fds) fds[i].revents |= rev;
                     ready++;
-                } else single_wq = wq;
+                }
+                wait_for(wq ? wq : &g_poll_any_wq);
             }
             else if (kind == INOTIFY_FD) {
                 /* readable with events queued; kernel/inotify.c wakes g_poll_any_wq */
+                wait_for(&g_poll_any_wq);
                 if (inotify_readable((int)file->current_cluster) && fds && (fds[i].events & 0x0001)) {
                     fds[i].revents |= 0x0001; ready++;
                 }
             }
             else if (kind == NETLINK_FD) {
+                wait_for(&g_poll_any_wq);
                 short ev = fds ? fds[i].events : 0;
                 short rev = (short)(ev & 0x0004);
                 if (netlink_readable((int)file->current_cluster)) rev |= (short)(ev & 0x0001);
@@ -2365,13 +2390,15 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
                 if (rev) ready++;
             }
             else if (kind == SIGNALFD_FD) {
-                /* readable with one of its signals pending; nothing wakes us
-                   for it directly: the g_poll_any_wq nap below */
+                /* readable with one of its signals pending (kernel/signal.c
+                   wakes g_poll_any_wq) */
+                wait_for(&g_poll_any_wq);
                 if (sigfd_pending(file) && fds && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
             }
             else if (kind == EPOLL_FD) {
-                /* readable while one of its watches is; nothing wakes us
-                   for it directly: the g_poll_any_wq nap below */
+                /* readable while one of its watches is: what those wait for
+                   comes into the set as they are looked at */
+                wait_for(&g_epoll_ctl_wq);
                 if (epoll_file_ready(file, fd_table)) {
                     if (fds && (fds[i].events & 0x0001)) { fds[i].revents |= 0x0001; ready++; }
                 } else {
@@ -2402,19 +2429,16 @@ static int do_poll(VfsFile **fd_table, struct wl_pollfd *fds, uint64_t nfds, int
         if (timer_wake_ms && (sleep_until == SCHED_NO_DEADLINE || timer_wake_ms < sleep_until))
             sleep_until = timer_wake_ms;
 
-        /* Genuinely sleep instead of spinning. Single watched fd
-           with a real wait queue -> wake instantly on data via
-           waitqueue_wake_all(). Several fds: sleep on g_poll_any_wq,
-           which every pipe/socket/timerfd state change also wakes, so
-           those still wake us immediately; the ~50ms cap remains for
-           sources that don't signal it yet (TCP, PTYs). */
+        /* Asleep until one of its files' queues is woken. One file whose
+           queue is known: for as long as it takes; several: a look every
+           50 ms all the same, for what might not say so. */
         if (sched_dying() || sleep_interrupted()) return -LNX_EINTR;
-        if (single_wq && nfds == 1) {
-            waitqueue_wait_ms_seq(single_wq, sleep_until, seq);
+        if (nfds == 1 && ps->n && !ps->blind) {
+            pollset_wait(ps, sleep_until);
         } else {
             uint64_t nap_deadline = now_ms + 50;
             if (sleep_until != SCHED_NO_DEADLINE && nap_deadline > sleep_until) nap_deadline = sleep_until;
-            waitqueue_wait_ms_seq(&g_poll_any_wq, nap_deadline, seq);
+            pollset_wait(ps, nap_deadline);
             uint64_t woke = timer_get_ms();
             if (sleep_until != SCHED_NO_DEADLINE && sleep_until == nap_deadline && woke > nap_deadline) {
                 extern void lag_poll_late(uint64_t late_ms);
@@ -2877,7 +2901,6 @@ void kfile_close(VfsFile *f) {
            blocked writers see EPIPE; poll() re-evaluates */
         waitqueue_wake_all(&kp->read_wq);
         waitqueue_wake_all(&kp->write_wq);
-        waitqueue_wake_all(&g_poll_any_wq);
         kpipe_put(kp);
     } else if (fc == PTY_FD_MASTER || fc == PTY_FD_SLAVE) {
         int idx = (int)f->current_cluster;
@@ -3345,9 +3368,12 @@ static bool gpu_ioctl(uint64_t fd, uint64_t request, uint64_t argp, int64_t *out
     return true;
 }
 static bool gpu_read(uint64_t fd, uint64_t ubuf, uint64_t len, int64_t *out) {
-    VfsFile *f = gpu_held(fd);
-    if (!f || !IS_DRM_DEV(f->node.first_cluster)) return false;
-    *out = drm_read(f->current_cluster, ubuf, len, (sched_current()->proc->fd_oflags[fd] & LINUX_O_NONBLOCK) != 0);
+    Thread *t = sched_current();
+    VfsFile *f = t->held_n && t->held_no[0] == fd ? t->held_file[0] : NULL;
+    const uint32_t fc = f ? f->node.first_cluster : 0;
+    if (!f || (!IS_DRM_DEV(fc) && fc != DEV_MODULE)) return false;
+    const bool nonblock = (t->proc->fd_oflags[fd] & LINUX_O_NONBLOCK) != 0;
+    *out = fc == DEV_MODULE ? moddev_read(f->current_cluster, ubuf, len, nonblock) : drm_read(f->current_cluster, ubuf, len, nonblock);
     return true;
 }
 
@@ -3391,14 +3417,18 @@ static bool epoll_fast(uint64_t epfd, uint64_t uev, int max, uint64_t *tmo, int6
     int timeout = (int)(int32_t)*tmo;
     uint64_t deadline = timeout < 0 ? SCHED_NO_DEADLINE : timer_get_ms() + (uint64_t)timeout;
     struct epoll_event ev[MAX_EPOLL_EVENTS];
+    PollSet ps __attribute__((cleanup(pollset_end)));
+    pollset_init(&ps);
     for (;;) {
-        uint64_t seq = waitqueue_seq(), wake = 0;
+        uint64_t wake = 0;
+        pollset_begin(&ps);
+        pollset_add(&ps, &g_epoll_ctl_wq);
         int count = 0;
         bool mine = true;
         uint64_t f = spin_lock_irqsave(&g_fdtab_lock);
         spin_lock(&g_epoll_lock);
         EpollInstance *in = epoll_instances[ef->current_cluster];   /* (alive: its file is held) */
-        if (!in || in->num_watches > 64) mine = false;
+        if (!in || in->num_watches >= (int)POLL_OWN / 2) mine = false;      /* (the set grows by kmalloc(): not under a lock) */
         /* first whether all are ours: nothing is reported (and lost) before */
         for (int pass = 0; mine && pass < 2; pass++)
             for (int i = 0; i < in->num_watches; i++) {
@@ -3415,16 +3445,22 @@ static bool epoll_fast(uint64_t epfd, uint64_t uev, int max, uint64_t *tmo, int6
                 uint32_t rev = 0;
                 if (fc == TIMERFD_FD) {
                     WaitQueue *wq; uint64_t at = 0;
+                    wq = NULL;
                     rev = timerfd_poll((int)vf->current_cluster, &wq, &at);
+                    if (wq) pollset_add(&ps, wq);
                     if (at && (!wake || at < wake)) wake = at;
                 } else if (fc == USOCK_FD) {
-                    WaitQueue *wq;
+                    WaitQueue *wq = NULL;
                     rev = usock_poll((int)vf->current_cluster, w->ev.events & (0x0001 | 0x0004 | 0x2000), &wq);
+                    if (wq) pollset_add(&ps, wq);
                 } else if (kp->is_eventfd) {
+                    pollset_add(&ps, &kp->read_wq);
+                    if (w->ev.events & EPOLLOUT) pollset_add(&ps, &kp->write_wq);
                     uint64_t n = __atomic_load_n(&kp->evcount, __ATOMIC_ACQUIRE);
                     if (n) rev |= 0x0001;
                     if (n < EVENTFD_MAX) rev |= 0x0004;
                 } else {
+                    pollset_add(&ps, &kp->read_wq);
                     if (__atomic_load_n(&kp->count, __ATOMIC_ACQUIRE)) rev |= 0x0001;
                     else if (kp->is_pipe && !__atomic_load_n(&kp->writers, __ATOMIC_ACQUIRE)) rev |= 0x0011;
                 }
@@ -3443,11 +3479,10 @@ static bool epoll_fast(uint64_t epfd, uint64_t uev, int max, uint64_t *tmo, int6
         if (count) { *out = copy_to_user((void *)uev, ev, (uint64_t)count * sizeof(ev[0])) != 0 ? -14 : count; return true; }
         if (deadline != SCHED_NO_DEADLINE && now >= deadline) { *out = 0; return true; }
         if (sched_dying() || sleep_interrupted()) { *out = -LNX_EINTR; return true; }
-        /* every change of these, and every epoll_ctl, wakes this queue */
         uint64_t nap = now + 50;
         if (deadline < nap && deadline != SCHED_NO_DEADLINE) nap = deadline;
         if (wake && wake < nap) nap = wake;
-        waitqueue_wait_ms_seq(&g_poll_any_wq, nap, seq);
+        pollset_wait(&ps, nap);
     }
 }
 
@@ -4319,6 +4354,8 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t tpid = tr ? sched_current()->proc->pid : 0;
     if (tr && (num == 0 || num == 7 || num == 23 || num == 270 || num == 271 || num == 61 || num == 202 || num == 232 || num == 281))
         strace_line(tpid, num, a1, a2, a3, (uint64_t)-1000);   /* blocking calls: also on entry */
+    extern uint64_t prof_call_begins(void);                           /* kernel/profile.c */
+    const uint64_t prof0 = gate->in_syscall ? 0 : prof_call_begins();
     gate->in_syscall++;
     uint32_t fda = fd_args(num);
     VfsFile *h1 = (fda & 1) ? fd_hold(gate->proc, a1) : NULL, *h2 = NULL;
@@ -4362,6 +4399,7 @@ uint64_t syscall_dispatcher(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     fd_release(h2);
     if (--gate->in_syscall == 0) gate->fresh_n = 0;
     if (tr) strace_line(tpid, num, a1, a2, a3, r);
+    if (prof0) { extern void prof_call(uint64_t began, uint64_t num, uint64_t a2, uint64_t ret); prof_call(prof0, num, a2, r); }
     Process *p = sched_current()->proc;   /* after execve: the new image's */
     if (p) { p->st_syscalls++; p->st_sys_tsc += __builtin_ia32_rdtsc() - t0; }
     return r;
@@ -7593,9 +7631,11 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 char *info = NULL;
                 if (!sys_text && ((path[0] == '/' && path[1] == 'p' && path[2] == 'r' && path[3] == 'o' && path[4] == 'c' && path[5] == '/') ||
                                   path_is_under(path, "/sys/devices/system/cpu/")) &&
-                    (info = (char *)kmalloc(8192))) {
+                    (info = (char *)kmalloc(str_compare(path, "/proc/wynprof") == 0 ? 1u << 20 : 8192))) {
                     PText pt = { info, 0, 8192 };
-                    if (proc_info_text(path, &pt)) { info[pt.n] = 0; sys_text = info; }
+                    extern size_t prof_text(char *out, size_t cap);   /* kernel/profile.c */
+                    if (str_compare(path, "/proc/wynprof") == 0 && proc->uid == 0) { info[prof_text(info, 1u << 20)] = 0; sys_text = info; }
+                    else if (proc_info_text(path, &pt)) { info[pt.n] = 0; sys_text = info; }
                     else { kfree(info); info = NULL; }
                 }
                 if (str_compare(path, "/proc/self/maps") == 0 || is_mounts || is_minfo || sys_text) {
@@ -9140,7 +9180,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (nw) kfree(nw);
                 if (ow) kfree(ow);
                 if (err) return (uint64_t)err;
-                waitqueue_wake_all(&g_poll_any_wq);        /* a waiter re-evaluates its set */
+                waitqueue_wake_all(&g_epoll_ctl_wq);       /* a waiter re-evaluates its set */
                 return 0;
             }
 
@@ -9166,20 +9206,25 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 uint64_t deadline = timeout_ms < 0 ? SCHED_NO_DEADLINE : timer_get_ms() + (uint64_t)timeout_ms;
                 struct epoll_event out[MAX_EPOLL_EVENTS];
                 int64_t got;
+                PollSet ps __attribute__((cleanup(pollset_end)));
+                pollset_init(&ps);
+                Thread *self = sched_current();
+                void *was_into = self->poll_into;
+                self->poll_into = &ps;
                 for (;;) {
-                    uint64_t seq = waitqueue_seq();   /* see do_poll() */
+                    pollset_begin(&ps);               /* see do_poll() */
+                    pollset_add(&ps, &g_epoll_ctl_wq);
                     got = epoll_collect(inst, fd_table, out, maxevents);
                     if (got > 0 || timeout_ms == 0) break;
                     uint64_t now = timer_get_ms();
                     if (deadline != SCHED_NO_DEADLINE && now >= deadline) { got = 0; break; }
                     if (sched_dying() || sleep_interrupted()) { got = -LNX_EINTR; break; }
-                    /* every pipe/socket/timerfd change and every epoll_ctl
-                       wakes this queue; the nap bounds the rest (TCP, PTYs) */
                     uint64_t nap = now + 50, tw = epoll_next_timer(inst, fd_table, 0);
                     if (deadline != SCHED_NO_DEADLINE && nap > deadline) nap = deadline;
                     if (tw && tw < nap) nap = tw;               /* a watched timerfd's expiry */
-                    waitqueue_wait_ms_seq(&g_poll_any_wq, nap, seq);
+                    pollset_wait(&ps, nap);
                 }
+                self->poll_into = was_into;
                 epoll_unref(inst->idx);            /* inst may be gone after this */
                 if (me) wait_mask_end(got);
                 if (got > 0 && copy_to_user((void *)a2, out, (uint64_t)got * sizeof(struct epoll_event)) != 0)
@@ -9342,6 +9387,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 if (pe < 0) return (uint64_t)pe;
 
                 extern bool i915_ready(void);
+                extern const char *g_gpu_driver_link;
                 const char *target = NULL;               /* sysfs's links of the GPU */
                 if (str_compare(path, "/sys/dev/char/226:0/device/subsystem") == 0 ||
                     str_compare(path, "/sys/dev/char/226:128/device/subsystem") == 0)
@@ -9352,7 +9398,7 @@ static uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_
                 else if (str_compare(path, "/sys/dev/char/226:0/device/driver") == 0 ||
                          str_compare(path, "/sys/dev/char/226:128/device/driver") == 0 ||
                          str_compare(path, "/sys/devices/pci0000:00/0000:00:02.0/driver") == 0)
-                    target = i915_ready() ? "../../../bus/pci/drivers/i915" : "../../../bus/pci/drivers/virtio_gpu";
+                    target = g_gpu_driver_link ? g_gpu_driver_link : i915_ready() ? "../../../bus/pci/drivers/i915" : "../../../bus/pci/drivers/virtio_gpu";
                 if (target) {
                     uint64_t len = 0;
                     while (target[len]) len++;

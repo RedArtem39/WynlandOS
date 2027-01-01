@@ -220,7 +220,6 @@ WaitQueue g_poll_any_wq;
 
 static void wake(USock *s) {
     if (s) waitqueue_wake_all(&s->wq);
-    waitqueue_wake_all(&g_poll_any_wq);
 }
 
 /* Detach s from its peer: the peer sees EOF / EPIPE from now on. */

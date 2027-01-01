@@ -22,7 +22,10 @@ cfg = open("/etc/wynland/boot.cfg").read()
 m = re.search(r"^netlog=([0-9.]+):", cfg, re.M)
 url = "http://%s:8765/update.tar.gz" % (m.group(1) if m else "192.168.0.239")
 tar = "/tmp/update.tar.gz"
-urllib.request.urlretrieve(url, tar)
+if subprocess.run(["stick", "get", "update.tar.gz", tar], capture_output=True).returncode == 0:
+    print("(с флешки)")
+else:
+    urllib.request.urlretrieve(url, tar)
 files, dirs, made = [], [], []
 with tarfile.open(tar) as t:                    # (read to its end first: a cut download changes nothing)
     ms = t.getmembers()

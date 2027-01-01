@@ -60,6 +60,9 @@ typedef struct Cpu {
     volatile bool resched;
     /* where its 1 kHz ticks went (kernel/irq.c tick_account; /proc/stat) */
     volatile uint64_t ticks_user, ticks_sys, ticks_idle;
+    volatile bool polling;    /* idle, but awake and looking at the run queue (kernel/sched.c idle_loop()) */
+    uint32_t poll_us;         /* how long it looks (0: not) */
+    volatile bool kicked;     /* idle, and work was already given to it: the next one goes to another core */
 } Cpu;
 
 extern Cpu g_cpus[MAX_CPUS];
@@ -88,7 +91,7 @@ void smp_init(BootInfo *bi);
 void tlb_shootdown(void *pml4);
 
 /* A thread became ready: wake an idle core (hlt) to run it. */
-void smp_kick_idle(void);
+void smp_kick_idle(uint32_t last);   /* last: 1 + the core the thread ran on, 0: none */
 /* A core made to look around: its thread has a signal to take. */
 void smp_kick_cpu(uint32_t cpu);
 

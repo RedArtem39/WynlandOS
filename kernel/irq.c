@@ -310,8 +310,7 @@ static void timer_device_work(void)
     ps2_drain();
     if (g_kbd_wake) {
         g_kbd_wake = false;
-        extern WaitQueue g_poll_any_wq;
-        waitqueue_wake_all(&g_poll_any_wq);
+        waitqueue_wake_pollers();
     }
     extern void serial_drain(void);
     serial_drain();                  /* the serial port's ring (kernel/main.c) */
@@ -333,6 +332,7 @@ static void tick_account(InterruptRegisters *regs)
     cpupower_tick();
     Thread *at = sched_current();
     { extern void tick_seen(void); tick_seen(); }
+    { extern void prof_tick(uint64_t rip); prof_tick(regs->rip); }   /* (kernel/profile.c) */
     /* the core's own: idle (its idle thread in hlt), in user code, in the
        kernel -- top, the shell's gauges, /proc/stat */
     Cpu *cpu = this_cpu();

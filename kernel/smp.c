@@ -333,17 +333,26 @@ void smp_kick_cpu(uint32_t cpu)
     if (cpu < g_cpu_count) lapic_send_ipi(g_cpus[cpu].apic_id, VEC_IPI_WAKE);
 }
 
-void smp_kick_idle(void)
+void smp_kick_idle(uint32_t last)
 {
     if (g_cpu_count <= 1) return;
     Cpu *me = this_cpu();
+    /* one that is awake and looks (no interrupt needed), else the first that
+       sleeps -- each only for one thread: two woken at once used to go to
+       the same core, and the second waited for some core's next tick.
+       (g_sched_lock is held.) */
+    Cpu *best = NULL;
+    uint32_t score = 0;
     for (uint32_t i = 0; i < g_cpu_count; i++) {
         Cpu *c = &g_cpus[i];
-        if (c != me && c->online && c->current == c->idle) {
-            lapic_send_ipi(c->apic_id, VEC_IPI_WAKE);
-            return;
-        }
+        if (c == me || !c->online || c->current != c->idle || c->kicked) continue;
+        /* the core it ran on last knows it best (its caches, how long to look) */
+        const uint32_t s = (c->polling ? 2u : 0u) + (i + 1 == last ? 1u : 0u);
+        if (!best || s > score) { best = c; score = s; }
     }
+    if (!best) return;
+    __atomic_store_n(&best->kicked, true, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&best->polling, __ATOMIC_SEQ_CST)) lapic_send_ipi(best->apic_id, VEC_IPI_WAKE);
 }
 
 /* ---- ACPI: which cores exist --------------------------------------------- */

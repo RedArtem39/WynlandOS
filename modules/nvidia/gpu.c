@@ -287,7 +287,7 @@ static void bars(NvGpu *g)
     if (f & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
-static bool start(NvGpu *g)
+static bool start_card(NvGpu *g)
 {
     nv_state_t *nv = &g->nv;
     const uint32_t id = pci_read_config(g->bus, g->slot, g->func, 0), cls = pci_read_config(g->bus, g->slot, g->func, 8),
@@ -354,6 +354,18 @@ no_start:
 no_state:
     rm_destroy_event_locks(NULL, nv);
     return false;
+}
+
+/* the picture's writers off the card's memory while it starts; for good
+   when it did not (it may take no write at all then) */
+static bool start(NvGpu *g)
+{
+    extern bool simpledrm_detach(void);
+    extern void simpledrm_attach(void);
+    const bool off = simpledrm_detach();
+    if (!start_card(g)) { nv_say("the screen stays as it is: nobody draws on this card any more"); return false; }
+    if (off) simpledrm_attach();
+    return true;
 }
 
 int nv_probe(void)

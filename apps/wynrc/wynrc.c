@@ -77,6 +77,7 @@ typedef struct {
     pid_t pid;
     long started_ms, ended_ms;
     int restarts;
+    int start_again;          /* stopping now, and to be started once it has ended */
     long restart_at_ms;       /* pending restart time, 0 = none */
     long restart_window_ms;
     int stop_requested;
@@ -413,7 +414,9 @@ static void on_exit_(Svc *s, int status)
         return;
     }
     if (s->stop_requested) {
-        s->state = S_STOPPED;
+        s->state = s->start_again ? S_WAITING : S_STOPPED;
+        s->restart_at_ms = 0;
+        s->stop_requested = s->start_again = 0;
         snprintf(s->info, sizeof s->info, "stopped (%s)", how);
         logf_("%s stopped", s->name);
         return;
@@ -510,12 +513,14 @@ static void handle_request(int fd, char *req)
         snprintf(out, sizeof out, "error: permission denied (%s runs as %s)\n", s->name, s->user[0] ? s->user : "root");
     }
     else if (!strcmp(cmd, "stop") || !strcmp(cmd, "restart")) {
-        if (s->pid > 0) { s->stop_requested = 1; kill(s->pid, SIGTERM); }
-        if (!strcmp(cmd, "restart")) { s->state = S_WAITING; s->restarts = 0; s->restart_at_ms = now_ms() + 300; }
-        else if (!s->pid) s->state = S_STOPPED;
+        const int again = !strcmp(cmd, "restart");
+        if (again) s->restarts = 0;
+        if (s->pid > 0) { s->stop_requested = 1; s->start_again = again; kill(s->pid, SIGTERM); }
+        else { s->state = again ? S_WAITING : S_STOPPED; s->restart_at_ms = 0; }
         snprintf(out, sizeof out, "ok: %s %s\n", cmd, s->name);
     } else if (!strcmp(cmd, "start")) {
-        if (s->state == S_RUNNING || s->state == S_STARTING) snprintf(out, sizeof out, "ok: %s already %s\n", s->name, state_name[s->state]);
+        if (s->pid > 0 && s->stop_requested) { s->start_again = 1; s->restarts = 0; snprintf(out, sizeof out, "ok: start %s (once it has stopped)\n", s->name); }
+        else if (s->state == S_RUNNING || s->state == S_STARTING) snprintf(out, sizeof out, "ok: %s already %s\n", s->name, state_name[s->state]);
         else { s->state = S_WAITING; s->restarts = 0; s->restart_at_ms = 0; s->info[0] = 0; snprintf(out, sizeof out, "ok: start %s\n", s->name); }
     } else snprintf(out, sizeof out, "error: unknown command %s\n", cmd);
     if (write(fd, out, strlen(out)) < 0) { /* client gone */ }

@@ -179,6 +179,9 @@ typedef struct Thread {
     bool     fault_sigbus;
     uint8_t fx_raw[FPU_AREA_MAX + 64];
     uint8_t fx_user_raw[FPU_AREA_MAX + 64];
+    void *poll_set;           /* the PollSet it sleeps in (kernel/waitqueue.c) */
+    void *poll_into;          /* the PollSet of the poll() or epoll_wait() it is in */
+    uint32_t last_cpu;        /* and 1 + the one it ran on last */
 } Thread;
 
 static inline uint8_t *thread_fx_area(Thread *t)

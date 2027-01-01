@@ -374,6 +374,15 @@ static int version_text(char *out, size_t cap)
     return (int)n;
 }
 
+/* (the libraries look their majors up here) */
+static int devices_text(char *out, size_t cap)
+{
+    static const char t[] = "Character devices:\n  1 mem\n  5 /dev/tty\n 13 input\n 14 sound\n136 pts\n195 nvidia\n195 nvidia-modeset\n195 nvidiactl\n226 drm\n\nBlock devices:\n";
+    if (cap < sizeof t) return 0;
+    memcpy(out, t, sizeof t);
+    return sizeof t - 1;
+}
+
 bool nv_files(void)
 {
     if (!(g_closing = nv_queue_new())) return false;
@@ -384,5 +393,6 @@ bool nv_files(void)
     return ok && moddev_add("/dev/nvidia-uvm", 237u << 8, &uvm_ops, &g_nvctl) &&
            moddev_text("/proc/driver/nvidia/params", nv_params_text) &&
            moddev_text("/proc/driver/nvidia/version", version_text) &&
+           moddev_text("/proc/devices", devices_text) &&
            moddev_add("/dev/nvidiactl", (195u << 8) | 255, &nv_ops, &g_nvctl);
 }

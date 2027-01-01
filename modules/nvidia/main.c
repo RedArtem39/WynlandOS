@@ -23,7 +23,13 @@ static void start(void *arg)
     {
         NV_CORE();
         if (nv_sched_init() && rm_init_rm(NULL)) {
+#ifdef NV_FAKE                                        /* tests/nvfake.c */
+            extern void nv_fake(void);
+            nv_fake();
+#else
             nv_say("%d card(s) up", nv_probe());
+            nvkms_start();                            /* (without it: no screen, the rest works) */
+#endif
             g_state = nv_files() ? 1 : -1;
         } else {
             g_state = -1;

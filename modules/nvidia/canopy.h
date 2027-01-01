@@ -122,4 +122,5 @@ static inline NvGpu *nv_gpu(nv_state_t *nv) { return (NvGpu *)nv; }
 int  nv_probe(void);                                  /* the cards; how many started */
 
 /* ---- dev.c ---- */
+bool nvkms_start(void);                               /* nvkms.c: the display engine */
 bool nv_files(void);                                  /* the device files, once the cards are up */

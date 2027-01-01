@@ -611,10 +611,19 @@ TIMEZONE ?= UTC
 # Chromium and Firefox in the live image (tools/stage_browsers.sh)
 WITH_BROWSERS ?= 1
 
+# NVIDIA's driver, firmware and libraries (tools/stage_nvidia.sh): for an
+# image of your own, make live NVIDIA=1
+NVIDIA ?= 0
+ifeq ($(NVIDIA),1)
+NVIDIA_MANIFEST = $(BUILD)/nvidia_manifest.txt
+$(NVIDIA_MANIFEST): tools/stage_nvidia.sh
+	@bash tools/stage_nvidia.sh
+endif
+
 EXT2_MANIFEST_FULL = $(BUILD)/ext2_manifest_full.txt
-$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py tools/stage_browsers.sh apps/persist/persistd rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(ISKRA) $(BOOT_CFG)
+$(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/multiarch_links.py tools/leaf_base.py tools/stage_browsers.sh apps/persist/persistd rootfs/usr/bin/test-wyn rootfs/etc/wynland/jit.allow $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(NVIDIA_MANIFEST) rootfs/usr/bin/stick rootfs/usr/bin/games $(ISKRA) $(BOOT_CFG)
 	@mkdir -p $(BUILD)
-	@cat $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) > $@
+	@cat $(EXT2_MANIFEST) $(QT6_MANIFEST) $(GST_MANIFEST) $(WPE_MANIFEST) $(BASE_MANIFEST) $(QS_MANIFEST) $(CAE_MANIFEST) $(PW_MANIFEST) $(XVLET_MANIFEST) $(DOOM_MANIFEST) $(WIFI_MANIFEST) $(NVIDIA_MANIFEST) > $@
 	$(if $(ISKRA),@{ for f in iskra icat; do echo "F /usr/bin/$$f $(ISKRA_DIR)/target/linux/$$f"; echo "P /usr/bin/$$f 0 100755"; done; \
 	  echo "F /usr/share/applications/iskra.desktop $(ISKRA_DIR)/assets/linux/iskra.desktop"; \
 	  for d in /usr/share/icons /usr/share/icons/hicolor /usr/share/icons/hicolor/256x256 /usr/share/icons/hicolor/256x256/apps; do echo "D $$d"; done; \
@@ -639,7 +648,7 @@ $(EXT2_MANIFEST_FULL): $(wildcard rootfs/usr/share/wynland/wallpapers/*) tools/m
 	@grep -q "^[FS] /usr/share/zoneinfo/$(TIMEZONE) " $@ || { echo "no time zone $(TIMEZONE) in the image"; exit 1; }
 	@echo "$(TIMEZONE)" > $(BUILD)/timezone.txt
 	@printf 'S /etc/localtime /usr/share/zoneinfo/$(TIMEZONE)\nF /etc/timezone $(BUILD)/timezone.txt\n' >> $@
-	$(if $(filter 1,$(LIVE)),@printf 'F /usr/bin/test-wyn rootfs/usr/bin/test-wyn\nP /usr/bin/test-wyn 0 100755\n' >> $@)
+	$(if $(filter 1,$(LIVE)),@printf 'F /usr/bin/test-wyn rootfs/usr/bin/test-wyn\nP /usr/bin/test-wyn 0 100755\nF /usr/bin/stick rootfs/usr/bin/stick\nP /usr/bin/stick 0 100755\nF /usr/bin/games rootfs/usr/bin/games\nP /usr/bin/games 0 100755\nF /usr/bin/mtools /usr/bin/mtools\nP /usr/bin/mtools 0 100755\nS /usr/bin/mcopy /usr/bin/mtools\nS /usr/bin/mdir /usr/bin/mtools\nS /usr/bin/mmd /usr/bin/mtools\nF /usr/lib/x86_64-linux-gnu/gconv/IBM850.so /usr/lib/x86_64-linux-gnu/gconv/IBM850.so\n' >> $@)
 	@# the live stick: the hardware tests too (build/devhost: tests.txt and
 	@# its programs) -- test-wyn runs them from here without a network
 	@if [ "$(LIVE)" = 1 ] && [ -f $(BUILD)/devhost/tests.txt ]; then echo 'D /usr/lib/wynland/hwtests' >> $@; \

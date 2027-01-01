@@ -57,7 +57,6 @@ static inline uint32_t max32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static void wake(TcpConnection *c)
 {
     waitqueue_wake_all(&c->wq);
-    waitqueue_wake_all(&g_poll_any_wq);
 }
 
 /* ============================================================

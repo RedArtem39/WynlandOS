@@ -754,8 +754,12 @@ public:
             m_bgra = rhi->isTextureFormatSupported(QRhiTexture::BGRA8);
             m_tex = rhi->newTexture(m_bgra ? QRhiTexture::BGRA8 : QRhiTexture::RGBA8, m_size);
             m_tex->create();
-            m_pending = QRect(QPoint(0, 0), m_size);
+            // all the client draws, never the whole texture: a part wider
+            // than the image makes Qt hand OpenGL a null pointer (Mesa
+            // skips it, NVIDIA's driver crashes)
+            m_pending = QRect(QPoint(0, 0), m_view);
         }
+        m_pending &= QRect(QPoint(0, 0), m_view.boundedTo(m_size));
         if (m_pending.isEmpty()) return;
         // the client's buffer as an image (0xAARRGGBB words = BGRA bytes),
         // laid out at its current width
@@ -840,6 +844,7 @@ QSGNode *ZSurface::updatePaintNode(QSGNode *old, UpdatePaintNodeData *)
         QSize cap = scr ? scr->size() : QSize(1920, 1080);
         if (uint64_t(cap.width()) * cap.height() * 4 > m_client->bufferBytes())
             cap = bufSize;
+        cap = cap.expandedTo(bufSize);
         tex->update(m_client->pixels(), cap, bufSize, m_client->takeDamage());
         node->markDirty(QSGNode::DirtyMaterial);
     }

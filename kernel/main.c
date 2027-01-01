@@ -12,6 +12,7 @@
  * ============================================================
  */
 
+#include <wynland/pci.h>
 #include <wynland/types.h>
 #include <wynland/boot_info.h>
 #include <wynland/idt.h>
@@ -798,6 +799,17 @@ static void console_scroll(BootInfo *info)
    minutes per line; real KVM/hardware is unaffected. Set only around
    the boot-time app regression hook. */
 bool g_quiet_console = false;
+/* The firmware's framebuffer lies in the memory of a card whose own driver
+   has it now (simpledrm_detach()). No text there from then on: nobody sees
+   it, and a line's scrolling reads all of that memory back -- 0.25 to 0.8 s
+   on an RTX 5060, everybody waiting for the console's lock. A panic still
+   tries. */
+bool g_screen_taken = false;
+static bool console_off(void)
+{
+    extern bool g_panicking;
+    return g_quiet_console || (__atomic_load_n(&g_screen_taken, __ATOMIC_ACQUIRE) && !g_panicking);
+}
 void console_print_char(BootInfo *info, char c, uint32_t fg, uint32_t bg);
 extern BootInfo *g_boot_info;   /* kernel/idt.c */
 
@@ -812,7 +824,7 @@ void console_write(const char *buf, uint64_t len)
     bool took = console_lock(&f);
     for (uint64_t i = 0; i < len; i++) {
         char ch = buf[i];
-        if (g_boot_info && !g_quiet_console) {
+        if (g_boot_info && !console_off()) {
             console_print_char(g_boot_info, ch, 0x00FFFFFF, term_bg_color);
         } else {
             if (ch == '\n') serial_write_char('\r');
@@ -835,7 +847,7 @@ void console_print_char(BootInfo *info, char c, uint32_t fg, uint32_t bg)
     /* a program holds the framebuffer (wynvt, classic Zerp: fb0_hold() in
        drivers/fs/ext2.c): the kernel's text -- a crash banner too -- stays
        on the serial line */
-    if (g_quiet_console) return;
+    if (console_off()) return;
     uint64_t f;
     bool took = console_lock(&f);
     console_print_char_raw(info, c, fg, bg);
@@ -1192,12 +1204,22 @@ void kernel_main(BootInfo *boot_info_loader)
         extern bool virtio_gpu_is_active(void);
         /* kms: who scans out -- virtio-gpu with virgl (the GPU), virtio-gpu
            2D, or the firmware's framebuffer (simpledrm: llvmpipe draws) */
-        const char *line = g_virgl ? "virgl=1\nkms=virgl\n"
-                         : virtio_gpu_is_active() ? "virgl=0\nkms=virtio\n"
-                         : "virgl=0\nkms=simple\n";
+        const char *kms = g_virgl ? "virgl=1\nkms=virgl\n"
+                        : virtio_gpu_is_active() ? "virgl=0\nkms=virtio\n"
+                        : "virgl=0\nkms=simple\n";
+        /* nvidia: a card of theirs is there (the service "nvidia" loads its driver) */
+        bool nv = false;
+        for (uint32_t bus = 0; bus < 256 && !nv; bus++)
+            for (uint8_t slot = 0; slot < 32 && !nv; slot++)
+                nv = (pci_read_config((uint8_t)bus, slot, 0, 0) & 0xFFFF) == 0x10DE && pci_read_config((uint8_t)bus, slot, 0, 8) >> 24 == 0x03;
+        const char *fact = nv ? "nvidia=1\n" : "nvidia=0\n";
+        char line[64] = {0};
+        uint32_t at = 0;
+        while (*kms) line[at++] = *kms++;
+        while (*fact) line[at++] = *fact++;
         uint32_t len = 0;
         while (line[len]) len++;
-        char cur[32] = {0};
+        char cur[64] = {0};
         VfsFile *old = vfs_open("/etc/wynland/hw");
         if (old) { vfs_read(old, cur, sizeof cur - 1); vfs_close(old); }
         if (!str_starts_with(cur, line) || cur[len]) {

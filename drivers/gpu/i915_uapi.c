@@ -937,7 +937,6 @@ static void eng_thread(void *arg)
         kmutex_unlock(&g_mtx);
         g_eng_at[me] = "after a request";
         waitqueue_wake_all(&q->done_wq);
-        if (g_sf_live) waitqueue_wake_all(&g_poll_any_wq);   /* sync files polled with other fds */
     }
 }
 

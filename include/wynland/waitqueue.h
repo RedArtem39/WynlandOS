@@ -54,6 +54,32 @@ int64_t waitqueue_wait_locked(WaitQueue *q, uint64_t deadline_ms, struct Spinloc
 int64_t waitqueue_wait_locked_nointr(WaitQueue *q, uint64_t deadline_ms, struct Spinlock *held);
 int64_t waitqueue_wait_ms_nointr(WaitQueue *q, uint64_t deadline_ms, uint64_t seq, bool has_seq);
 
+/* Waiting for several of them at once: poll(), epoll_wait(). All such waits
+   used to share one queue that every wake-up anywhere woke: each byte into
+   a pipe had every program of the desktop look at its files.
+     pollset_begin()   before looking at the files
+     pollset_add()     for each queue whose wake-up is to end the wait
+     pollset_wait()    asleep until one is woken (not at all if one was
+                       since pollset_begin()), the deadline or a signal
+     pollset_end()     when the call is done */
+#define POLL_BUCKETS 256u
+#define POLL_OWN 40u
+typedef struct PollNode { struct PollNode *next; WaitQueue *wq; struct Thread *t; } PollNode;
+typedef struct PollSet {
+    PollNode *nodes, *heap;
+    uint32_t n, cap;
+    bool blind;                      /* no memory for all of them: look again soon */
+    uint32_t seq[POLL_BUCKETS];
+    PollNode own[POLL_OWN];
+} PollSet;
+void pollset_init(PollSet *s);
+void pollset_begin(PollSet *s);
+void pollset_add(PollSet *s, WaitQueue *q);
+int64_t pollset_wait(PollSet *s, uint64_t deadline_ms);
+void pollset_end(PollSet *s);
+void pollset_forget(struct Thread *t);     /* a thread killed in pollset_wait() */
+void waitqueue_wake_pollers(void);         /* all that are in pollset_wait() */
+
 /* The lists' lock (the reaper unlinks a killed thread under it) */
 uint64_t waitqueue_lock_irqsave(void);
 void waitqueue_unlock_irqrestore(uint64_t flags);

@@ -11,7 +11,9 @@
 # serves build/devhost/tests.txt: "N program [arguments]" a line); that
 # machine is the one boot.cfg's netlog= names. Only on a live stick.
 #
-# No network: the copies in the image (/usr/lib/wynland/hwtests, what
+# No network: what lies in \wyn on the stick's FAT partition (copied there
+# on another computer: kernel.elf and kernel.hdr, a test, tests.txt), then
+# the copies in the image (/usr/lib/wynland/hwtests, what
 # build/devhost held when the image was made), and the report into the
 # kernel log (/dev/kmsg) -- onto the stick with it: after the next boot
 # it is in \logs\klog-N.log there, between "== test-wyn" lines.
@@ -22,12 +24,20 @@ H=http://$HOST:8765
 LOCAL=/usr/lib/wynland/hwtests
 OFFLINE=0
 get() {
-    if [ "$OFFLINE" = 1 ]; then cp "$LOCAL/$1" "$2" 2>/dev/null; return $?; fi
+    if [ "$OFFLINE" = 1 ]; then
+        stick get "$1" "$2" 2>/dev/null && { echo "($1 from the stick)"; return 0; }
+        cp "$LOCAL/$1" "$2" 2>/dev/null; return $?
+    fi
     curl -sS --connect-timeout 3 --retry 2 --retry-all-errors -o "$2" "$H/$1"
 }
 
 if ! get tests.txt /tmp/test-wyn.list 2>/dev/null; then
     if [ -f "$LOCAL/tests.txt" ]; then
+        # (as root from here: the stick's own files are read)
+        if [ "$(id -u)" != 0 ]; then
+            [ "$(id -un)" = live ] && { echo live | ary -S sh "$0" "$@"; exit $?; }
+            exec ary sh "$0" "$@"
+        fi
         OFFLINE=1
         echo "test-wyn: no answer from $H -- the image's own tests; the report goes to the stick's log"
         get tests.txt /tmp/test-wyn.list
@@ -37,11 +47,10 @@ if ! get tests.txt /tmp/test-wyn.list 2>/dev/null; then
     fi
 fi
 if [ "$1" = k ]; then
-    [ "$OFFLINE" = 1 ] && { echo "test-wyn k: needs the network"; exit 1; }
     # a kernel into the stick's slot (after the log in partition 3, type
     # 0x7F; on older sticks partition 4, type 0x7E): the next boot
     # runs it (boot/boot.c SlotKernel; a key at boot: the stick's own)
-    get kernel.hdr /tmp/kernel.hdr && get kernel.elf /tmp/kernel.elf || { echo "test-wyn: no kernel on $H (make devkernel)"; exit 1; }
+    get kernel.hdr /tmp/kernel.hdr && get kernel.elf /tmp/kernel.elf || { echo "test-wyn: no kernel on $H nor in \\wyn on the stick (make devkernel)"; exit 1; }
     cat > /tmp/kinstall.sh <<'EOF'
 mbr() { dd if=/dev/usb0 bs=512 count=1 2>/dev/null | od -An -t"$1" -j "$2" -N "$3" | tr -d ' '; }
 T=$(mbr u1 498 1); S=$(mbr u4 502 4); C=$(mbr u4 506 4)

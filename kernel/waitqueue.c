@@ -15,6 +15,14 @@
 
 static Spinlock g_wq_lock = SPINLOCK_INIT("waitqueue");
 static volatile uint64_t g_wake_seq;
+static PollNode *g_poll[POLL_BUCKETS];                /* who sleeps for which queues (g_wq_lock) */
+static volatile uint32_t g_poll_seq[POLL_BUCKETS];    /* their wake-ups so far */
+
+static inline uint32_t bucket(const WaitQueue *q)
+{
+    const uint64_t h = ((uint64_t)(uintptr_t)q >> 3) * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(h >> 56);
+}
 
 uint64_t waitqueue_lock_irqsave(void) { return spin_lock_irqsave(&g_wq_lock); }
 void waitqueue_unlock_irqrestore(uint64_t f) { spin_unlock_irqrestore(&g_wq_lock, f); }
@@ -143,6 +151,114 @@ void waitqueue_wake_all(WaitQueue *q) {
             sched_unblock(t, 0);
         }
         t = next;
+    }
+    const uint32_t b = bucket(q);
+    g_poll_seq[b]++;
+    for (PollNode *n = g_poll[b]; n; n = n->next)
+        if (n->wq == q && n->t->state == THREAD_STATE_BLOCKED && n->t->wq == n->t->poll_set) sched_unblock(n->t, 0);
+    spin_unlock_irqrestore(&g_wq_lock, f);
+}
+
+/* ---- several queues at once ---- */
+
+extern void *kmalloc(size_t n);
+extern void kfree(void *p);
+
+void pollset_init(PollSet *s)
+{
+    s->nodes = s->own;
+    s->heap = NULL;
+    s->n = 0;
+    s->cap = POLL_OWN;
+    s->blind = false;
+}
+
+void pollset_begin(PollSet *s)
+{
+    s->n = 0;
+    s->blind = false;
+    for (uint32_t i = 0; i < POLL_BUCKETS; i++) s->seq[i] = g_poll_seq[i];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+void pollset_add(PollSet *s, WaitQueue *q)
+{
+    if (!q) { s->blind = true; return; }
+    for (uint32_t i = s->n; i-- > 0 && s->n - i <= 8;) if (s->nodes[i].wq == q) return;
+    if (s->n == s->cap) {
+        PollNode *m = kmalloc(2 * s->cap * sizeof *m);
+        if (!m) { s->blind = true; return; }
+        for (uint32_t i = 0; i < s->n; i++) m[i] = s->nodes[i];
+        if (s->heap) kfree(s->heap);
+        s->nodes = s->heap = m;
+        s->cap *= 2;
+    }
+    s->nodes[s->n++].wq = q;
+}
+
+static void unlink_all(PollSet *s)                   /* (g_wq_lock) */
+{
+    for (uint32_t i = 0; i < s->n; i++) {
+        PollNode *n = &s->nodes[i];
+        for (PollNode **pp = &g_poll[bucket(n->wq)]; *pp; pp = &(*pp)->next)
+            if (*pp == n) { *pp = n->next; break; }
+    }
+}
+
+int64_t pollset_wait(PollSet *s, uint64_t deadline_ms)
+{
+    Thread *t = sched_current();
+    uint64_t f;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    spin_lock(&g_wq_lock);
+    for (uint32_t i = 0; i < s->n; i++) {
+        const uint32_t b = bucket(s->nodes[i].wq);
+        if (g_poll_seq[b] != s->seq[b]) {            /* woken since the caller began to look */
+            spin_unlock(&g_wq_lock);
+            look_again(f);
+            return 0;
+        }
+    }
+    for (uint32_t i = 0; i < s->n; i++) {
+        PollNode *n = &s->nodes[i];
+        PollNode **at = &g_poll[bucket(n->wq)];
+        n->t = t;
+        n->next = *at;
+        *at = n;
+    }
+    t->poll_set = s;
+    const int64_t r = sched_block_unlock_ex(s, SCHED_NO_DEADLINE, deadline_ms, &g_wq_lock, true);
+    spin_lock(&g_wq_lock);
+    unlink_all(s);
+    t->poll_set = NULL;
+    spin_unlock(&g_wq_lock);
+    if (f & 0x200) __asm__ volatile("sti" ::: "memory");
+    return r;
+}
+
+void pollset_end(PollSet *s)
+{
+    if (s->heap) kfree(s->heap);
+    s->heap = NULL;
+}
+
+void pollset_forget(Thread *t)
+{
+    uint64_t f = spin_lock_irqsave(&g_wq_lock);
+    PollSet *s = t->poll_set;
+    if (s) unlink_all(s);
+    t->poll_set = NULL;
+    spin_unlock_irqrestore(&g_wq_lock, f);
+    if (s) pollset_end(s);
+}
+
+void waitqueue_wake_pollers(void)
+{
+    uint64_t f = spin_lock_irqsave(&g_wq_lock);
+    for (uint32_t b = 0; b < POLL_BUCKETS; b++) {
+        g_poll_seq[b]++;
+        for (PollNode *n = g_poll[b]; n; n = n->next)
+            if (n->t->state == THREAD_STATE_BLOCKED && n->t->wq == n->t->poll_set) sched_unblock(n->t, 0);
     }
     spin_unlock_irqrestore(&g_wq_lock, f);
 }

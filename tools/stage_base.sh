@@ -233,7 +233,7 @@ L=$REPO/apps/leaf
     for t in insmod rmmod lsmod; do echo "F /usr/sbin/$t $OUT/modtools"; done
     # the example module (modules/hello.c, `make modules`): shtest loads it
     echo "D /usr/lib/modules"
-    for k in "$OUT"/devhost/*.ko; do [ -f "$k" ] && echo "F /usr/lib/modules/$(basename "$k") $k"; done
+    for k in "$OUT"/devhost/*.ko; do [ -f "$k" ] && [ "$(basename "$k")" != nvidia.ko ] && echo "F /usr/lib/modules/$(basename "$k") $k"; done
     echo "F /usr/sbin/wynlogin $OUT/wynlogin"
     echo "D /usr/lib/wynland"
     echo "F /usr/lib/wynland/mktestuser $REPO/rootfs/usr/lib/wynland/mktestuser"
@@ -241,6 +241,7 @@ L=$REPO/apps/leaf
     echo "F /usr/lib/wynland/dbus-system $REPO/rootfs/usr/lib/wynland/dbus-system"
     # the caches dpkg's triggers keep (rootfs/usr/lib/wynland/update-caches;
     # leaf and the "caches" service run it), and the host's tools for them
+    echo "F /usr/lib/wynland/nvidia-up $REPO/rootfs/usr/lib/wynland/nvidia-up"
     echo "F /usr/lib/wynland/update-caches $REPO/rootfs/usr/lib/wynland/update-caches"
     echo "D /usr/lib/x86_64-linux-gnu/glib-2.0"
     echo "D /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0"
@@ -260,7 +261,7 @@ L=$REPO/apps/leaf
     echo "D /etc/dbus-1"
     echo "D /etc/dbus-1/system.d"
     echo "F /etc/dbus-1/system.d/wynland-bluez-stub.conf $REPO/rootfs/etc/dbus-1/system.d/wynland-bluez-stub.conf"
-    for s in wynlogin testuser liveuser xvdemouser dbus bluez-stub wifid persist persistd caches timezone; do echo "F /etc/wynrc/services/$s $REPO/rootfs/etc/wynrc/services/$s"; done
+    for s in wynlogin nvidia testuser liveuser xvdemouser dbus bluez-stub wifid persist persistd caches timezone; do echo "F /etc/wynrc/services/$s $REPO/rootfs/etc/wynrc/services/$s"; done
     echo "D /var/log"          # (postinst scripts write logs there: fontconfig)
     echo "D /var/lib/greeter"
     echo "P /var/lib/greeter 990 40755"

@@ -251,7 +251,6 @@ bool udp_socket_deliver(uint32_t src_ip, uint16_t src_port,
         ring_in(s, s->head + s->used + sizeof h, data, len);
         s->used += (uint32_t)sizeof h + len;
         waitqueue_wake_all(&s->wq);
-        waitqueue_wake_all(&g_poll_any_wq);
         break;
     }
     spin_unlock_irqrestore(&g_udp_lock, fl);

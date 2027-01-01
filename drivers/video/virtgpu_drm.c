@@ -56,6 +56,7 @@
 #include <wynland/i915.h>
 #include <wynland/types.h>
 #include <wynland/virtio_gpu.h>
+#include <wynland/drm_uapi.h>
 #include <wynland/virtgpu_drm.h>
 #include <wynland/pmm.h>
 #include <wynland/vmm.h>
@@ -185,61 +186,6 @@ static void dbg_num(const char *pre, int64_t v)
 #define VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs 7
 
 #define VIRTGPU_WAIT_NOWAIT 1
-
-struct drm_version_u {
-    int32_t  version_major, version_minor, version_patchlevel;
-    uint32_t _pad;
-    uint64_t name_len;  uint64_t name;
-    uint64_t date_len;  uint64_t date;
-    uint64_t desc_len;  uint64_t desc;
-};
-
-struct drm_get_cap_u   { uint64_t capability; uint64_t value; };
-struct drm_set_client_cap_u { uint64_t capability; uint64_t value; };
-struct drm_prime_handle_u { uint32_t handle; uint32_t flags; int32_t fd; };
-
-struct drm_mode_modeinfo_u {
-    uint32_t clock;
-    uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
-    uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
-    uint32_t vrefresh, flags, type;
-    char     name[32];
-};
-struct drm_mode_card_res_u {
-    uint64_t fb_id_ptr, crtc_id_ptr, connector_id_ptr, encoder_id_ptr;
-    uint32_t count_fbs, count_crtcs, count_connectors, count_encoders;
-    uint32_t min_width, max_width, min_height, max_height;
-};
-struct drm_mode_crtc_u {
-    uint64_t set_connectors_ptr;
-    uint32_t count_connectors, crtc_id, fb_id, x, y, gamma_size, mode_valid;
-    struct drm_mode_modeinfo_u mode;
-};
-struct drm_mode_get_encoder_u { uint32_t encoder_id, encoder_type, crtc_id, possible_crtcs, possible_clones; };
-struct drm_mode_get_connector_u {
-    uint64_t encoders_ptr, modes_ptr, props_ptr, prop_values_ptr;
-    uint32_t count_modes, count_props, count_encoders;
-    uint32_t encoder_id, connector_id, connector_type, connector_type_id;
-    uint32_t connection, mm_width, mm_height, subpixel, pad;
-};
-struct drm_mode_fb_cmd_u  { uint32_t fb_id, width, height, pitch, bpp, depth, handle; };
-struct drm_mode_fb_cmd2_u {
-    uint32_t fb_id, width, height, pixel_format, flags;
-    uint32_t handles[4], pitches[4], offsets[4];
-    uint64_t modifier[4];
-};
-struct drm_mode_crtc_page_flip_u { uint32_t crtc_id, fb_id, flags, reserved; uint64_t user_data; };
-struct drm_mode_fb_dirty_cmd_u   { uint32_t fb_id, flags, color, num_clips; uint64_t clips_ptr; };
-struct drm_mode_create_dumb_u    { uint32_t height, width, bpp, flags, handle, pitch; uint64_t size; };
-struct drm_mode_map_dumb_u       { uint32_t handle, pad; uint64_t offset; };
-struct drm_mode_get_plane_res_u  { uint64_t plane_id_ptr; uint32_t count_planes; };
-struct drm_mode_obj_get_properties_u { uint64_t props_ptr, prop_values_ptr; uint32_t count_props, obj_id, obj_type; };
-struct drm_event_vblank_u {
-    uint32_t type, length;
-    uint64_t user_data;
-    uint32_t tv_sec, tv_usec, sequence, crtc_id;
-};
-struct drm_gem_close_u { uint32_t handle; uint32_t pad; };
 
 struct virtgpu_map_u      { uint64_t offset; uint32_t handle; uint32_t pad; };
 struct virtgpu_getparam_u { uint64_t param; uint64_t value; };
@@ -1143,9 +1089,41 @@ static int32_t  g_cur_x, g_cur_y;         /* the pointer as drawn */
 static bool     g_cur_drawn;
 static bool     g_cur_hidden;   /* simpledrm_cursor_hidden: a client asked for no pointer */
 
+/* Off the card (simpledrm_detach): frames go to ordinary memory instead.
+   The firmware's framebuffer is the graphics card's memory: a driver that
+   starts or stops the card cannot have others writing there -- a write it
+   does not take stops the processor for good. */
+static uint8_t *volatile g_gop_ram;
 static inline uint32_t *gop_row(uint32_t y)
 {
-    return (uint32_t *)((uint8_t *)P2V(g_boot_info->fb_addr) + (uint64_t)y * g_boot_info->fb_pitch);
+    uint8_t *ram = g_gop_ram;
+    return (uint32_t *)((ram ? ram : (uint8_t *)P2V(g_boot_info->fb_addr)) + (uint64_t)y * g_boot_info->fb_pitch);
+}
+/* true: nobody writes to the screen's memory any more */
+bool simpledrm_detach(void)
+{
+    extern bool g_screen_taken;
+    __atomic_store_n(&g_screen_taken, true, __ATOMIC_RELEASE);   /* (no text either, for good: kernel/main.c) */
+    if (g_gop_ram) return true;
+    const uint64_t n = (uint64_t)g_boot_info->fb_height * g_boot_info->fb_pitch;
+    void *p = pmm_alloc_contiguous((uint32_t)((n + 4095) / 4096));
+    if (!p) return false;
+    memset(P2V((uint64_t)p), 0, n);
+    g_gop_ram = P2V((uint64_t)p);
+    __sync_synchronize();
+    sched_sleep_ms(100);                              /* (who had a row's address is done with it) */
+    return true;
+}
+void simpledrm_attach(void)
+{
+    uint8_t *ram = g_gop_ram;
+    if (!ram) return;
+    g_gop_ram = NULL;
+    __sync_synchronize();
+    sched_sleep_ms(100);
+    memcpy(P2V(g_boot_info->fb_addr), ram, (uint64_t)g_boot_info->fb_height * g_boot_info->fb_pitch);
+    const uint64_t at = V2P(ram);
+    for (uint64_t i = 0; i < (uint64_t)g_boot_info->fb_height * g_boot_info->fb_pitch; i += 4096) pmm_free_page((void *)(at + i));
 }
 
 /* a framebuffer pixel as the GOP stores it (BGRA, i.e. XRGB8888, or RGBA) */
@@ -1897,12 +1875,6 @@ void drm_tick(void)
                     extern void lag_flip_done(uint64_t asked_ms);
                     c->events[i].done_ms = timer_get_ms();
                     lag_flip_done(c->events[i].asked_ms);
-                    /* a poll() over several fds sleeps on the shared queue
-                       (kernel/syscall.c do_poll), not on ours: woken only
-                       by its 50 ms nap, the compositor learned of each
-                       flip ~40 ms late -- and read no keys meanwhile */
-                    extern WaitQueue g_poll_any_wq;
-                    waitqueue_wake_all(&g_poll_any_wq);
                 }
                 waitqueue_wake_all(&c->ev_wq);
                 break;

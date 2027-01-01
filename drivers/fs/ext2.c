@@ -2271,7 +2271,7 @@ VfsFile *vfs_open(const char *path) {
     return vfs_open_flags(path, VFS_O_READ);
 }
 
-static VfsFile *alloc_device_file(const char *name, uint32_t size,
+static VfsFile *alloc_device_file(const char *name, uint64_t size,
                                   bool readonly, uint32_t sentinel, uint32_t flags) {
     VfsFile *file = (VfsFile *)kmalloc(sizeof(VfsFile)); if (file) memset(file, 0, sizeof(VfsFile));
     if (!file) return NULL;
@@ -2384,8 +2384,7 @@ static VfsFile *vfs_open_flags_raw(const char *path, uint32_t flags) {
     if (str_compare(path, "/dev/usb0") == 0) {
         if (!usb_storage_ready()) return NULL;
         uint64_t bytes = usb_storage_sectors() * usb_storage_sector_size();
-        if (bytes > 0xFFFFFFFFULL) bytes = 0xFFFFFFFFULL;
-        return alloc_device_file("usb0", (uint32_t)bytes, false, DEV_USB0, flags);
+        return alloc_device_file("usb0", bytes, false, DEV_USB0, flags);
     }
     if (str_compare(path, "/dev/tty") == 0) {
         return alloc_device_file("tty", 0, false, DEV_TTY, flags);
@@ -2648,13 +2647,26 @@ static uint32_t put_hex(char *o, uint32_t n, uint32_t cap, uint32_t v, int digit
     return n;
 }
 
+/* the DRM nodes are a loaded module's (nvidia.ko): its card, its name */
+static VgpuPciInfo g_gpu_pci;
+static const char *g_gpu_driver;
+const char *g_gpu_driver_link;                        /* sysfs's link to it */
+void gpu_identity(const VgpuPciInfo *pi, const char *driver, const char *link)
+{
+    g_gpu_pci = *pi;
+    g_gpu_driver = driver;
+    __atomic_store_n(&g_gpu_driver_link, link, __ATOMIC_RELEASE);
+}
+
 static uint32_t sysfs_drm_attr(uint32_t kind, char *o, uint32_t cap)
 {
     VgpuPciInfo pi;
     extern bool i915_ready(void);
     extern uint32_t i915_device_id(void), i915_revision(void), i915_subsystem(void);
-    bool intel = i915_ready();
-    if (intel) {                     /* the Intel GPU (drivers/gpu/i915.c): its own PCI identity */
+    const bool module = __atomic_load_n(&g_gpu_driver_link, __ATOMIC_ACQUIRE) != NULL;
+    bool intel = !module && i915_ready();
+    if (module) pi = g_gpu_pci;
+    else if (intel) {                     /* the Intel GPU (drivers/gpu/i915.c): its own PCI identity */
         memset(&pi, 0, sizeof(pi));
         pi.vendor = 0x8086; pi.device = (uint16_t)i915_device_id(); pi.revision = (uint8_t)i915_revision();
         pi.subvendor = (uint16_t)i915_subsystem(); pi.subdevice = (uint16_t)(i915_subsystem() >> 16);
@@ -2672,7 +2684,9 @@ static uint32_t sysfs_drm_attr(uint32_t kind, char *o, uint32_t cap)
     } else if (kind == 0xFFFFFFEF) { /* revision */
         n = put_str(o, n, cap, "0x"); n = put_hex(o, n, cap, pi.revision, 2, false);
     } else {                         /* uevent of the PCI device */
-        n = put_str(o, n, cap, intel ? "DRIVER=i915\nPCI_CLASS=" : "DRIVER=virtio-pci\nPCI_CLASS=");
+        n = put_str(o, n, cap, "DRIVER=");
+        n = put_str(o, n, cap, module ? g_gpu_driver : intel ? "i915" : "virtio-pci");
+        n = put_str(o, n, cap, "\nPCI_CLASS=");
         n = put_hex(o, n, cap, pi.class_code, 5, true);
         n = put_str(o, n, cap, "\nPCI_ID=");
         n = put_hex(o, n, cap, pi.vendor, 4, true);   n = put_str(o, n, cap, ":");
@@ -2929,6 +2943,16 @@ static int vfs_write_raw(VfsFile *file, const void *buf, uint32_t size) {
         if (n && k[0] == 'c') {
             serial_write_string("sysrq: a kernel crash, as asked\r\n");
             __asm__ volatile("ud2");
+        }
+        if (n && (k[0] == 'p' || k[0] == 'q')) {      /* kernel/profile.c */
+            extern void prof_switch(bool on);
+            prof_switch(k[0] == 'p');
+        }
+        if (n && k[0] == 'o') {                       /* off now: no program asked, no disk written */
+            extern bool acpi_poweroff(void);
+            serial_write_string("sysrq: power off, as asked\r\n");
+            sched_sleep_ms(1500);                     /* (the log onto the stick) */
+            acpi_poweroff();
         }
         return (int)size;
     }
@@ -3424,6 +3448,13 @@ static bool supply_hidden(const char *path) {
 /* a loaded module's device file (kernel/moddev.c): not on the disk */
 static bool module_dev_stat(const char *path, VfsStat *out) {
     uint32_t rdev;
+    if (moddev_is_text(path)) {                       /* its text in /proc */
+        memset(out, 0, sizeof *out);
+        out->mode = 0444;
+        out->nlink = 1;
+        out->first_cluster = 0x6FFFFFFFu;
+        return true;
+    }
     if (!moddev_path(path, &rdev)) return false;
     memset(out, 0, sizeof *out);
     out->mode = 0666;
@@ -3956,9 +3987,9 @@ static void in_file(VfsFile *f, uint32_t mask) {
 }
 
 VfsFile *vfs_open_flags(const char *path, uint32_t flags) {
+    if (moddev_path(path, NULL)) { int64_t e; return moddev_open(path, flags, &e); }    /* a loaded module's (a card's DRM nodes too) */
     if (str_compare(path, "/dev/dri/renderD128") == 0 || str_compare(path, "/dev/dri/card0") == 0)
         return open_drm(path, flags);
-    if (moddev_path(path, NULL)) { int64_t e; return moddev_open(path, flags, &e); }    /* a loaded module's */
     FS_OPEN(flags);
     VfsFile *f = vfs_open_flags_raw(path, flags);
     if (f && inotify_active() && f->node.first_cluster && f->node.first_cluster < 0xFFFFFF00u) {

@@ -137,6 +137,12 @@ int main(void)
         kill(k, SIGKILL); waitpid(k, NULL, 0); close(pp[0]); close(pp[1]);
         ok(kc != 0, "a killed program with a client");
     }
+    { int m = open("/dev/nvidia-modeset", O_RDWR | O_CLOEXEC); struct { uint32_t cmd, size; uint64_t p; } k = { 9999, 0, 0 };
+      struct pollfd pf = { m, POLLIN | POLLPRI, 0 };
+      ok(m >= 0 && ioctl(m, 0xC0106D00, &k) < 0 && errno == EPERM, "/dev/nvidia-modeset opens and turns down a wrong command");
+      ok(m >= 0 && ioctl(m, 0xC0046D07, &k) < 0 && errno == ENOTTY && poll(&pf, 1, 0) == 0, "  not its ioctl; no events yet");
+      if (m >= 0) close(m);
+      ok(text("/proc/driver/nvidia/displays", b, sizeof b) > 0, "/proc/driver/nvidia/displays"); }
     { int u = open("/dev/nvidia-uvm", O_RDWR); struct { uint64_t f; uint32_t s, pad; } i = { 0 };
       ok(u >= 0 && !ioctl(u, 0x30000001, &i) && i.s == 0x56, "/dev/nvidia-uvm says: not supported"); close(u); }
 

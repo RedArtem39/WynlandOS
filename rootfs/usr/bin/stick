@@ -1,0 +1,25 @@
+#!/bin/sh
+# WynlandOS - stick: files on the live stick's FAT partition, the one any
+# other computer sees too (as root).
+#
+#   stick ls            what is in \wyn on it
+#   stick get NAME FILE \wyn\NAME from the stick into FILE
+#   stick put FILE NAME FILE to \logs\NAME on the stick
+#   stick has NAME      is \logs\NAME there
+#   stick rm NAME       \logs\NAME gone
+#
+# So a machine without a network takes new programs and a kernel (test-wyn
+# looks in \wyn first) and gives its reports back.
+export MTOOLS_SKIP_CHECK=1
+S=$(dd if=/dev/usb0 bs=512 count=1 2>/dev/null | od -An -tu4 -j 454 -N 4 | tr -d ' ')
+[ -n "$S" ] && [ "$S" -gt 0 ] || { echo "stick: no live stick" >&2; exit 1; }
+I=/dev/usb0@@$((S * 512))
+case "$1" in
+ls)  mdir -i "$I" ::/wyn ;;
+get) mcopy -n -o -i "$I" "::/wyn/$2" "$3" ;;
+put) mmd -D s -i "$I" ::/logs >/dev/null 2>&1
+     mcopy -D o -o -i "$I" "$2" "::/logs/$3" && sync ;;
+has) mtools -c mdir -b -i "$I" "::/logs/$2" >/dev/null 2>&1 ;;
+rm)  mtools -c mdel -i "$I" "::/logs/$2" && sync ;;
+*)   echo "stick ls | get NAME FILE | put FILE NAME" >&2; exit 2 ;;
+esac

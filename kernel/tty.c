@@ -106,7 +106,6 @@ bool pty_exists(int idx) {
 static void wake(Pty *p) {
     waitqueue_wake_all(&p->in_wq);
     waitqueue_wake_all(&p->out_wq);
-    waitqueue_wake_all(&g_poll_any_wq);
 }
 
 /* a deliverable signal is waiting: a blocked read/write ends with -EINTR */

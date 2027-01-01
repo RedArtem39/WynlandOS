@@ -410,7 +410,6 @@ int64_t timerfd_settime(int idx, uint64_t value_ms, uint64_t interval_ms, bool a
     }
     waitqueue_wake_all(&t->wq);
     spin_unlock_irqrestore(&g_timer_lock, f);
-    waitqueue_wake_all(&g_poll_any_wq);
     return 0;
 }
 

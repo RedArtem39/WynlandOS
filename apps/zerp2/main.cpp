@@ -622,7 +622,8 @@ static QByteArray displayMode(bool greeter)
 }
 
 // eglfs's KMS configuration (/usr/share/zerp2/kms.json), with that mode
-// for the one output (Qt names it Virtual1: virtio-gpu's connector), in
+// for the outputs (Qt names them by their connectors: Virtual1 is
+// virtio-gpu's and the firmware's, the rest a real card's), in
 // the session's runtime directory
 static QByteArray kmsConfig(const QByteArray &mode)
 {
@@ -633,7 +634,12 @@ static QByteArray kmsConfig(const QByteArray &mode)
     QByteArray json = in.readAll().trimmed();
     if (!json.endsWith('}')) return base;
     json.chop(1);
-    json += ",\n    \"outputs\": [ { \"name\": \"Virtual1\", \"mode\": \"" + mode + "\" } ]\n}\n";
+    json += ",\n    \"outputs\": [";
+    const char *sep = "";
+    for (const char *kind : { "Virtual", "eDP", "DP", "HDMI", "DVI" })
+        for (char n = '1'; n <= (kind[0] == 'V' ? '1' : '4'); n++, sep = ",")
+            json += QByteArray(sep) + " { \"name\": \"" + kind + n + "\", \"mode\": \"" + mode + "\" }";
+    json += " ]\n}\n";
     const QByteArray path = qgetenv("XDG_RUNTIME_DIR") + "/zerp2-kms.json";
     QFile out(QString::fromLocal8Bit(path));
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(json) != json.size()) return base;
@@ -702,7 +708,11 @@ int main(int argc, char **argv)
     QByteArray driver = drmDriver();
     bool gpuCfg = false;
     for (const QByteArray &l : bootCfg().split('\n')) gpuCfg |= l.trimmed() == "gpu=1";
-    if (driver == "simpledrm" && gpuCfg) {
+    // (an NVIDIA card in the machine and still the firmware's screen: its
+    // driver, loaded before us, did not come up -- nothing to wait for)
+    QFile hw(QStringLiteral("/etc/wynland/hw"));
+    const bool nvidia = hw.open(QIODevice::ReadOnly) && hw.readAll().contains("nvidia=1");
+    if (driver == "simpledrm" && gpuCfg && !nvidia) {
         for (int i = 0; i < 300 && driver == "simpledrm"; i++) {
             usleep(50 * 1000);
             driver = drmDriver();
@@ -718,6 +728,16 @@ int main(int argc, char **argv)
     if (driver == "i915" && !qEnvironmentVariableIsSet("INTEL_DEBUG")) {
         fprintf(stderr, "[zerp2] Intel GPU: Mesa without HiZ/CCS (INTEL_DEBUG=noccs,nohiz)\n");
         qputenv("INTEL_DEBUG", "noccs,nohiz");
+    }
+    // An NVIDIA card (modules/nvidia): NVIDIA's own libraries, for us and
+    // (inherited) the clients. Nothing loads them otherwise: they lie apart
+    // from Mesa's (tools/stage_nvidia.sh).
+    if (driver == "nvidia-drm") {
+        fprintf(stderr, "[zerp2] NVIDIA: its own EGL, GBM and Vulkan\n");
+        qputenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/nvidia/egl.json");
+        qputenv("__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS", "/usr/share/nvidia/egl_external_platform.d");
+        qputenv("GBM_BACKEND", "nvidia-drm");
+        qputenv("VK_DRIVER_FILES", "/usr/share/nvidia/vulkan.json");
     }
     if (software) {
         fprintf(stderr, "[zerp2] no GPU (simpledrm): llvmpipe for us and the clients\n");

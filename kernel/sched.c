@@ -352,6 +352,8 @@ static void place(Thread *t, bool fresh)
 static inline uint64_t now_ns_for_lag(void) { extern uint64_t sched_clock_ns(void); return sched_clock_ns(); }
 
 /* BLOCKED (or new) -> READY, on the run queue */
+static Thread *volatile *rq_head(void) { return (Thread *volatile *)&g_rq; }
+
 static void make_ready(Thread *t, bool fresh)
 {
     timer_del(t);
@@ -368,6 +370,7 @@ static void timers_expire(void)
 {
     extern uint64_t timer_get_ms(void);
     uint64_t now = timer_get_ms();
+    uint32_t made = 0;
     while (g_timers && g_timers->timer_ms <= now) {
         Thread *t = g_timers;
         g_timers = t->tm_next;
@@ -376,6 +379,7 @@ static void timers_expire(void)
         if (t->state == THREAD_STATE_BLOCKED) {
             t->wake_result = -110; /* -ETIMEDOUT */
             make_ready(t, false);
+            if (made++) smp_kick_idle(t->last_cpu);   /* this core takes the first, the others are not to wait for a tick */
         }
     }
 }
@@ -412,7 +416,9 @@ static Thread *pick_next(Thread *self, Thread *avoid)
    kernel page fault in reaper_thread). Futex lock, then the wait queues'. */
 void sched_wq_detach(Thread *t)
 {
-    if (!t || !t->wq_head) return;
+    if (!t) return;
+    if (t->poll_set) pollset_forget(t);
+    if (!t->wq_head) return;
     uint64_t ff = futex_lock_irqsave();
     uint64_t wf = waitqueue_lock_irqsave();
     Thread **pp = t->wq_head;
@@ -491,11 +497,53 @@ static void sched_entity_init(Thread *t, const Thread *creator)
    pass also converts expired timed waits back to READY, so hlt sleeps
    cost at most one tick of wake latency. Never on the thread list: no
    other core may pick it. */
+/* Out of hlt a core comes only after 50 us or so. Two programs that ask each
+   other something (a Windows game and its wineserver, thousands of times a
+   frame) paid that twice for each question. So an idle core stays awake a
+   little first, looking at the run queue -- as long as that pays: each time
+   work came in the meantime the next look may be longer, each time none did,
+   shorter, down to none (Linux's haltpoll). Not more than a third of the
+   cores at once. */
+#define POLL_MIN_US 50u
+#define POLL_MAX_US 200u
+static uint32_t g_polling;            /* cores at it now */
+static Thread *volatile *rq_head(void);
+static void idle_wait(Cpu *me)
+{
+    extern uint64_t g_tsc_hz;
+    const uint64_t t0 = __builtin_ia32_rdtsc();
+    const uint32_t most = g_cpu_count / 3 ? g_cpu_count / 3 : 1;
+    bool found = false;
+    if (g_cpu_count > 1 && g_tsc_hz && me->poll_us && __atomic_add_fetch(&g_polling, 1, __ATOMIC_ACQ_REL) <= most) {
+        const uint64_t end = me->poll_us * (g_tsc_hz / 1000000);
+        me->resched = false;
+        __atomic_store_n(&me->polling, true, __ATOMIC_SEQ_CST);
+        __asm__ volatile("sti" ::: "memory");
+        do {
+            if (me->kicked || me->resched || *rq_head()) { found = true; break; }
+            __builtin_ia32_pause();
+        } while (__builtin_ia32_rdtsc() - t0 < end);
+        __asm__ volatile("cli" ::: "memory");
+        __atomic_store_n(&me->polling, false, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&g_polling, 1, __ATOMIC_ACQ_REL);
+        if (found) return;
+    } else if (me->poll_us && g_cpu_count > 1 && g_tsc_hz) __atomic_sub_fetch(&g_polling, 1, __ATOMIC_ACQ_REL);
+    /* (whoever gave us work while we still looked sent no interrupt) */
+    if (!__atomic_load_n(&me->kicked, __ATOMIC_SEQ_CST)) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    if (!g_tsc_hz) return;
+    /* work soon after all: worth a longer look the next time */
+    const uint64_t us = (__builtin_ia32_rdtsc() - t0) / (g_tsc_hz / 1000000);
+    if (me->kicked && us <= POLL_MAX_US) me->poll_us = me->poll_us ? (me->poll_us * 2 > POLL_MAX_US ? POLL_MAX_US : me->poll_us * 2) : POLL_MIN_US;
+    else if (us > POLL_MAX_US) me->poll_us = me->poll_us / 2 < POLL_MIN_US ? 0 : me->poll_us / 2;
+}
+
 static void idle_loop(void *arg) {
     (void)arg;
     for (;;) {
+        Cpu *me = this_cpu();
+        __atomic_store_n(&me->kicked, false, __ATOMIC_SEQ_CST);
         sched_schedule();
-        __asm__ volatile("sti; hlt; cli" ::: "memory");
+        idle_wait(me);
     }
 }
 
@@ -944,7 +992,7 @@ static bool schedule_locked(bool yielding) {
     /* No other core can take prev_thread before this switch is done: they
        all need g_sched_lock, held until the next thread runs. */
     prev_thread->on_cpu = 0;
-    next_thread->on_cpu = cpu->id + 1;
+    next_thread->on_cpu = next_thread->last_cpu = cpu->id + 1;
     cpu->current = next_thread;
 
     // Context switch the Thread-Local Storage (TLS) FS Base
@@ -1229,7 +1277,7 @@ void sched_unblock(Thread *t, int64_t result) {
         t->wake_result = result;
         t->wq = NULL;
         make_ready(t, false);
-        smp_kick_idle();     /* an idle core may run it right away */
+        smp_kick_idle(t->last_cpu);     /* an idle core may run it right away */
     }
     spin_unlock_irqrestore(&g_sched_lock, rflags);
 }

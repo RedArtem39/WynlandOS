@@ -184,7 +184,8 @@ static bool mouse_hw_cursor(void)
 {
     extern bool virtio_gpu_is_active(void);
     extern bool g_quiet_console;
-    return virtio_gpu_is_active() || g_quiet_console;
+    extern void (*g_cursor_module)(uint32_t x, uint32_t y, int hidden);   /* a module's screen has a pointer of its own */
+    return virtio_gpu_is_active() || g_quiet_console || __atomic_load_n(&g_cursor_module, __ATOMIC_ACQUIRE);
 }
 
 static void hide(void)

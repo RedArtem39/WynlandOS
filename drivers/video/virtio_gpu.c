@@ -1446,9 +1446,16 @@ const uint32_t *vgpu_cursor_image(uint32_t *dim, uint32_t *stride)
     return cursor_pixels[0];
 }
 
+/* a loaded module shows the screen (nvidia.ko): the pointer is its. Called
+   from the interrupt handler too; hidden: -1 as it was */
+void (*g_cursor_module)(uint32_t x, uint32_t y, int hidden);
+extern int32_t mouse_get_x(void), mouse_get_y(void);
+
 /* Called from the mouse IRQ on every pointer move. */
 void virtio_gpu_move_cursor(uint32_t x, uint32_t y)
 {
+    void (*own)(uint32_t, uint32_t, int) = __atomic_load_n(&g_cursor_module, __ATOMIC_ACQUIRE);
+    if (own) { own(x, y, -1); return; }
     if (!initialized) {
         extern void simpledrm_move_cursor(uint32_t x, uint32_t y);
         simpledrm_move_cursor(x, y);   /* no virtio-gpu: the GOP framebuffer's pointer */
@@ -1465,6 +1472,8 @@ void virtio_gpu_move_cursor(uint32_t x, uint32_t y)
    look) or on again: an UPDATE_CURSOR to resource 0 hides the plane. */
 void virtio_gpu_cursor_hidden(bool hidden)
 {
+    void (*own)(uint32_t, uint32_t, int) = __atomic_load_n(&g_cursor_module, __ATOMIC_ACQUIRE);
+    if (own) { own((uint32_t)mouse_get_x(), (uint32_t)mouse_get_y(), hidden); return; }
     if (!initialized) {
         extern void simpledrm_cursor_hidden(bool hidden);
         simpledrm_cursor_hidden(hidden);   /* the GOP framebuffer's pointer, or the Intel display's plane */

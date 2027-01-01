@@ -1,0 +1,37 @@
+#!/bin/sh
+# WynlandOS - nvidia-up: an NVIDIA card's driver, before the login screen
+# (service "nvidia"; only an image of your own has the driver:
+# tools/stage_nvidia.sh). boot.cfg nvidia=0: never.
+#
+# A picture that does not come leaves a machine nobody can use. So a note
+# lies on the stick (\logs\nvidia.try) from here until somebody has logged
+# in on the card; a boot that finds one goes without the driver, takes the
+# note away, and the boot after it tries again.
+K=/usr/lib/modules/nvidia.ko
+NOTE=nvidia.try
+say() { echo "nvidia-up: $*" > /dev/kmsg; }
+[ -f "$K" ] || exit 0
+grep -q '^nvidia=0' /etc/wynland/boot.cfg 2>/dev/null && { say "boot.cfg says no"; exit 0; }
+if grep -q '^live=1' /etc/wynland/boot.cfg; then
+    if stick has $NOTE; then
+        say "nobody logged in on the card last time: without it now, with it at the next boot"
+        stick rm $NOTE
+        exit 0
+    fi
+    date > /tmp/$NOTE; stick put /tmp/$NOTE $NOTE || say "no note on the stick"
+fi
+insmod "$K" || exit 1
+n=0
+while [ $n -lt 200 ] && ! dmesg | grep -aq 'nvidia: start: '; do sleep 0.1; n=$((n+1)); done
+if [ ! -e /dev/nvidia0 ]; then say "the card did not start: the firmware's screen stays"; exit 1; fi
+say "the card is up"
+# (on its own from here)
+(
+    while :; do
+        sleep 3
+        ps -eo args 2>/dev/null | grep -a '^[/]usr/bin/zerp2' | grep -avq -- --greeter && break
+    done
+    sleep 5
+    stick rm $NOTE && say "a session on the card: the note is gone"
+) </dev/null >/dev/null 2>&1 &
+exit 0

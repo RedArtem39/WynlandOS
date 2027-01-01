@@ -1,0 +1,78 @@
+#!/usr/bin/python3
+# WynlandOS - prof: what the programs whose command line has WORD spend their
+# time on (as root; kernel/profile.c).
+#
+#   prof [SECONDS [WORD ...]]      10 seconds, everything
+import os, sys, time, collections
+
+NAMES = {0:'read',1:'write',7:'poll',9:'mmap',10:'mprotect',11:'munmap',13:'sigaction',14:'sigprocmask',15:'sigreturn',16:'ioctl',
+ 17:'pread',20:'writev',23:'select',24:'yield',28:'madvise',35:'nanosleep',44:'sendto',45:'recvfrom',46:'sendmsg',47:'recvmsg',
+ 158:'arch_prctl',186:'gettid',202:'futex',228:'clock_gettime',230:'clock_nanosleep',232:'epoll_wait',234:'tgkill',270:'pselect',
+ 271:'ppoll',281:'epoll_pwait',441:'epoll_pwait2',449:'futex_waitv',72:'fcntl',257:'openat',3:'close',61:'wait4'}
+
+def cmdline(pid):
+    try: return open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+    except OSError: return ''
+
+def maps(pid):
+    m = []
+    try:
+        for l in open(f'/proc/{pid}/maps', errors='replace'):
+            f = l.split(None, 5)
+            a, b = (int(x, 16) for x in f[0].split('-'))
+            m.append((a, b, int(f[2], 16), f[5].strip() if len(f) > 5 else '(memory)', f[1]))
+    except (OSError, ValueError): pass
+    return m
+
+def main():
+    secs = float(sys.argv[1]) if len(sys.argv) > 1 else 10
+    words = [w.lower() for w in sys.argv[2:]]
+    trig = lambda c: open('/proc/sysrq-trigger', 'w').write(c)
+    trig('p'); time.sleep(secs / 2)
+    seen = {int(p): (cmdline(p), maps(p)) for p in os.listdir('/proc') if p.isdigit()}   # (some end before we do)
+    time.sleep(secs / 2); trig('q')
+    T, C, R, ms = [], [], [], 1
+    for l in open('/proc/wynprof'):
+        f = l.split()
+        if f[0] == 'M': ms, lost = int(f[1]), int(f[2])
+        elif f[0] == 'T': T.append([int(x) for x in f[1:7]] + [f[7] if len(f) > 7 else ''])
+        elif f[0] == 'C': C.append([int(x) for x in f[1:]])
+        elif f[0] == 'R': R.append([int(x) for x in f[1:]])
+    cmd = {p: cmdline(p) or seen.get(p, ('',))[0] for p in {t[0] for t in T}}
+    want = lambda p: not words or any(w in cmd.get(p, '').lower() for w in words)
+    print(f'prof: {ms} ms, {os.cpu_count()} cores, {lost} not counted')
+    per = collections.Counter()
+    for t in T: per[t[0]] += t[5]
+    print('-- programs (percent of one core)')
+    for p, n in per.most_common(12): print(f'  {100 * n / ms:6.1f}%  {p:6} {cmd[p][:90]}')
+    mp = {p: maps(p) or seen.get(p, ('', []))[1] for p in cmd if want(p)}
+    def where(p, a):
+        if a >> 47: return 'KERNEL', a
+        for s, e, o, n, pr in mp.get(p, ()):
+            if s <= a < e: return os.path.basename(n), a - s + o
+        return '(gone)', a
+    busy = sorted((t for t in T if want(t[0])), key=lambda t: -t[5])
+    calls = collections.defaultdict(list)
+    for c in C: calls[c[1]].append(c)
+    # the busy ones, and those with many calls
+    pick = {t[1] for t in busy[:10]} | {t for t, _ in collections.Counter({t[1]: sum(c[3] for c in calls[t[1]]) for t in busy}).most_common(8)}
+    for p, tid, run, wait, mtx, ticks, name in busy:
+        if tid not in pick: continue
+        print(f'-- thread {tid} of {p} {name}: runs {run / 10 / ms:.1f}%, wants a core {wait / 10 / ms:.1f}%, waits for the kernel\'s locks {mtx / 10 / ms:.1f}%')
+        for _, _, c, n, us, worst, idle in sorted(calls[tid], key=lambda c: -c[4])[:9]:
+            nm = NAMES.get(c & 0xFFFF, str(c & 0xFFFF)) + (f' {c >> 16:04x}' if c & 0xFFFF == 16 else '')
+            print(f'     {nm:18} {n * 1000 / ms:9.1f}/s  {us / 10 / ms:5.1f}%  {us / n:9.1f} us each, worst {worst}' + (f', {idle} by timeout' if idle else ''))
+        mods, spots = collections.Counter(), collections.Counter()
+        for r in R:
+            if r[1] == tid:
+                m, o = where(p, r[2])
+                mods[m] += r[3]; spots[(m, o)] += r[3]
+        tot = sum(mods.values()) or 1
+        print('     in: ' + ', '.join(f'{m} {100 * n / tot:.0f}%' for m, n in mods.most_common(6)))
+        print('     at: ' + ', '.join(f'{m}+{o:#x} {100 * n / tot:.0f}%' for (m, o), n in spots.most_common(8)))
+    k = collections.Counter()
+    for r in R:
+        if r[2] >> 47: k[r[2]] += r[3]
+    print('-- in the kernel, everybody: ' + ', '.join(f'{a:#x} {n}' for a, n in k.most_common(25)))
+
+main()

@@ -88,7 +88,7 @@ static GLuint compile(GLenum type, const char *src)
     return s;
 }
 
-int main(void)
+int main(int argc, char **argv)   /* [SECONDS the last frame is held] */
 {
     LOG("start\n");
     g_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
@@ -97,7 +97,11 @@ int main(void)
     /* 1. discovery */
     drmModeRes *res = drmModeGetResources(g_fd);
     if (!res || res->count_connectors < 1 || res->count_crtcs < 1) { LOG("FAIL: GetResources\n"); return 1; }
-    drmModeConnector *conn = drmModeGetConnector(g_fd, res->connectors[0]);
+    drmModeConnector *conn = NULL;   /* the first with a monitor */
+    for (int i = 0; i < res->count_connectors; i++) {
+        conn = drmModeGetConnector(g_fd, res->connectors[i]);
+        if (conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes) break;
+    }
     if (!conn || conn->connection != DRM_MODE_CONNECTED || conn->count_modes < 1) { LOG("FAIL: GetConnector\n"); return 1; }
     g_conn = conn->connector_id;
     g_crtc = res->crtcs[0];
@@ -189,6 +193,14 @@ int main(void)
             glClear(GL_COLOR_BUFFER_BIT);
             glDisable(GL_SCISSOR_TEST);
         }
+        if (final) {   /* the picture is what was drawn: the triangle's middle, a corner */
+            unsigned char a[4] = { 0 }, b[4] = { 0 };
+            glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, a);
+            glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b);
+            const int good = a[1] > 200 && a[0] < 60 && b[2] > 60 && b[1] < 60;
+            LOG("%s pixels: middle %u,%u,%u corner %u,%u,%u\n", good ? "PASS" : "FAIL", a[0], a[1], a[2], b[0], b[1], b[2]);
+            if (!good) return 1;
+        }
         if (!eglSwapBuffers(dpy, surf)) { LOG("FAIL: eglSwapBuffers 0x%x\n", eglGetError()); return 1; }
         struct gbm_bo *bo = gbm_surface_lock_front_buffer(gs);
         uint32_t fb = bo ? fb_for_bo(bo) : 0;
@@ -224,7 +236,7 @@ int main(void)
     LOG("PASS %d GPU frames page-flipped in %ld ms: %.1f fps\n", shown, dt, dt ? shown * 1000.0 / dt : 0.0);
 
     LOG("holding the final frame for a screenshot\n");
-    sleep(20);
+    sleep(argc > 1 ? atoi(argv[1]) : 20);
     drmModeSetCrtc(g_fd, g_crtc, 0, 0, 0, NULL, 0, NULL); /* the console comes back */
     LOG("DONE\n");
     return 0;

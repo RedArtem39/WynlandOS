@@ -27,13 +27,20 @@ typedef struct ModDevOps {
        taken, for a frame that counts them. Before the address space's lock
        is taken. 0 or -errno (then nothing is held) */
     int64_t (*mmap)(void *file, uint64_t offset, uint64_t pages, uint32_t prot, uint64_t *pte);
+    /* the bytes read or -errno; waits itself unless nonblock */
+    int64_t (*read)(void *file, uint64_t ubuf, uint64_t len, bool nonblock);
 } ModDevOps;
 
 /* rdev: major << 8 | minor. false: no room */
 bool moddev_add(const char *path, uint32_t rdev, const ModDevOps *ops, void *dev);
 bool moddev_text(const char *path, int (*text)(char *out, size_t cap));
+/* a file of these ops without a path (a shared buffer, a fence), as a number
+   of the calling process; size: what lseek() to its end says. The number, or
+   -errno (then `file` is still the caller's) */
+int moddev_fd(const ModDevOps *ops, const char *name, void *file, uint64_t size, bool cloexec);
 
 /* ---- for the rest of the kernel ---- */
+bool moddev_is_text(const char *path);
 bool moddev_path(const char *path, uint32_t *rdev);          /* a device's */
 VfsFile *moddev_open(const char *path, uint32_t flags, int64_t *err);
 int  moddev_read_text(const char *path, char *out, size_t cap);   /* its length, -1: no such file */
@@ -41,6 +48,7 @@ void moddev_get(uint32_t no);
 void moddev_put(uint32_t no, bool can_sleep);
 int64_t  moddev_ioctl(uint32_t no, uint32_t request, uint64_t arg);
 uint32_t moddev_poll(uint32_t no, WaitQueue **wq);
+int64_t  moddev_read(uint32_t no, uint64_t ubuf, uint64_t len, bool nonblock);
 uint32_t moddev_rdev(uint32_t no);
 /* entries for mmap(), kfree() them; NULL: *err */
 uint64_t *moddev_mmap(uint32_t no, uint64_t offset, uint64_t pages, uint32_t prot, int64_t *err);
