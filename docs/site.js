@@ -227,7 +227,7 @@
     /* the manul puts on a hat */
     [['.mascot', 'mascot-ny'], ['.sleeper', 'manul-sleep-ny']].forEach(function (p) {
       var box = document.querySelector(p[0]); if (!box) return;
-      box.querySelector('source').srcset = p[1] + '.png?v=17'; box.querySelector('img').src = p[1] + '.gif?v=17';
+      box.querySelector('source').srcset = p[1] + '.png?v=18'; box.querySelector('img').src = p[1] + '.gif?v=18';
     });
 
     /* greeting beside the first chip */
@@ -499,7 +499,7 @@
     var pvb = c.querySelector('[data-prev]'), nxb = c.querySelector('[data-next]'), dots = c.querySelector('.dots');
     function sizes() {
       var W = track.clientWidth + GAP, narrow = W < 640;
-      var L = W * (narrow ? .7 : .58), M = W * (narrow ? .2 : .28), S = W - L - M;
+      var L = W * (narrow ? .87 : .72), M = W * (narrow ? .13 : .19), S = Math.max(0, W - L - M);
       return [L, M, S];
     }
     function state(p, K) { /* widths at an integer position p */
@@ -512,6 +512,7 @@
     function layout() {
       var K = sizes(), p = Math.max(0, Math.min(n - 1, P.x)), a = Math.floor(p), b = Math.min(n - 1, a + 1), f = p - a;
       var wa = state(a, K), wb = state(b, K);
+      track.style.height = ((K[0] - GAP) * 9 / 16).toFixed(1) + 'px'; /* the open picture is a whole 16:9 screen */
       items.forEach(function (it, i) {
         var w = wa[i] + (wb[i] - wa[i]) * f;
         it.style.width = w.toFixed(2) + 'px';
