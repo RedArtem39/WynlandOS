@@ -140,9 +140,11 @@ h3, .title-l { font-size: 22px; line-height: 28px; font-weight: 650; margin: 0 0
 .ny-chip { padding-left: 12px; background: #ffd75e; color: #3a2a00; }
 .ny-chip .ms { font-size: 20px; }
 .ny-lights { position: absolute; left: 0; top: 0; pointer-events: none; z-index: -1; transform-origin: 0 0; }
-.ny-wire { fill: none; stroke: color-mix(in srgb, var(--md-on-primary-container) 55%, transparent); stroke-width: 2; }
-.ny-bulb { animation: ny-blink 3.2s ease-in-out infinite; animation-delay: calc(var(--k) * -.8s); }
-@keyframes ny-blink { 50% { opacity: .35; } }
+.ny-cable { fill: none; stroke: #123524; stroke-width: 3; }
+.ny-lit { animation: ny-light 3.6s linear infinite; animation-delay: calc(var(--k) * -.9s); }
+@keyframes ny-light { 0%, 55% { opacity: 1; } 68%, 87% { opacity: .08; } 100% { opacity: 1; } }
+.ny-sway { animation: ny-sway 4.5s ease-in-out infinite alternate; animation-delay: calc(var(--k) * -1.7s); }
+@keyframes ny-sway { from { transform: rotate(-5deg); } to { transform: rotate(5deg); } }
 .ny-snow { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: -1; }
 .ny .bkl-main { position: relative; overflow: hidden; isolation: isolate; }
 /* the hat fills the top of the square, so the cat needs less of a lift */
@@ -301,7 +303,7 @@ html[data-lang="ru"] [data-l="en"], html[data-lang="en"] [data-l="ru"] { display
   .dots { gap: 4px; }
   .dots i { width: 6px; height: 6px; }
   .dots i.on { width: 20px; }
-  .ny-lights { transform: scale(.6); }
+  .ny-lights { transform: scale(.62); }
   .fab { bottom: 96px; }
   .hero, .pagehero { grid-template-columns: minmax(0, 1fr); border-radius: var(--r-xli); }
   ::view-transition-group(hero) { border-radius: var(--r-xli); }

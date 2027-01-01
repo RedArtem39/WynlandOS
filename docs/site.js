@@ -238,22 +238,26 @@
       chip.after(hi);
     }
 
-    /* a string of lights along the top of the hero; the bulbs are Material shapes */
-    function bulb(name, x, y, size, c, k) {
-      var r = SHAPES[name], d = '';
-      for (var j = 0; j < N; j += 4) d += (j ? 'L' : 'M') + (x + r[j] * size * Math.cos(j / N * TAU)).toFixed(1) + ' ' + (y + r[j] * size * Math.sin(j / N * TAU)).toFixed(1);
-      return '<path class="ny-bulb" style="--k:' + k + '" fill="' + c + '" d="' + d + 'Z"/>';
+    /* fairy lights along the top of the hero: a cable in swags, sockets, glass bulbs that light up in turn */
+    var COL = ['#ff4d4d', '#ffd23f', '#3ddc84', '#ff7ad9'], L = 150, SAG = 72;
+    var defs = COL.map(function (c, i) {
+      return '<radialGradient id="ny-g' + i + '"><stop offset="0" stop-color="' + c + '" stop-opacity=".75"/><stop offset=".45" stop-color="' + c + '" stop-opacity=".28"/><stop offset="1" stop-color="' + c + '" stop-opacity="0"/></radialGradient>';
+    }).join('');
+    var GLASS = 'd="M-3.5 5C-9.5 11-7.5 22 0 23C7.5 22 9.5 11 3.5 5Z"', cable = '', bulbs = '', k = 0;
+    for (var s = 0; s < 9; s++) { /* 9 swags of 150 cover the widest hero */
+      cable += 'M' + s * L + ' -2Q' + (s + .5) * L + ' ' + (SAG / 2 - 2) + ' ' + (s + 1) * L + ' -2';
+      [.13, .38, .62, .87].forEach(function (t) {
+        var i = k % 4, tilt = -Math.atan(SAG * (1 - 2 * t) / L) * 180 / Math.PI * .5; /* leans out a little where the cable is steep */
+        bulbs += '<g transform="translate(' + ((s + t) * L).toFixed(1) + ' ' + (SAG * t * (1 - t) - 2).toFixed(1) + ') rotate(' + tilt.toFixed(1) + ')"><g class="ny-sway" style="--k:' + k % 5 + '">' +
+          '<path ' + GLASS + ' fill="' + COL[i] + '" opacity=".4"/>' +
+          '<g class="ny-lit" style="--k:' + i + '"><circle cy="14" r="24" fill="url(#ny-g' + i + ')"/><path ' + GLASS + ' fill="' + COL[i] + '"/><ellipse cy="16" rx="3.4" ry="4.6" fill="#fff" opacity=".65"/></g>' +
+          '<path d="M-4.5 9.5Q-5.5 13-4.6 16" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" opacity=".7"/>' +
+          '<rect x="-4" y="-2" width="8" height="8" rx="1.8" fill="#123524"/><path d="M-4 1.2H4M-4 3.6H4" stroke="#2c6b4a" stroke-width="1"/></g></g>';
+        k++;
+      });
     }
-    var COL = ['#ffd75e', '#ff8a80', '#8ff0a4', '#ffffff'], KIND = ['cookie9', 'sunny', 'circle', 'clover4', 'pentagon'];
     document.querySelectorAll('.hero, .pagehero').forEach(function (h) {
-      var wire = '', lights = '', k = 0, L = 150;
-      for (var s = 0; s < 9; s++) { /* 9 x 150 covers the widest hero */
-        wire += 'M' + s * L + ' -2Q' + (s * L + L / 2) + ' 42 ' + (s + 1) * L + ' -2';
-        [.2, .5, .8].forEach(function (t) {
-          lights += bulb(KIND[k % 5], (s + t) * L, -2 + 88 * t * (1 - t) + 8, 8, COL[k % 4], k % 4); k++;
-        });
-      }
-      h.insertAdjacentHTML('beforeend', '<svg class="ny-lights" width="1350" height="44" viewBox="0 0 1350 44" aria-hidden="true"><path class="ny-wire" d="' + wire + '"/>' + lights + '</svg>');
+      h.insertAdjacentHTML('beforeend', '<svg class="ny-lights" width="1350" height="64" viewBox="0 0 1350 64" aria-hidden="true"><defs>' + defs + '</defs><path class="ny-cable" d="' + cable + '"/>' + bulbs + '</svg>');
     });
 
     /* square snowflakes, in the manul's pixel style, behind the text */
