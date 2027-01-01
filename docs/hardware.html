@@ -15,8 +15,8 @@
   if (t === 'light' || t === 'dark') d.dataset.theme = t;
 })();
 </script>
-<link rel="stylesheet" href="theme.css?v=19">
-<link rel="stylesheet" href="styles.css?v=19">
+<link rel="stylesheet" href="theme.css?v=20">
+<link rel="stylesheet" href="styles.css?v=20">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -29,7 +29,7 @@
 <header class="top">
   <div class="wrap bar">
     <a class="brand rip" href="index.html"><img src="icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
-    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="hardware.html" aria-current="page"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a></nav>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="hardware.html" aria-current="page"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="wiki/index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
     <div class="actions">
       <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
       <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
@@ -56,12 +56,12 @@
   <section class="sec">
     <h2 class="reveal"><span data-l="ru">Ноутбук, ПК и QEMU</span><span data-l="en">Laptop, PC and QEMU</span></h2>
     <div class="tbl reveal" tabindex="0">
-      <table>
+      <table class="hw">
         <thead><tr><th><span data-l="ru">Часть</span><span data-l="en">Part</span></th><th>ASUS VivoBook 15<small>Intel i3-1115G4</small></th><th><span data-l="ru">Настольный ПК</span><span data-l="en">Desktop PC</span><small>Ryzen 5 7600X, B650, RTX 5060</small></th><th>QEMU<small><span data-l="ru">виртуальная машина</span><span data-l="en">virtual machine</span></small></th></tr></thead>
         <tbody>
           <tr><td><span data-l="ru">Загрузка с флешки</span><span data-l="en">Boot from a stick</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">образ диска</span><span data-l="en">disk image</span></td></tr>
           <tr><td><span data-l="ru">Экран</span><span data-l="en">Screen</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td></tr>
-          <tr><td><span data-l="ru">3D-ускорение</span><span data-l="en">3D acceleration</span></td><td><span data-l="ru">Intel: OpenGL ES 3.2 и Vulkan</span><span data-l="en">Intel: OpenGL ES 3.2 and Vulkan</span></td><td><span data-l="ru">NVIDIA GeForce RTX 5060: работает</span><span data-l="en">NVIDIA GeForce RTX 5060: works</span></td><td><span data-l="ru">OpenGL через virgl</span><span data-l="en">OpenGL through virgl</span></td></tr>
+          <tr><td><span data-l="ru">3D-ускорение</span><span data-l="en">3D acceleration</span></td><td><span data-l="ru">Intel: OpenGL ES 3.2 и Vulkan</span><span data-l="en">Intel: OpenGL ES 3.2 and Vulkan</span></td><td><span data-l="ru">NVIDIA GeForce RTX 5060: работает в <a href="wiki/build.html#образ-с-nvidia">своём образе</a></span><span data-l="en">NVIDIA GeForce RTX 5060: works in <a href="wiki/build.html#an-image-with-nvidia">your own image</a></span></td><td><span data-l="ru">OpenGL через virgl</span><span data-l="en">OpenGL through virgl</span></td></tr>
           <tr><td><span data-l="ru">USB: клавиатура, мышь, флешка</span><span data-l="en">USB: keyboard, mouse, stick</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td><td><span data-l="ru">работает</span><span data-l="en">works</span></td></tr>
           <tr><td>Wi-Fi</td><td><span data-l="ru">Intel AX201, 2.4 и 5 ГГц, WPA2</span><span data-l="en">Intel AX201, 2.4 and 5 GHz, WPA2</span></td><td><span data-l="ru">не проверялся</span><span data-l="en">not tried</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td></tr>
           <tr><td><span data-l="ru">Проводная сеть</span><span data-l="en">Wired network</span></td><td><span data-l="ru">нет</span><span data-l="en">no</span></td><td><span data-l="ru">Realtek RTL8125B, 2.5 Гбит/с</span><span data-l="en">Realtek RTL8125B, 2.5 Gbit/s</span></td><td>virtio-net</td></tr>
@@ -125,6 +125,6 @@ make live</code></pre><button type="button" class="icon-btn copy rip" data-copy 
     <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
   </div>
 </footer>
-<script src="site.js?v=19"></script>
+<script src="site.js?v=20"></script>
 </body>
 </html>

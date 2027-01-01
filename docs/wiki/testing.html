@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Тесты и отладка / Testing and debugging · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html" aria-current="page"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a><div class="wk-toc"><a data-l="ru" href="#автотесты-в-qemu">Автотесты в QEMU</a><a data-l="ru" href="#параметры-загрузки">Параметры загрузки</a><a data-l="ru" href="#журнал-ядра">Журнал ядра</a><a data-l="ru" href="#gdb">GDB</a><a data-l="ru" href="#проверка-на-настоящем-железе">Проверка на настоящем железе</a><a data-l="ru" href="#новое-ядро-без-перезаписи-флешки">Новое ядро без перезаписи флешки</a><a data-l="ru" href="#свой-тест">Свой тест</a><a data-l="en" href="#autotests-in-qemu">Autotests in QEMU</a><a data-l="en" href="#boot-options">Boot options</a><a data-l="en" href="#the-kernel-log">The kernel log</a><a data-l="en" href="#gdb-en">GDB</a><a data-l="en" href="#testing-on-real-hardware">Testing on real hardware</a><a data-l="en" href="#a-new-kernel-without-writing-the-stick-again">A new kernel without writing the stick again</a><a data-l="en" href="#your-own-test">Your own test</a></div></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html" aria-current="page"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a><div class="wk-toc"><a data-l="ru" href="#автотесты-в-qemu">Автотесты в QEMU</a><a data-l="ru" href="#параметры-загрузки">Параметры загрузки</a><a data-l="ru" href="#журнал-ядра">Журнал ядра</a><a data-l="ru" href="#gdb">GDB</a><a data-l="ru" href="#проверка-на-настоящем-железе">Проверка на настоящем железе</a><a data-l="ru" href="#новое-ядро-без-перезаписи-флешки">Новое ядро без перезаписи флешки</a><a data-l="ru" href="#свой-тест">Свой тест</a><a data-l="en" href="#autotests-in-qemu">Autotests in QEMU</a><a data-l="en" href="#boot-options">Boot options</a><a data-l="en" href="#the-kernel-log">The kernel log</a><a data-l="en" href="#gdb-en">GDB</a><a data-l="en" href="#testing-on-real-hardware">Testing on real hardware</a><a data-l="en" href="#a-new-kernel-without-writing-the-stick-again">A new kernel without writing the stick again</a><a data-l="en" href="#your-own-test">Your own test</a></div></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="автотесты-в-qemu">Автотесты в QEMU</h2>
+<div class="code"><pre><code>make run-gl AUTOTEST=1           # все
+make run-gl AUTOTEST=sh          # только оболочка и инструменты
+make run-gl AUTOTEST=1 SMP=1     # на одном ядре</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Вместо рабочего стола запускаются тестовые программы, результат виден в терминале. Изменение ядра должно проходить и на 4 ядрах, и на 1.</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Тест</th><th>Что проверяет</th></tr></thead><tbody><tr><td><code>forktest</code></td><td>процессы, память, сигналы</td></tr><tr><td><code>shtest</code></td><td>инструменты, Python, Node.js, аккаунты, пакеты</td></tr><tr><td><code>sandboxtest</code></td><td>песочницы</td></tr><tr><td><code>gltest</code>, <code>kmstest</code></td><td>видео</td></tr><tr><td><code>sndtest</code>, <code>pwtest</code></td><td>звук</td></tr><tr><td><code>gsttest</code>, <code>wpetest</code></td><td>медиа и браузер</td></tr></tbody></table></div>
+<h2 id="параметры-загрузки">Параметры загрузки</h2>
+<p>Задаются при сборке, несколько разделяются <code>\n</code>:</p>
+<div class="code"><pre><code>make run-gl BOOT_EXTRA='lockdep=1\nstrace=fish'
+make live LIVE_EXTRA='lockdep=1'</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Параметр</th><th>Что делает</th></tr></thead><tbody><tr><td><code>strace=ИМЯ</code></td><td>пишет в журнал системные вызовы программы</td></tr><tr><td><code>strace=ИМЯ:fail</code></td><td>только неудачные обращения к путям</td></tr><tr><td><code>lockdep=1</code></td><td>проверяет порядок блокировок</td></tr><tr><td><code>nvidia=0</code></td><td>не загружать драйвер NVIDIA</td></tr><tr><td><code>rge=0</code></td><td>не загружать драйвер RTL8125B</td></tr><tr><td><code>netlog=IP:ПОРТ</code></td><td>отправляет журнал ядра по сети</td></tr></tbody></table></div>
+<h2 id="журнал-ядра">Журнал ядра</h2>
+<ul><li>В QEMU: прямо в терминале</li><li>В системе: <code>dmesg</code></li><li>После сбоя на железе: папка <code>logs</code> на флешке, <a href="troubleshooting.html#логи">подробнее</a></li></ul>
+<h2 id="gdb">GDB</h2>
+<div class="code"><pre><code>make debug
+# в другом терминале
+gdb build/kernel.elf -ex 'target remote localhost:1234'</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="проверка-на-настоящем-железе">Проверка на настоящем железе</h2>
+<p>Флешку перезаписывать не нужно: тесты и ядро приходят по сети с компьютера разработчика.</p>
+<p><strong>На компьютере разработчика</strong></p>
+<ol><li>Собрать образ со своим адресом: <code>make live NETLOG=IP:5140</code></li><li>Положить программу теста в <code>build/devhost</code>.</li><li><p>Добавить строку в <code>build/devhost/tests.txt</code>: номер, программа, аргументы.</p>
+<div class="code"><pre><code>1 mytest --quick</code></pre></div>
+</li><li>Запустить <code>python3 tools/devhost.py</code>.</li></ol>
+<p><strong>На проверяемой машине</strong></p>
+<div class="code"><pre><code>test-wyn        # список тестов
+test-wyn 1      # запустить тест 1</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Отчёт и журнал ядра появятся в <code>build/netlog</code>.</p>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p><code>devhost.py</code> открывает папку всем в локальной сети без пароля. Запускай его только в своей сети.</p>
+</div></div>
+<h2 id="новое-ядро-без-перезаписи-флешки">Новое ядро без перезаписи флешки</h2>
+<div class="code"><pre><code>make devkernel      # на компьютере разработчика
+test-wyn k          # на проверяемой машине, потом перезагрузка</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Если новое ядро не грузится, при старте нажми любую клавишу в первые 2 секунды: загрузится ядро самой флешки.</p>
+<h2 id="свой-тест">Свой тест</h2>
+<p>Тест должен завершаться с кодом 0 при успехе и печатать, что именно не сошлось. Вместе с изменением ядра присылай и тест к нему. Правила: <a href="https://github.com/RedArtem39/WynlandOS/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+</div>
+<div data-l="en" lang="en">
+<h2 id="autotests-in-qemu">Autotests in QEMU</h2>
+<div class="code"><pre><code>make run-gl AUTOTEST=1           # all
+make run-gl AUTOTEST=sh          # only the shell and tools
+make run-gl AUTOTEST=1 SMP=1     # on one core</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Test programs run instead of the desktop, and the result is shown in the terminal. A kernel change must pass on 4 cores and on 1.</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Test</th><th>What it checks</th></tr></thead><tbody><tr><td><code>forktest</code></td><td>processes, memory, signals</td></tr><tr><td><code>shtest</code></td><td>tools, Python, Node.js, accounts, packages</td></tr><tr><td><code>sandboxtest</code></td><td>sandboxes</td></tr><tr><td><code>gltest</code>, <code>kmstest</code></td><td>graphics</td></tr><tr><td><code>sndtest</code>, <code>pwtest</code></td><td>sound</td></tr><tr><td><code>gsttest</code>, <code>wpetest</code></td><td>media and the browser</td></tr></tbody></table></div>
+<h2 id="boot-options">Boot options</h2>
+<p>They are set at build time; separate several with <code>\n</code>:</p>
+<div class="code"><pre><code>make run-gl BOOT_EXTRA='lockdep=1\nstrace=fish'
+make live LIVE_EXTRA='lockdep=1'</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Option</th><th>What it does</th></tr></thead><tbody><tr><td><code>strace=NAME</code></td><td>logs a program's system calls</td></tr><tr><td><code>strace=NAME:fail</code></td><td>only failed calls that take a path</td></tr><tr><td><code>lockdep=1</code></td><td>checks the locking order</td></tr><tr><td><code>nvidia=0</code></td><td>do not load the NVIDIA driver</td></tr><tr><td><code>rge=0</code></td><td>do not load the RTL8125B driver</td></tr><tr><td><code>netlog=IP:PORT</code></td><td>sends the kernel log over the network</td></tr></tbody></table></div>
+<h2 id="the-kernel-log">The kernel log</h2>
+<ul><li>In QEMU: right in the terminal</li><li>In the system: <code>dmesg</code></li><li>After a crash on real hardware: the <code>logs</code> folder on the stick, <a href="troubleshooting.html#logs">more</a></li></ul>
+<h2 id="gdb-en">GDB</h2>
+<div class="code"><pre><code>make debug
+# in another terminal
+gdb build/kernel.elf -ex 'target remote localhost:1234'</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="testing-on-real-hardware">Testing on real hardware</h2>
+<p>There is no need to write the stick again: tests and kernels come over the network from the developer's computer.</p>
+<p><strong>On the developer's computer</strong></p>
+<ol><li>Build an image with your address: <code>make live NETLOG=IP:5140</code></li><li>Put the test program in <code>build/devhost</code>.</li><li><p>Add a line to <code>build/devhost/tests.txt</code>: number, program, arguments.</p>
+<div class="code"><pre><code>1 mytest --quick</code></pre></div>
+</li><li>Run <code>python3 tools/devhost.py</code>.</li></ol>
+<p><strong>On the machine being tested</strong></p>
+<div class="code"><pre><code>test-wyn        # list the tests
+test-wyn 1      # run test 1</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>The report and the kernel log appear in <code>build/netlog</code>.</p>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p><code>devhost.py</code> opens the folder to everyone on the local network without a password. Run it only on your own network.</p>
+</div></div>
+<h2 id="a-new-kernel-without-writing-the-stick-again">A new kernel without writing the stick again</h2>
+<div class="code"><pre><code>make devkernel      # on the developer's computer
+test-wyn k          # on the machine being tested, then reboot</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>If the new kernel does not boot, press any key in the first 2 seconds at startup: the stick's own kernel is loaded.</p>
+<h2 id="your-own-test">Your own test</h2>
+<p>A test should exit with 0 on success and print exactly what did not match. Send a test together with a kernel change. Rules: <a href="https://github.com/RedArtem39/WynlandOS/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="desktop.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></span></a><span></span></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

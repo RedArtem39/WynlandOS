@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Железо / Hardware · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html" aria-current="page"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><div class="wk-toc"><a data-l="ru" href="#где-проверено-040">Где проверено (0.4.0)</a><a data-l="ru" href="#видеокарты">Видеокарты</a><a data-l="ru" href="#сеть">Сеть</a><a data-l="ru" href="#чего-нет">Чего нет</a><a data-l="en" href="#tested-on-040">Tested on (0.4.0)</a><a data-l="en" href="#graphics-cards">Graphics cards</a><a data-l="en" href="#network">Network</a><a data-l="en" href="#not-supported">Not supported</a></div><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html" aria-current="page"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><div class="wk-toc"><a data-l="ru" href="#где-проверено-040">Где проверено (0.4.0)</a><a data-l="ru" href="#видеокарты">Видеокарты</a><a data-l="ru" href="#сеть">Сеть</a><a data-l="ru" href="#чего-нет">Чего нет</a><a data-l="en" href="#tested-on-040">Tested on (0.4.0)</a><a data-l="en" href="#graphics-cards">Graphics cards</a><a data-l="en" href="#network">Network</a><a data-l="en" href="#not-supported">Not supported</a></div><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Железо</span><span data-l="en">Hardware</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="где-проверено-040">Где проверено (0.4.0)</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th></th><th>Ноутбук ASUS Vivobook 15 (i3-1115G4)</th><th>ПК (Ryzen 5 7600X, плата B650)</th></tr></thead><tbody><tr><td>Загрузка с флешки</td><td>✅</td><td>✅</td></tr><tr><td>Экран</td><td>✅</td><td>✅ без ускорения</td></tr><tr><td>3D</td><td>✅ Intel: OpenGL ES 3.2, Vulkan</td><td>NVIDIA RTX 5060: только в <a href="build.html#образ-с-nvidia">своём образе</a></td></tr><tr><td>USB: клавиатура, мышь, флешка</td><td>✅</td><td>✅</td></tr><tr><td>Wi-Fi</td><td>✅ Intel AX201, 2,4 и 5 ГГц</td><td>не проверялся</td></tr><tr><td>Проводная сеть</td><td>нет порта</td><td>✅ Realtek RTL8125B</td></tr><tr><td>Интернет через USB-модем Android</td><td>✅</td><td>не проверялся</td></tr><tr><td>Звук</td><td>✅ Intel HD Audio</td><td>не проверялся</td></tr><tr><td>Батарея, крышка, клавиши Fn</td><td>✅</td><td>не нужно</td></tr></tbody></table></div>
+<p>Другое железо может заработать, но не проверялось.</p>
+<h2 id="видеокарты">Видеокарты</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Карта</th><th>Состояние</th></tr></thead><tbody><tr><td>Intel Tiger Lake</td><td>ускорение есть</td></tr><tr><td>NVIDIA RTX 5060</td><td>ускорение есть, но драйвера нет в готовом образе 0.4.0: нужно <a href="build.html#образ-с-nvidia">собрать свой</a></td></tr><tr><td>Остальные</td><td>картинка есть, ускорения нет</td></tr></tbody></table></div>
+<h2 id="сеть">Сеть</h2>
+<ul><li>Wi-Fi: Intel AX201, только WPA2</li><li>Ethernet: только Realtek RTL8125B</li><li>Запасной вариант: телефон Android в режиме USB-модема</li></ul>
+<h2 id="чего-нет">Чего нет</h2>
+<ul><li>Сон</li><li>Bluetooth</li><li>Тачпад (нужна мышь)</li><li>IPv6</li><li>32-битные программы</li><li>Установка на внутренний диск</li></ul>
+</div>
+<div data-l="en" lang="en">
+<h2 id="tested-on-040">Tested on (0.4.0)</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th></th><th>ASUS Vivobook 15 laptop (i3-1115G4)</th><th>Desktop PC (Ryzen 5 7600X, B650 board)</th></tr></thead><tbody><tr><td>Boot from USB</td><td>✅</td><td>✅</td></tr><tr><td>Display</td><td>✅</td><td>✅ no acceleration</td></tr><tr><td>3D</td><td>✅ Intel: OpenGL ES 3.2, Vulkan</td><td>NVIDIA RTX 5060: only in <a href="build.html#an-image-with-nvidia">your own image</a></td></tr><tr><td>USB: keyboard, mouse, stick</td><td>✅</td><td>✅</td></tr><tr><td>Wi-Fi</td><td>✅ Intel AX201, 2.4 and 5 GHz</td><td>not tested</td></tr><tr><td>Ethernet</td><td>no port</td><td>✅ Realtek RTL8125B</td></tr><tr><td>Android USB tethering</td><td>✅</td><td>not tested</td></tr><tr><td>Sound</td><td>✅ Intel HD Audio</td><td>not tested</td></tr><tr><td>Battery, lid, Fn keys</td><td>✅</td><td>not needed</td></tr></tbody></table></div>
+<p>Other hardware may work but has not been tested.</p>
+<h2 id="graphics-cards">Graphics cards</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Card</th><th>State</th></tr></thead><tbody><tr><td>Intel Tiger Lake</td><td>accelerated</td></tr><tr><td>NVIDIA RTX 5060</td><td>accelerated, but the ready 0.4.0 image does not have the driver: <a href="build.html#an-image-with-nvidia">build your own</a></td></tr><tr><td>Others</td><td>picture works, no acceleration</td></tr></tbody></table></div>
+<h2 id="network">Network</h2>
+<ul><li>Wi-Fi: Intel AX201, WPA2 only</li><li>Ethernet: Realtek RTL8125B only</li><li>Fallback: an Android phone with USB tethering</li></ul>
+<h2 id="not-supported">Not supported</h2>
+<ul><li>Sleep</li><li>Bluetooth</li><li>Touchpads (use a mouse)</li><li>IPv6</li><li>32-bit programs</li><li>Installing to an internal disk</li></ul>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="install.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></span></a><a class="wk-step rip next" href="first-steps.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

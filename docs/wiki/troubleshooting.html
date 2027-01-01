@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Если что-то не работает / Troubleshooting · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html" aria-current="page"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><div class="wk-toc"><a data-l="ru" href="#не-загружается">Не загружается</a><a data-l="ru" href="#нет-сети">Нет сети</a><a data-l="ru" href="#сайты-не-открываются-ошибка-сертификата">Сайты не открываются, ошибка сертификата</a><a data-l="ru" href="#время-сдвинуто-на-несколько-часов">Время сдвинуто на несколько часов</a><a data-l="ru" href="#картинка-тормозит">Картинка тормозит</a><a data-l="ru" href="#команда-пропала-после-перезагрузки">Команда пропала после перезагрузки</a><a data-l="ru" href="#пропали-последние-файлы">Пропали последние файлы</a><a data-l="ru" href="#ноутбук-греется">Ноутбук греется</a><a data-l="ru" href="#служба-не-работает">Служба не работает</a><a data-l="ru" href="#логи">Логи</a><a data-l="ru" href="#как-сообщить-о-проблеме">Как сообщить о проблеме</a><a data-l="en" href="#it-does-not-boot">It does not boot</a><a data-l="en" href="#no-network">No network</a><a data-l="en" href="#sites-do-not-open-certificate-errors">Sites do not open, certificate errors</a><a data-l="en" href="#the-time-is-off-by-some-hours">The time is off by some hours</a><a data-l="en" href="#the-picture-is-slow">The picture is slow</a><a data-l="en" href="#a-command-is-gone-after-a-reboot">A command is gone after a reboot</a><a data-l="en" href="#the-latest-files-are-gone">The latest files are gone</a><a data-l="en" href="#the-laptop-runs-warm">The laptop runs warm</a><a data-l="en" href="#a-service-does-not-work">A service does not work</a><a data-l="en" href="#logs">Logs</a><a data-l="en" href="#reporting-a-problem">Reporting a problem</a></div><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html" aria-current="page"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><div class="wk-toc"><a data-l="ru" href="#не-загружается">Не загружается</a><a data-l="ru" href="#нет-сети">Нет сети</a><a data-l="ru" href="#сайты-не-открываются-ошибка-сертификата">Сайты не открываются, ошибка сертификата</a><a data-l="ru" href="#время-сдвинуто-на-несколько-часов">Время сдвинуто на несколько часов</a><a data-l="ru" href="#картинка-тормозит">Картинка тормозит</a><a data-l="ru" href="#команда-пропала-после-перезагрузки">Команда пропала после перезагрузки</a><a data-l="ru" href="#пропали-последние-файлы">Пропали последние файлы</a><a data-l="ru" href="#ноутбук-греется">Ноутбук греется</a><a data-l="ru" href="#служба-не-работает">Служба не работает</a><a data-l="ru" href="#логи">Логи</a><a data-l="ru" href="#как-сообщить-о-проблеме">Как сообщить о проблеме</a><a data-l="en" href="#it-does-not-boot">It does not boot</a><a data-l="en" href="#no-network">No network</a><a data-l="en" href="#sites-do-not-open-certificate-errors">Sites do not open, certificate errors</a><a data-l="en" href="#the-time-is-off-by-some-hours">The time is off by some hours</a><a data-l="en" href="#the-picture-is-slow">The picture is slow</a><a data-l="en" href="#a-command-is-gone-after-a-reboot">A command is gone after a reboot</a><a data-l="en" href="#the-latest-files-are-gone">The latest files are gone</a><a data-l="en" href="#the-laptop-runs-warm">The laptop runs warm</a><a data-l="en" href="#a-service-does-not-work">A service does not work</a><a data-l="en" href="#logs">Logs</a><a data-l="en" href="#reporting-a-problem">Reporting a problem</a></div><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="не-загружается">Не загружается</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Что видно</th><th>Что делать</th></tr></thead><tbody><tr><td>Флешки нет в меню загрузки</td><td>Записать заново в режиме <strong>DD</strong>, включить загрузку UEFI</td></tr><tr><td>Ошибка подписи или Secure Boot</td><td>Выключить Secure Boot</td></tr><tr><td><code>not enough memory</code></td><td>Нужно 16 ГБ памяти</td></tr><tr><td><code>reading the system failed</code></td><td>Проверить контрольную сумму, записать заново, сменить порт или флешку</td></tr><tr><td>Долго стоит на заставке</td><td>Нажать любую клавишу: появится текст загрузки</td></tr></tbody></table></div>
+<h2 id="нет-сети">Нет сети</h2>
+<ol><li>Проверить, что карта есть в списке <a href="hardware.html">железа</a>.</li><li>Wi-Fi: сеть должна поддерживать WPA2. Сети только с WPA3 не работают.</li><li>Подключить телефон Android как USB-модем.</li></ol>
+<h2 id="сайты-не-открываются-ошибка-сертификата">Сайты не открываются, ошибка сертификата</h2>
+<p>Проверить дату командой <code>date</code>. Она берётся из часов компьютера.</p>
+<h2 id="время-сдвинуто-на-несколько-часов">Время сдвинуто на несколько часов</h2>
+<p><code>timezone Регион/Город</code></p>
+<h2 id="картинка-тормозит">Картинка тормозит</h2>
+<p>На видеокартах без ускорения рисует процессор. Список карт: <a href="hardware.html">железо</a>.</p>
+<h2 id="команда-пропала-после-перезагрузки">Команда пропала после перезагрузки</h2>
+<p>Известная ошибка 0.4.0 у части пакетов из <code>leaf</code>. Поставить заново:</p>
+<div class="code"><pre><code>leaf remove ПАКЕТ
+leaf install ПАКЕТ</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="пропали-последние-файлы">Пропали последние файлы</h2>
+<p>Компьютер выключили раньше сохранения. Выключай через меню питания или перед этим запусти <code>persist save</code>.</p>
+<h2 id="ноутбук-греется">Ноутбук греется</h2>
+<p>Известное ограничение 0.4.0: с открытым терминалом процессор занят примерно на треть даже без работы.</p>
+<h2 id="служба-не-работает">Служба не работает</h2>
+<div class="code"><pre><code>rc-status                     # все службы
+ary rc-service ИМЯ restart    # перезапустить</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="логи">Логи</h2>
+<p>Лежат на самой флешке в папке <code>logs</code>, её видно и из Windows:</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Файл</th><th>Что это</th></tr></thead><tbody><tr><td><code>klog-N.log</code></td><td>журнал ядра за прошлый запуск</td></tr><tr><td><code>loader-N.log</code></td><td>журнал загрузчика</td></tr></tbody></table></div>
+<p>Журнал ядра попадает туда <strong>при следующей загрузке</strong> с этой флешки. После зависания загрузись ещё раз, потом забирай файл.</p>
+<h2 id="как-сообщить-о-проблеме">Как сообщить о проблеме</h2>
+<p>Создай <a href="https://github.com/RedArtem39/WynlandOS/issues">issue</a> и напиши:</p>
+<ol><li>Версию WynlandOS</li><li>Процессор, видеокарту, объём памяти, модель ноутбука или платы</li><li>Что делал и что произошло</li><li>Повторяется ли это</li><li>Логи или фото экрана</li></ol>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p>В логах могут быть имена сетей Wi-Fi рядом с тобой. Удали их перед публикацией.</p>
+</div></div>
+</div>
+<div data-l="en" lang="en">
+<h2 id="it-does-not-boot">It does not boot</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>What you see</th><th>What to do</th></tr></thead><tbody><tr><td>The stick is not in the boot menu</td><td>Write it again in <strong>DD</strong> mode, enable UEFI boot</td></tr><tr><td>A signature or Secure Boot error</td><td>Turn Secure Boot off</td></tr><tr><td><code>not enough memory</code></td><td>16 GB of RAM is needed</td></tr><tr><td><code>reading the system failed</code></td><td>Check the checksum, write it again, try another port or stick</td></tr><tr><td>The splash screen stays for long</td><td>Press any key to see the boot text</td></tr></tbody></table></div>
+<h2 id="no-network">No network</h2>
+<ol><li>Check that your card is on the <a href="hardware.html">hardware</a> list.</li><li>Wi-Fi: the network must support WPA2. WPA3-only networks do not work.</li><li>Connect an Android phone with USB tethering.</li></ol>
+<h2 id="sites-do-not-open-certificate-errors">Sites do not open, certificate errors</h2>
+<p>Check the date with <code>date</code>. It comes from the computer's clock.</p>
+<h2 id="the-time-is-off-by-some-hours">The time is off by some hours</h2>
+<p><code>timezone Region/City</code></p>
+<h2 id="the-picture-is-slow">The picture is slow</h2>
+<p>On cards without acceleration the CPU does the drawing. See the cards in <a href="hardware.html">hardware</a>.</p>
+<h2 id="a-command-is-gone-after-a-reboot">A command is gone after a reboot</h2>
+<p>A known bug in 0.4.0 with some <code>leaf</code> packages. Install it again:</p>
+<div class="code"><pre><code>leaf remove PACKAGE
+leaf install PACKAGE</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="the-latest-files-are-gone">The latest files are gone</h2>
+<p>The computer was turned off before they were saved. Shut down from the power menu, or run <code>persist save</code> first.</p>
+<h2 id="the-laptop-runs-warm">The laptop runs warm</h2>
+<p>A known limit of 0.4.0: with a terminal open, the CPU stays about a third busy even when idle.</p>
+<h2 id="a-service-does-not-work">A service does not work</h2>
+<div class="code"><pre><code>rc-status                     # all services
+ary rc-service NAME restart   # restart one</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="logs">Logs</h2>
+<p>They are on the stick itself in the <code>logs</code> folder, which Windows can open too:</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>File</th><th>What it is</th></tr></thead><tbody><tr><td><code>klog-N.log</code></td><td>the kernel log of the previous run</td></tr><tr><td><code>loader-N.log</code></td><td>the bootloader log</td></tr></tbody></table></div>
+<p>The kernel log is put there <strong>at the next boot</strong> from this stick. After a hang, boot once more and then take the file.</p>
+<h2 id="reporting-a-problem">Reporting a problem</h2>
+<p>Open an <a href="https://github.com/RedArtem39/WynlandOS/issues">issue</a> with:</p>
+<ol><li>The WynlandOS version</li><li>CPU, graphics card, amount of RAM, laptop or board model</li><li>What you did and what happened</li><li>Whether it happens again</li><li>Logs or a photo of the screen</li></ol>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p>Logs may contain the names of Wi-Fi networks near you. Remove them before posting.</p>
+</div></div>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="software.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Программы</span><span data-l="en">Software</span></span></a><a class="wk-step rip next" href="faq.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

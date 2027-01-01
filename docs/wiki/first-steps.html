@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Первые шаги / First steps · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html" aria-current="page"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><div class="wk-toc"><a data-l="ru" href="#сразу-после-входа">Сразу после входа</a><a data-l="ru" href="#клавиши">Клавиши</a><a data-l="ru" href="#бесконечный-холст">Бесконечный холст</a><a data-l="ru" href="#свои-клавиши">Свои клавиши</a><a data-l="ru" href="#права-администратора">Права администратора</a><a data-l="ru" href="#аккаунты">Аккаунты</a><a data-l="ru" href="#что-сохраняется">Что сохраняется</a><a data-l="en" href="#right-after-logging-in">Right after logging in</a><a data-l="en" href="#keys">Keys</a><a data-l="en" href="#infinite-canvas">Infinite canvas</a><a data-l="en" href="#your-own-keys">Your own keys</a><a data-l="en" href="#administrator-rights">Administrator rights</a><a data-l="en" href="#accounts">Accounts</a><a data-l="en" href="#what-is-kept">What is kept</a></div><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html" aria-current="page"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><div class="wk-toc"><a data-l="ru" href="#сразу-после-входа">Сразу после входа</a><a data-l="ru" href="#клавиши">Клавиши</a><a data-l="ru" href="#бесконечный-холст">Бесконечный холст</a><a data-l="ru" href="#свои-клавиши">Свои клавиши</a><a data-l="ru" href="#права-администратора">Права администратора</a><a data-l="ru" href="#аккаунты">Аккаунты</a><a data-l="ru" href="#что-сохраняется">Что сохраняется</a><a data-l="en" href="#right-after-logging-in">Right after logging in</a><a data-l="en" href="#keys">Keys</a><a data-l="en" href="#infinite-canvas">Infinite canvas</a><a data-l="en" href="#your-own-keys">Your own keys</a><a data-l="en" href="#administrator-rights">Administrator rights</a><a data-l="en" href="#accounts">Accounts</a><a data-l="en" href="#what-is-kept">What is kept</a></div><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="сразу-после-входа">Сразу после входа</h2>
+<ul><li><strong>Wi-Fi</strong>: быстрые настройки в панели → Wi-Fi.</li><li><strong>Часовой пояс</strong>: <code>timezone Регион/Город</code>. Список: <code>timezone --list</code>.</li><li><strong>Русская раскладка</strong>: <code>keyboard add ru</code>, переключение Alt+Shift.</li><li><strong>Обои и тема</strong>: в настройках. Цвета подбираются по обоям.</li></ul>
+<h2 id="клавиши">Клавиши</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Клавиши</th><th>Действие</th></tr></thead><tbody><tr><td>Super</td><td>меню программ</td></tr><tr><td>Super+T</td><td>терминал Iskra</td></tr><tr><td>Super+Enter</td><td>простой терминал</td></tr><tr><td>Super+E</td><td>файлы</td></tr><tr><td>Super+W</td><td>браузер</td></tr><tr><td>Super+Q</td><td>закрыть окно</td></tr><tr><td>Super+F</td><td>на весь экран</td></tr><tr><td>Super+стрелки</td><td>перейти к соседнему окну</td></tr><tr><td>Alt+Tab</td><td>переключить окно</td></tr><tr><td>Super+1…0</td><td>рабочий стол 1…10</td></tr><tr><td>Super+Alt+1…0</td><td>перенести окно на рабочий стол</td></tr><tr><td>Super+L</td><td>заблокировать экран</td></tr><tr><td>Ctrl+Alt+Delete</td><td>меню питания</td></tr><tr><td>Print</td><td>снимок экрана</td></tr><tr><td>Shift+Print</td><td>снимок области или окна</td></tr></tbody></table></div>
+<p>Снимки лежат в <code>~/Pictures/Screenshots</code>.</p>
+<h2 id="бесконечный-холст">Бесконечный холст</h2>
+<p><strong>Alt+G</strong> включает и выключает его на текущем рабочем столе.</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Действие</th><th>Как</th></tr></thead><tbody><tr><td>Двигать вид</td><td>тащить пустое место или крутить колесо</td></tr><tr><td>Масштаб</td><td>Ctrl+колесо</td></tr><tr><td>Двигать окно</td><td>Alt+левая кнопка</td></tr><tr><td>Менять размер окна</td><td>Alt+правая кнопка</td></tr><tr><td>Показать все окна</td><td>Alt+W</td></tr></tbody></table></div>
+<h2 id="свои-клавиши">Свои клавиши</h2>
+<div class="code"><pre><code>mkdir -p ~/.config/zerp2
+cp /etc/zerp2/keybinds.conf ~/.config/zerp2/
+nano ~/.config/zerp2/keybinds.conf</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Формат как у Hyprland. Этот файл полностью заменяет системный.</p>
+<h2 id="права-администратора">Права администратора</h2>
+<p><code>ary</code> работает как <code>sudo</code>:</p>
+<div class="code"><pre><code>ary КОМАНДА    # одна команда от root
+ary -s         # оболочка root</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="аккаунты">Аккаунты</h2>
+<div class="code"><pre><code>passwd               # сменить свой пароль
+ary useradd ИМЯ      # новый пользователь
+ary useradd -a ИМЯ   # новый администратор
+ary userdel -r ИМЯ   # удалить вместе с домашней папкой</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="что-сохраняется">Что сохраняется</h2>
+<p>На флешке остаются:</p>
+<ul><li>домашняя папка, кроме <code>~/.cache</code></li><li>аккаунты</li><li>сети Wi-Fi</li><li>программы, поставленные через <code>leaf</code></li></ul>
+<p>Остальные изменения в системных папках пропадают после перезагрузки.</p>
+<p>Сохранение идёт раз в 10 минут и при выключении. Сохранить сейчас: <code>persist save</code>. Посмотреть состояние: <code>persist status</code>. Места под данные до 2 ГБ в сжатом виде.</p>
+<p>Запись нового образа на флешку удаляет эти данные. Сначала скопируй важное.</p>
+</div>
+<div data-l="en" lang="en">
+<h2 id="right-after-logging-in">Right after logging in</h2>
+<ul><li><strong>Wi-Fi</strong>: quick settings in the bar → Wi-Fi.</li><li><strong>Time zone</strong>: <code>timezone Region/City</code>. List: <code>timezone --list</code>.</li><li><strong>Another keyboard layout</strong>: <code>keyboard add de</code>, for example. Switch with Alt+Shift.</li><li><strong>Wallpaper and theme</strong>: in Settings. Colours follow the wallpaper.</li></ul>
+<p>The shell's interface is in Russian only for now.</p>
+<h2 id="keys">Keys</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Keys</th><th>Action</th></tr></thead><tbody><tr><td>Super</td><td>launcher</td></tr><tr><td>Super+T</td><td>Iskra terminal</td></tr><tr><td>Super+Enter</td><td>simple terminal</td></tr><tr><td>Super+E</td><td>files</td></tr><tr><td>Super+W</td><td>browser</td></tr><tr><td>Super+Q</td><td>close the window</td></tr><tr><td>Super+F</td><td>fullscreen</td></tr><tr><td>Super+arrows</td><td>go to the next window over</td></tr><tr><td>Alt+Tab</td><td>switch windows</td></tr><tr><td>Super+1…0</td><td>workspace 1…10</td></tr><tr><td>Super+Alt+1…0</td><td>move the window to a workspace</td></tr><tr><td>Super+L</td><td>lock the screen</td></tr><tr><td>Ctrl+Alt+Delete</td><td>power menu</td></tr><tr><td>Print</td><td>screenshot</td></tr><tr><td>Shift+Print</td><td>screenshot of an area or a window</td></tr></tbody></table></div>
+<p>Screenshots are saved in <code>~/Pictures/Screenshots</code>.</p>
+<h2 id="infinite-canvas">Infinite canvas</h2>
+<p><strong>Alt+G</strong> turns it on and off for the current workspace.</p>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Action</th><th>How</th></tr></thead><tbody><tr><td>Move the view</td><td>drag the empty space or scroll</td></tr><tr><td>Zoom</td><td>Ctrl+scroll</td></tr><tr><td>Move a window</td><td>Alt+left button</td></tr><tr><td>Resize a window</td><td>Alt+right button</td></tr><tr><td>Show all windows</td><td>Alt+W</td></tr></tbody></table></div>
+<h2 id="your-own-keys">Your own keys</h2>
+<div class="code"><pre><code>mkdir -p ~/.config/zerp2
+cp /etc/zerp2/keybinds.conf ~/.config/zerp2/
+nano ~/.config/zerp2/keybinds.conf</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>The format is Hyprland's. This file fully replaces the system one.</p>
+<h2 id="administrator-rights">Administrator rights</h2>
+<p><code>ary</code> works like <code>sudo</code>:</p>
+<div class="code"><pre><code>ary COMMAND    # one command as root
+ary -s         # a root shell</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="accounts">Accounts</h2>
+<div class="code"><pre><code>passwd                # change your password
+ary useradd NAME      # a new user
+ary useradd -a NAME   # a new administrator
+ary userdel -r NAME   # remove an account and its home folder</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="what-is-kept">What is kept</h2>
+<p>The stick keeps:</p>
+<ul><li>your home folder, except <code>~/.cache</code></li><li>accounts</li><li>Wi-Fi networks</li><li>programs installed with <code>leaf</code></li></ul>
+<p>Other changes to system folders are lost after a reboot.</p>
+<p>Data is saved every 10 minutes and at shutdown. Save now: <code>persist save</code>. Check the state: <code>persist status</code>. There is room for up to 2 GB of compressed data.</p>
+<p>Writing a new image to the stick deletes this data. Copy what matters first.</p>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="hardware.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Железо</span><span data-l="en">Hardware</span></span></a><a class="wk-step rip next" href="software.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Программы</span><span data-l="en">Software</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

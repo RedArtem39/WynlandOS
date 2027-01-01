@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Установка на флешку / Install to a USB stick · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html" aria-current="page"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><div class="wk-toc"><a data-l="ru" href="#что-нужно">Что нужно</a><a data-l="ru" href="#1-скачать">1. Скачать</a><a data-l="ru" href="#2-записать">2. Записать</a><a data-l="ru" href="#3-загрузиться">3. Загрузиться</a><a data-l="en" href="#what-you-need">What you need</a><a data-l="en" href="#1-download">1. Download</a><a data-l="en" href="#2-write-it">2. Write it</a><a data-l="en" href="#3-boot">3. Boot</a></div><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html" aria-current="page"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><div class="wk-toc"><a data-l="ru" href="#что-нужно">Что нужно</a><a data-l="ru" href="#1-скачать">1. Скачать</a><a data-l="ru" href="#2-записать">2. Записать</a><a data-l="ru" href="#3-загрузиться">3. Загрузиться</a><a data-l="en" href="#what-you-need">What you need</a><a data-l="en" href="#1-download">1. Download</a><a data-l="en" href="#2-write-it">2. Write it</a><a data-l="en" href="#3-boot">3. Boot</a></div><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="что-нужно">Что нужно</h2>
+<ul><li>Компьютер x86_64 с UEFI</li><li><strong>16 ГБ оперативной памяти</strong>: система целиком читается в память, с меньшим объёмом она не запустится</li><li>Флешка от 8 ГБ</li></ul>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p>Всё, что было на флешке, сотрётся. Диски компьютера для запуска не нужны, на них ничего не ставится.</p>
+</div></div>
+<h2 id="1-скачать">1. Скачать</h2>
+<p>Со <a href="https://github.com/RedArtem39/WynlandOS/releases/latest">страницы релиза</a>:</p>
+<ul><li><code>WynlandOS-0.4.0-live.img.xz</code></li><li><code>WynlandOS-0.4.0-live.img.xz.sha256</code></li></ul>
+<p>Проверить файл в Windows (PowerShell), сравнив результат с содержимым <code>.sha256</code>:</p>
+<div class="code"><pre><code>Get-FileHash WynlandOS-0.4.0-live.img.xz</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>В Linux:</p>
+<div class="code"><pre><code>sha256sum -c WynlandOS-0.4.0-live.img.xz.sha256</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="2-записать">2. Записать</h2>
+<p><strong>Windows</strong></p>
+<ol><li>Распаковать <code>.img.xz</code> через <a href="https://www.7-zip.org">7-Zip</a>. Получится файл <code>.img</code>.</li><li>Открыть <a href="https://rufus.ie">Rufus</a>, выбрать флешку и файл <code>.img</code>.</li><li>Если Rufus спросит режим, выбрать <strong>DD</strong>.</li><li>Нажать «Старт».</li></ol>
+<p><strong>Linux</strong></p>
+<div class="code"><pre><code>xz -dc WynlandOS-0.4.0-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress
+sync</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p><code>/dev/sdX</code> замени на свою флешку. Посмотреть имя: <code>lsblk</code>. Ошибка в имени сотрёт другой диск.</p>
+<h2 id="3-загрузиться">3. Загрузиться</h2>
+<ol><li>В настройках UEFI выключить <strong>Secure Boot</strong>.</li><li>Открыть меню загрузки (обычно F12, F11, F8 или Esc) и выбрать флешку в режиме UEFI.</li><li>Дождаться, пока система прочитается в память.</li><li>Создать аккаунт.</li></ol>
+<p>Флешку не вынимай до выключения: на неё сохраняются твои данные.</p>
+<p>Дальше: <a href="first-steps.html">первые шаги</a>.</p>
+</div>
+<div data-l="en" lang="en">
+<h2 id="what-you-need">What you need</h2>
+<ul><li>An x86_64 computer with UEFI</li><li><strong>16 GB of RAM</strong>: the whole system is read into memory and does not start with less</li><li>A USB stick of 8 GB or more</li></ul>
+<div class="note"><span class="ms" aria-hidden="true">info</span><div><p>Everything on the stick is erased. The computer's own disks are not needed, and nothing is installed on them.</p>
+</div></div>
+<h2 id="1-download">1. Download</h2>
+<p>From the <a href="https://github.com/RedArtem39/WynlandOS/releases/latest">release page</a>:</p>
+<ul><li><code>WynlandOS-0.4.0-live.img.xz</code></li><li><code>WynlandOS-0.4.0-live.img.xz.sha256</code></li></ul>
+<p>Check the file on Windows (PowerShell) by comparing the result with the contents of <code>.sha256</code>:</p>
+<div class="code"><pre><code>Get-FileHash WynlandOS-0.4.0-live.img.xz</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>On Linux:</p>
+<div class="code"><pre><code>sha256sum -c WynlandOS-0.4.0-live.img.xz.sha256</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="2-write-it">2. Write it</h2>
+<p><strong>Windows</strong></p>
+<ol><li>Unpack the <code>.img.xz</code> with <a href="https://www.7-zip.org">7-Zip</a>. You get an <code>.img</code> file.</li><li>Open <a href="https://rufus.ie">Rufus</a>, then choose the stick and the <code>.img</code> file.</li><li>If Rufus asks for a mode, choose <strong>DD</strong>.</li><li>Press Start.</li></ol>
+<p><strong>Linux</strong></p>
+<div class="code"><pre><code>xz -dc WynlandOS-0.4.0-live.img.xz | sudo dd of=/dev/sdX bs=4M status=progress
+sync</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Replace <code>/dev/sdX</code> with your stick. Find its name with <code>lsblk</code>. A wrong name erases another disk.</p>
+<h2 id="3-boot">3. Boot</h2>
+<ol><li>Turn <strong>Secure Boot</strong> off in the UEFI settings.</li><li>Open the boot menu (usually F12, F11, F8 or Esc) and choose the stick in UEFI mode.</li><li>Wait while the system is read into memory.</li><li>Create an account.</li></ol>
+<p>Leave the stick in until the computer is off: your data is saved to it.</p>
+<p>Next: <a href="first-steps.html">first steps</a>.</p>
+</div>
+  <div class="wk-steps"><span></span><a class="wk-step rip next" href="hardware.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Железо</span><span data-l="en">Hardware</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

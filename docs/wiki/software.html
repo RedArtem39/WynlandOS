@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Программы / Software · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html" aria-current="page"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><div class="wk-toc"><a data-l="ru" href="#уже-в-системе">Уже в системе</a><a data-l="ru" href="#leaf">leaf</a><a data-l="ru" href="#репозитории">Репозитории</a><a data-l="ru" href="#проверенные-программы">Проверенные программы</a><a data-l="ru" href="#программы-x11">Программы X11</a><a data-l="ru" href="#программы-windows">Программы Windows</a><a data-l="ru" href="#не-работает">Не работает</a><a data-l="en" href="#included">Included</a><a data-l="en" href="#leaf-en">leaf</a><a data-l="en" href="#repositories">Repositories</a><a data-l="en" href="#tested-programs">Tested programs</a><a data-l="en" href="#x11-programs">X11 programs</a><a data-l="en" href="#windows-programs">Windows programs</a><a data-l="en" href="#does-not-work">Does not work</a></div><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html" aria-current="page"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><div class="wk-toc"><a data-l="ru" href="#уже-в-системе">Уже в системе</a><a data-l="ru" href="#leaf">leaf</a><a data-l="ru" href="#репозитории">Репозитории</a><a data-l="ru" href="#проверенные-программы">Проверенные программы</a><a data-l="ru" href="#программы-x11">Программы X11</a><a data-l="ru" href="#программы-windows">Программы Windows</a><a data-l="ru" href="#не-работает">Не работает</a><a data-l="en" href="#included">Included</a><a data-l="en" href="#leaf-en">leaf</a><a data-l="en" href="#repositories">Repositories</a><a data-l="en" href="#tested-programs">Tested programs</a><a data-l="en" href="#x11-programs">X11 programs</a><a data-l="en" href="#windows-programs">Windows programs</a><a data-l="en" href="#does-not-work">Does not work</a></div><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Программы</span><span data-l="en">Software</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="уже-в-системе">Уже в системе</h2>
+<ul><li>Chromium, Firefox и свой браузер на WebKit</li><li>Терминалы, файловый менеджер, музыкальный плеер</li><li>Python 3.14, Node.js 22, clang, make, CMake, git, curl, nano, fish</li></ul>
+<h2 id="leaf">leaf</h2>
+<p>Ставит пакеты из архива Ubuntu 26.04, проверяя подписи и контрольные суммы. Пароль администратора спросит сам.</p>
+<div class="code"><pre><code>leaf update            # обновить списки пакетов
+leaf search СЛОВО      # найти
+leaf show ПАКЕТ        # сведения
+leaf install ПАКЕТ     # поставить
+leaf remove ПАКЕТ      # удалить
+leaf upgrade           # обновить поставленное
+leaf list --installed  # что поставлено
+leaf files ПАКЕТ       # файлы пакета
+leaf owner ПУТЬ        # чей это файл</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Без рекомендованных пакетов: <code>leaf install --no-install-recommends ПАКЕТ</code>.</p>
+<h2 id="репозитории">Репозитории</h2>
+<p>Список в <code>/etc/leaf/sources</code>. Кроме Ubuntu там уже есть Mozilla (Firefox) и xtradeb (Chromium).</p>
+<h2 id="проверенные-программы">Проверенные программы</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Программа</th><th>Где проверена</th></tr></thead><tbody><tr><td>Chromium</td><td>ноутбук, ПК</td></tr><tr><td>Firefox</td><td>ноутбук</td></tr><tr><td>KCalc, VLC, GNOME Text Editor, Mousepad</td><td>QEMU</td></tr></tbody></table></div>
+<h2 id="программы-x11">Программы X11</h2>
+<div class="code"><pre><code>xrun xterm
+XRUN_SIZE=1600x900 xrun xterm</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="программы-windows">Программы Windows</h2>
+<p>В 0.4.0 Wine не входит в образ. Игры проверены только на NVIDIA со <a href="build.html#образ-с-nvidia">своим образом</a>: Slime Rancher на RTX 5060 идёт в 2K быстрее 110 кадров в секунду через Wine и DXVK.</p>
+<h2 id="не-работает">Не работает</h2>
+<ul><li>32-битные программы</li><li>snap-пакеты</li><li>Драйверы и модули ядра Linux: ядро здесь своё</li></ul>
+</div>
+<div data-l="en" lang="en">
+<h2 id="included">Included</h2>
+<ul><li>Chromium, Firefox and our own WebKit browser</li><li>Terminals, a file manager, a music player</li><li>Python 3.14, Node.js 22, clang, make, CMake, git, curl, nano, fish</li></ul>
+<h2 id="leaf-en">leaf</h2>
+<p>Installs packages from the Ubuntu 26.04 archive and checks signatures and checksums. It asks for the administrator's password itself.</p>
+<div class="code"><pre><code>leaf update            # refresh the package lists
+leaf search WORD       # find
+leaf show PACKAGE      # details
+leaf install PACKAGE   # install
+leaf remove PACKAGE    # remove
+leaf upgrade           # upgrade what is installed
+leaf list --installed  # what is installed
+leaf files PACKAGE     # a package's files
+leaf owner PATH        # which package a file is from</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<p>Without recommended packages: <code>leaf install --no-install-recommends PACKAGE</code>.</p>
+<h2 id="repositories">Repositories</h2>
+<p>They are listed in <code>/etc/leaf/sources</code>. Besides Ubuntu, Mozilla (Firefox) and xtradeb (Chromium) are already there.</p>
+<h2 id="tested-programs">Tested programs</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Program</th><th>Tested on</th></tr></thead><tbody><tr><td>Chromium</td><td>laptop, PC</td></tr><tr><td>Firefox</td><td>laptop</td></tr><tr><td>KCalc, VLC, GNOME Text Editor, Mousepad</td><td>QEMU</td></tr></tbody></table></div>
+<h2 id="x11-programs">X11 programs</h2>
+<div class="code"><pre><code>xrun xterm
+XRUN_SIZE=1600x900 xrun xterm</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<h2 id="windows-programs">Windows programs</h2>
+<p>Wine is not in the 0.4.0 image. Games have been tested only on NVIDIA with <a href="build.html#an-image-with-nvidia">your own image</a>: Slime Rancher on an RTX 5060 runs in 2K at over 110 frames per second through Wine and DXVK.</p>
+<h2 id="does-not-work">Does not work</h2>
+<ul><li>32-bit programs</li><li>snap packages</li><li>Linux drivers and kernel modules: the kernel is our own</li></ul>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="first-steps.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></span></a><a class="wk-step rip next" href="troubleshooting.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>

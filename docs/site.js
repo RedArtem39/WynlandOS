@@ -329,7 +329,24 @@
     document.querySelectorAll('[data-setlang]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.setlang === l)); });
     placeIndicator(); measureFab();
   }
-  document.querySelectorAll('[data-setlang]').forEach(function (b) { b.addEventListener('click', function () { if (b.dataset.setlang !== root.dataset.lang) repaint(function () { setLang(b.dataset.setlang); }); }); });
+  document.querySelectorAll('[data-setlang]').forEach(function (b) { b.addEventListener('click', function () { if (b.dataset.setlang !== root.dataset.lang) repaint(function () { var back = keepPlace(); setLang(b.dataset.setlang); back(); }); }); });
+
+  /* ================= wiki: both languages have the same headings in the same order ================= */
+  function heads(l) { return [].slice.call(document.querySelectorAll('.article > [data-l="' + l + '"] [id]')); }
+  function keepPlace() { /* changing the language leaves the reader at the same heading */
+    var hs = heads(root.dataset.lang), i = hs.length; while (i-- && hs[i].getBoundingClientRect().top > 200);
+    if (i < 0) return function () {};
+    var y = hs[i].getBoundingClientRect().top;
+    return function () { var h = heads(root.dataset.lang)[i]; if (h) scrollBy({ top: h.getBoundingClientRect().top - y, behavior: 'instant' }); };
+  }
+  function findPlace() { /* a link to a heading in the language that is not shown */
+    var id; try { id = decodeURIComponent(location.hash.slice(1)); } catch (e) { return; }
+    var h = id && document.getElementById(id); if (!h || h.offsetParent) return;
+    var i = heads(root.dataset.lang === 'ru' ? 'en' : 'ru').indexOf(h), to = i < 0 ? null : heads(root.dataset.lang)[i];
+    if (to) to.scrollIntoView({ behavior: 'instant' });
+  }
+  addEventListener('hashchange', findPlace); addEventListener('load', findPlace);
+  document.querySelectorAll('.wk-drop').forEach(function (d) { d.addEventListener('click', function (e) { if (e.target.closest('.wk-toc a')) d.open = false; }); });
 
   /* ================= nav indicator ================= */
   var nav = document.querySelector('.nav'), ind = nav && nav.querySelector('.ind');

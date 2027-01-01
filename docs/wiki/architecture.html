@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ru" data-lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Устройство системы / System architecture · WynlandOS</title>
+<meta name="description" content="WynlandOS: x86_64 operating system with its own kernel that runs Linux programs. · Операционная система x86_64 со своим ядром, которая запускает программы Linux.">
+<script>
+(function () {
+  var d = document.documentElement, g = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  d.dataset.lang = g('wynland-lang') || ((navigator.language || '').slice(0, 2) === 'en' ? 'en' : 'ru');
+  d.lang = d.dataset.lang;
+  var s = g('wynland-seed'), t = g('wynland-theme');
+  if (s) d.dataset.seed = s;
+  if (t === 'light' || t === 'dark') d.dataset.theme = t;
+})();
+</script>
+<link rel="stylesheet" href="../theme.css?v=20">
+<link rel="stylesheet" href="../styles.css?v=20">
+<link rel="icon" type="image/png" href="../favicon.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,wdth,wght@0..100,25..151,1..1000&family=JetBrains+Mono:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400..600,0..1,0&display=block">
+</head>
+<body>
+<svg class="wavy-progress" aria-hidden="true"><path class="track"/><path class="active"/><circle class="stop"/></svg>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand rip" href="../index.html"><img src="../icon.png" alt="" width="36" height="36"><span>WynlandOS</span></a>
+    <nav class="nav" aria-label="Pages"><i class="ind" aria-hidden="true"></i><a class="rip" href="../index.html"><span class="ms" aria-hidden="true">home</span><span data-l="ru">Главная</span><span data-l="en">Overview</span></a><a class="rip" href="../features.html"><span class="ms" aria-hidden="true">bolt</span><span data-l="ru">Возможности</span><span data-l="en">Features</span></a><a class="rip" href="../hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо и сборка</span><span data-l="en">Hardware and build</span></a><a class="rip" href="../wiki/index.html" aria-current="page"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a></nav>
+    <div class="actions">
+      <button type="button" class="icon-btn rip" data-menu aria-expanded="false" aria-controls="theme-menu" aria-label="Colour and theme"><span class="ms" aria-hidden="true">palette</span></button>
+      <div class="cgroup" role="group" aria-label="Language"><button type="button" class="rip" data-setlang="ru" aria-pressed="true">RU</button><button type="button" class="rip" data-setlang="en" aria-pressed="false">EN</button></div>
+      <div class="menu" id="theme-menu" role="dialog" aria-label="Colour and theme">
+        <span class="label-l"><span data-l="ru">Тема</span><span data-l="en">Theme</span></span>
+        <div class="cgroup"><button type="button" class="rip" data-settheme="auto" aria-pressed="false"><span class="ms" aria-hidden="true">brightness_auto</span><span data-l="ru">Авто</span><span data-l="en">Auto</span></button><button type="button" class="rip" data-settheme="light" aria-pressed="false"><span class="ms" aria-hidden="true">light_mode</span><span data-l="ru">Светлая</span><span data-l="en">Light</span></button><button type="button" class="rip" data-settheme="dark" aria-pressed="false"><span class="ms" aria-hidden="true">dark_mode</span><span data-l="ru">Тёмная</span><span data-l="en">Dark</span></button></div>
+        <span class="label-l"><span data-l="ru">Цвет</span><span data-l="en">Colour</span></span>
+        <div class="swatches"><button type="button" class="rip" data-swatch="blue" aria-pressed="false" aria-label="Blue" title="Синий / Blue"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="cyan" aria-pressed="false" aria-label="Cyan" title="Голубой / Cyan"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="violet" aria-pressed="false" aria-label="Violet" title="Фиолетовый / Violet"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="green" aria-pressed="false" aria-label="Green" title="Зелёный / Green"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="orange" aria-pressed="false" aria-label="Orange" title="Оранжевый / Orange"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button><button type="button" class="rip" data-swatch="pink" aria-pressed="false" aria-label="Pink" title="Розовый / Pink"><span data-shape="cookie9" data-spring="fast"></span><span class="ms" aria-hidden="true">check</span></button></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap wk">
+  <nav class="wk-side" aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html" aria-current="page"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><div class="wk-toc"><a data-l="ru" href="#слои">Слои</a><a data-l="ru" href="#загрузка-с-флешки">Загрузка с флешки</a><a data-l="ru" href="#разделы-флешки">Разделы флешки</a><a data-l="ru" href="#службы">Службы</a><a data-l="ru" href="#папки-репозитория">Папки репозитория</a><a data-l="en" href="#layers">Layers</a><a data-l="en" href="#booting-from-a-stick">Booting from a stick</a><a data-l="en" href="#partitions-on-the-stick">Partitions on the stick</a><a data-l="en" href="#services">Services</a><a data-l="en" href="#repository-folders">Repository folders</a></div><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav>
+  <details class="wk-drop"><summary class="rip"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Страницы вики</span><span data-l="en">Wiki pages</span><span class="ms" aria-hidden="true">expand_more</span></summary><nav aria-label="Wiki"><a class="wk-i rip" href="index.html"><span class="ms" aria-hidden="true">menu_book</span><span data-l="ru">Вики</span><span data-l="en">Wiki</span></a><a class="wk-i rip" href="install.html"><span class="ms" aria-hidden="true">usb</span><span data-l="ru">Установка на флешку</span><span data-l="en">Install to a USB stick</span></a><a class="wk-i rip" href="hardware.html"><span class="ms" aria-hidden="true">memory</span><span data-l="ru">Железо</span><span data-l="en">Hardware</span></a><a class="wk-i rip" href="first-steps.html"><span class="ms" aria-hidden="true">flag</span><span data-l="ru">Первые шаги</span><span data-l="en">First steps</span></a><a class="wk-i rip" href="software.html"><span class="ms" aria-hidden="true">apps</span><span data-l="ru">Программы</span><span data-l="en">Software</span></a><a class="wk-i rip" href="troubleshooting.html"><span class="ms" aria-hidden="true">build</span><span data-l="ru">Если что-то не работает</span><span data-l="en">Troubleshooting</span></a><a class="wk-i rip" href="faq.html"><span class="ms" aria-hidden="true">help</span><span data-l="ru">Вопросы и ответы</span><span data-l="en">FAQ</span></a><span class="label-l"><span data-l="ru">Для разработчиков</span><span data-l="en">For developers</span></span><a class="wk-i rip" href="build.html"><span class="ms" aria-hidden="true">terminal</span><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></a><a class="wk-i rip" href="architecture.html" aria-current="page"><span class="ms" aria-hidden="true">layers</span><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></a><div class="wk-toc"><a data-l="ru" href="#слои">Слои</a><a data-l="ru" href="#загрузка-с-флешки">Загрузка с флешки</a><a data-l="ru" href="#разделы-флешки">Разделы флешки</a><a data-l="ru" href="#службы">Службы</a><a data-l="ru" href="#папки-репозитория">Папки репозитория</a><a data-l="en" href="#layers">Layers</a><a data-l="en" href="#booting-from-a-stick">Booting from a stick</a><a data-l="en" href="#partitions-on-the-stick">Partitions on the stick</a><a data-l="en" href="#services">Services</a><a data-l="en" href="#repository-folders">Repository folders</a></div><a class="wk-i rip" href="kernel.html"><span class="ms" aria-hidden="true">developer_board</span><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></a><a class="wk-i rip" href="desktop.html"><span class="ms" aria-hidden="true">desktop_windows</span><span data-l="ru">Zerp и оболочка</span><span data-l="en">Zerp and the shell</span></a><a class="wk-i rip" href="testing.html"><span class="ms" aria-hidden="true">bug_report</span><span data-l="ru">Тесты и отладка</span><span data-l="en">Testing and debugging</span></a></nav></details>
+  <article class="article">
+<h1 class="display-m"><span data-l="ru">Устройство системы</span><span data-l="en">System architecture</span></h1>
+<div data-l="ru" lang="ru">
+<h2 id="слои">Слои</h2>
+<div class="code"><pre><code>  Программы      Chromium, Firefox, терминал, программы из Ubuntu
+  Оболочка       xvlet или Caelestia (Quickshell)
+  Композитор     Zerp 2.0 (Wayland, Qt Quick)
+  ─────────────────────────────────────────────  WNL
+  Службы         wynlogin, wifid, persistd, D-Bus
+  init           wynrc
+  Ядро           Canopy + драйверы
+  Загрузчик      свой, UEFI</code></pre></div>
+<p>Программы обращаются к ядру системными вызовами Linux x86_64. Библиотеки, включая glibc, взяты из Ubuntu и Debian.</p>
+<h2 id="загрузка-с-флешки">Загрузка с флешки</h2>
+<ol><li>UEFI запускает <code>EFI/BOOT/BOOTX64.EFI</code>.</li><li>Загрузчик распаковывает систему (LZ4) в память.</li><li>Загружает <code>kernel.elf</code> и передаёт управление ядру.</li><li>Ядро поднимает память, процессорные ядра, драйверы и корневую файловую систему.</li><li>Запускается <code>wynrc</code>, он параллельно стартует службы.</li><li><code>persist</code> возвращает сохранённые данные с флешки.</li><li><code>wynlogin</code> показывает экран входа.</li><li>После входа запускается Zerp, а он запускает оболочку.</li></ol>
+<h2 id="разделы-флешки">Разделы флешки</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Раздел</th><th>Что там</th></tr></thead><tbody><tr><td>1, FAT</td><td>загрузчик, ядро, папка <code>logs</code></td></tr><tr><td>2</td><td>сжатая система</td></tr><tr><td>3</td><td>журнал ядра и место для запасного ядра</td></tr><tr><td>4</td><td>твои данные</td></tr></tbody></table></div>
+<h2 id="службы">Службы</h2>
+<p>Описания лежат в <code>/etc/wynrc/services</code>, список запускаемых в <code>/etc/wynrc/runlevels</code>. Пример:</p>
+<div class="code"><pre><code>description=Wi-Fi
+type=daemon
+exec=/usr/lib/wynland/wifid
+restart=always
+after=persist</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Ключ</th><th>Значение</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>daemon</code> работает постоянно, <code>oneshot</code> выполняется один раз</td></tr><tr><td><code>need</code></td><td>без этих служб не запустится</td></tr><tr><td><code>after</code></td><td>ждать, если они тоже запускаются</td></tr><tr><td><code>when</code></td><td>условие запуска</td></tr><tr><td><code>restart</code></td><td><code>always</code>, <code>on-failure</code> или <code>no</code></td></tr><tr><td><code>user</code></td><td>от чьего имени, по умолчанию root</td></tr></tbody></table></div>
+<h2 id="папки-репозитория">Папки репозитория</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Папка</th><th>Что там</th></tr></thead><tbody><tr><td><code>boot/</code></td><td>загрузчик</td></tr><tr><td><code>kernel/</code></td><td>ядро</td></tr><tr><td><code>drivers/</code></td><td>драйверы</td></tr><tr><td><code>modules/</code></td><td>загружаемые модули, в том числе NVIDIA</td></tr><tr><td><code>apps/</code></td><td>Zerp, вход, init, <code>leaf</code>, <code>ary</code>, файлы, терминал</td></tr><tr><td><code>tests/</code></td><td>тесты</td></tr><tr><td><code>tools/</code></td><td>сборка образа и отладка</td></tr><tr><td><code>rootfs/</code></td><td>файлы, которые попадают в образ</td></tr></tbody></table></div>
+</div>
+<div data-l="en" lang="en">
+<h2 id="layers">Layers</h2>
+<div class="code"><pre><code>  Programs       Chromium, Firefox, terminal, programs from Ubuntu
+  Shell          xvlet or Caelestia (Quickshell)
+  Compositor     Zerp 2.0 (Wayland, Qt Quick)
+  ─────────────────────────────────────────────  WNL
+  Services       wynlogin, wifid, persistd, D-Bus
+  init           wynrc
+  Kernel         Canopy + drivers
+  Bootloader     our own, UEFI</code></pre></div>
+<p>Programs talk to the kernel through Linux x86_64 system calls. Libraries, glibc included, come from Ubuntu and Debian.</p>
+<h2 id="booting-from-a-stick">Booting from a stick</h2>
+<ol><li>UEFI starts <code>EFI/BOOT/BOOTX64.EFI</code>.</li><li>The bootloader unpacks the system (LZ4) into memory.</li><li>It loads <code>kernel.elf</code> and hands control to the kernel.</li><li>The kernel brings up memory, CPU cores, drivers and the root filesystem.</li><li><code>wynrc</code> starts and launches services in parallel.</li><li><code>persist</code> restores the data saved on the stick.</li><li><code>wynlogin</code> shows the login screen.</li><li>After login Zerp starts, and it starts the shell.</li></ol>
+<h2 id="partitions-on-the-stick">Partitions on the stick</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Partition</th><th>What is there</th></tr></thead><tbody><tr><td>1, FAT</td><td>bootloader, kernel, the <code>logs</code> folder</td></tr><tr><td>2</td><td>the packed system</td></tr><tr><td>3</td><td>the kernel log and a slot for another kernel</td></tr><tr><td>4</td><td>your data</td></tr></tbody></table></div>
+<h2 id="services">Services</h2>
+<p>They are described in <code>/etc/wynrc/services</code>; the ones to start are listed in <code>/etc/wynrc/runlevels</code>. Example:</p>
+<div class="code"><pre><code>description=Wi-Fi
+type=daemon
+exec=/usr/lib/wynland/wifid
+restart=always
+after=persist</code></pre><button type="button" class="icon-btn copy rip" data-copy aria-label="Copy"><span class="ms" aria-hidden="true">content_copy</span></button></div>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Key</th><th>Meaning</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>daemon</code> keeps running, <code>oneshot</code> runs once</td></tr><tr><td><code>need</code></td><td>does not start without these services</td></tr><tr><td><code>after</code></td><td>waits for them if they are starting too</td></tr><tr><td><code>when</code></td><td>a condition to start</td></tr><tr><td><code>restart</code></td><td><code>always</code>, <code>on-failure</code> or <code>no</code></td></tr><tr><td><code>user</code></td><td>the account it runs as, root by default</td></tr></tbody></table></div>
+<h2 id="repository-folders">Repository folders</h2>
+<div class="tbl" tabindex="0"><table><thead><tr><th>Folder</th><th>What is there</th></tr></thead><tbody><tr><td><code>boot/</code></td><td>the bootloader</td></tr><tr><td><code>kernel/</code></td><td>the kernel</td></tr><tr><td><code>drivers/</code></td><td>drivers</td></tr><tr><td><code>modules/</code></td><td>loadable modules, NVIDIA included</td></tr><tr><td><code>apps/</code></td><td>Zerp, login, init, <code>leaf</code>, <code>ary</code>, files, terminal</td></tr><tr><td><code>tests/</code></td><td>tests</td></tr><tr><td><code>tools/</code></td><td>image building and debugging</td></tr><tr><td><code>rootfs/</code></td><td>files copied into the image</td></tr></tbody></table></div>
+</div>
+  <div class="wk-steps"><a class="wk-step rip prev" href="build.html"><span class="ms" aria-hidden="true">arrow_back</span><span><small><span data-l="ru">Назад</span><span data-l="en">Previous</span></small><span data-l="ru">Сборка из исходников</span><span data-l="en">Build from source</span></span></a><a class="wk-step rip next" href="kernel.html"><span class="ms" aria-hidden="true">arrow_forward</span><span><small><span data-l="ru">Дальше</span><span data-l="en">Next</span></small><span data-l="ru">Ядро Canopy</span><span data-l="en">The Canopy kernel</span></span></a></div>
+  </article>
+</main>
+
+<a class="fab rip" href="https://github.com/RedArtem39/WynlandOS"><svg class="svgi" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span class="lbl">GitHub</span></a>
+
+<footer>
+  <div class="wrap">
+    <img src="../icon.png" alt="" width="28" height="28">
+    <span>WynlandOS · GPL-2.0-or-later · © 2026 Red_Artem39</span>
+    <a class="sp" href="https://github.com/RedArtem39/WynlandOS">github.com/RedArtem39/WynlandOS</a>
+  </div>
+</footer>
+<script src="../site.js?v=20"></script>
+</body>
+</html>
