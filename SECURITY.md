@@ -12,11 +12,12 @@ test system.
 Known gaps, which need no report:
 
 - no Secure Boot, no measured boot, no disk encryption;
-- the kernel runs most system calls under one big lock and has seen no
-  fuzzing: denial of service (hangs, crashes) from a local program is
+- the kernel's fine-grained locks are new (the one big lock went in December
+  2026) and it has seen no fuzzing: denial of service (hangs, crashes) from a local program is
   expected to be possible;
 - no KASLR, no SMAP/SMEP enforcement everywhere, no stack canaries in the
   kernel;
+- no mitigations for Spectre and the like in the kernel;
 - Bluetooth is a stub, and Wi-Fi is WPA2 only.
 
 ## Supported versions

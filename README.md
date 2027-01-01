@@ -17,8 +17,12 @@ WynlandOS is not a Linux distribution. There is no Linux kernel underneath:
 the **Canopy kernel** is our own, and it speaks the Linux x86_64 system call
 ABI well enough that prebuilt programs from Ubuntu and Debian — glibc and
 all — load and run on it as they are. It is developed in QEMU, where
-automatic tests boot the OS and drive the real programs, and it boots on one
-real laptop (an Intel Tiger Lake machine) from a USB stick.
+automatic tests boot the OS and drive the real programs, and it runs from a
+USB stick on two real machines: a laptop (Intel Tiger Lake) and a desktop PC
+(Ryzen 5 7600X, GeForce RTX 5060).
+
+It also [builds itself](#self-hosting): its kernel and bootloader compile
+inside WynlandOS, and it boots on the result.
 
 ### WNL — Wynland is Not Linux
 
@@ -33,7 +37,8 @@ WNL, and WynlandOS is the whole of it together.
 ## What it does today
 
 **Desktop — Zerp 2.0.** Our Wayland compositor, written in Qt Quick and drawn
-on the GPU: virtio-gpu + virgl in QEMU, the Intel GPU on the laptop. Like
+on the GPU: virtio-gpu + virgl in QEMU, Intel on the laptop, NVIDIA on the
+PC. Like
 Hyprland it draws only windows — panels, launchers and notices are the
 shell's: tiling, or an infinite canvas per workspace (Alt+G) with windows
 dragged with Alt and thrown on springs, the view panned and zoomed; windows
@@ -58,6 +63,10 @@ with `chkpwd`.
 Quick shell: vertical tabs, HTTPS, YouTube with video (H.264 through
 GStreamer).
 
+**Games.** Windows programs run on Wine 10 with DXVK over Vulkan. Slime
+Rancher gives 110+ frames a second at 2K on the RTX 5060. That needs an image
+with the NVIDIA driver, which you [build yourself](#an-image-with-nvidia).
+
 **Sound.** PipeWire 1.6 with WirePlumber and pipewire-pulse on our Intel HD
 Audio driver; GStreamer 1.28 with Ubuntu's plugins; Qt Multimedia.
 
@@ -65,6 +74,35 @@ Audio driver; GStreamer 1.28 with Ubuntu's plugins; Qt Multimedia.
 usual tools, Python 3.14 with pip and venv, Node.js 22 with npm, clang and
 make, CMake, curl, nano, git. **leaf** installs more from Ubuntu's archive,
 signatures and checksums checked: `leaf install htop`.
+
+## Self-hosting
+
+WynlandOS builds its own kernel and bootloader. Inside the running system:
+
+```bash
+leaf update
+leaf install git make gcc g++ binutils nasm gcc-mingw-w64-x86-64 mtools
+git clone https://github.com/RedArtem39/WynlandOS.git
+cd WynlandOS
+make -j8 kernel bootloader IMG_DIR=build
+```
+
+Checked on 1 January 2027 in QEMU: the system booted on the kernel and the
+bootloader it had built, and built them again three times, each time the same
+kernel byte for byte.
+
+The kernel's build time against Ubuntu 26.04 (Linux 7.0) in the same virtual
+machine, 8 cores and 4 GB, with the same compiler; medians:
+
+| | WynlandOS | Ubuntu |
+|---|---|---|
+| `make -j8` | 5.2 s | 5.0 s |
+| `make -j1` | 18.7 s | 17.8 s |
+
+Ubuntu ran with its default Spectre mitigations on; Canopy has none.
+
+Not tried yet: the same on real hardware, and building the whole disk image
+(the desktop, Qt and the staged packages) inside WynlandOS.
 
 ## The kernel
 
@@ -91,25 +129,26 @@ signatures and checksums checked: `leaf install htop`.
   laptop's hotkeys, events on `/dev/acpi` in acpid's words; power profiles
   (`/sys/firmware/acpi/platform_profile`) steering the CPU's own speed
   control (Intel HWP).
-- Loadable kernel modules (`insmod`, `rmmod`, `lsmod`).
+- Loadable kernel modules (`insmod`, `rmmod`, `lsmod`); NVIDIA's open GPU
+  driver runs as one.
 - **wynrc**, an OpenRC-style init: declarative services, parallel start,
   supervision.
 
 ## Hardware
 
-| | QEMU | the laptop (ASUS Vivobook 15, i3-1115G4) |
-|---|---|---|
-| boot | OVMF, disk image | USB stick, the whole system run from RAM |
-| GPU | virtio-gpu, virgl (OpenGL) | Intel Gen12: an i915-compatible driver, Mesa iris (OpenGL ES 3.2) and anv (Vulkan); or the firmware framebuffer |
-| storage | AHCI, NVMe | none needed (its NVMe sits behind Intel VMD: no driver) |
-| USB | xHCI: keyboard, mouse, stick | xHCI: keyboard, mouse (no wheel yet), stick |
-| network | virtio-net | Wi-Fi: Intel AX201 (WPA2, 2.4 and 5 GHz); Android phone tethering (RNDIS) |
-| sound | Intel HD Audio | not checked yet |
-| power | ACPI power-off and reset | uACPI: battery and charger, the lid (locks the screen), the power button, the Fn keys (sound, brightness), power profiles; power-off and reset |
+| | QEMU | the laptop (ASUS Vivobook 15, i3-1115G4) | the PC (Ryzen 5 7600X, RTX 5060) |
+|---|---|---|---|
+| boot | OVMF, disk image | USB stick, the whole system run from RAM | the same |
+| GPU | virtio-gpu, virgl (OpenGL) | Intel Gen12: an i915-compatible driver, Mesa iris (OpenGL ES 3.2) and anv (Vulkan) | NVIDIA's open driver core as a module, OpenGL and Vulkan: in [an image of your own](#an-image-with-nvidia); without it the firmware framebuffer |
+| storage | AHCI, NVMe | none needed (its NVMe sits behind Intel VMD: no driver) | none needed |
+| USB | xHCI: keyboard, mouse, stick | xHCI: keyboard, mouse, stick | the same |
+| network | virtio-net | Wi-Fi: Intel AX201 (WPA2, 2.4 and 5 GHz); Android phone tethering (RNDIS) | Ethernet: Realtek RTL8125B |
+| sound | Intel HD Audio | Intel HD Audio | not checked yet |
+| power | ACPI power-off and reset | uACPI: battery and charger, the lid (locks the screen), the power button, the Fn keys (sound, brightness), power profiles; power-off and reset | power-off and reset |
 
-Not there: sleep (Modern Standby is the plan), Bluetooth (a stand-in on
-D-Bus says "no adapters"), Ethernet cards, touchpads, IPv6, AMD and NVIDIA
-GPUs. A desktop PC boots it, but its USB does not work yet.
+Not there: installing to an internal disk, sleep (Modern Standby is the
+plan), Bluetooth (a stand-in on D-Bus says "no adapters"), touchpads, IPv6,
+32-bit programs, AMD GPUs, other Ethernet cards.
 
 ## Build and run
 
@@ -130,6 +169,16 @@ checked out there. Pictures put in `rootfs/usr/share/wynland/wallpapers`
 (beyond the ones listed in `ext2_manifest.txt`) become the image's only
 wallpapers.
 
+### An image with NVIDIA
+
+```bash
+make live NVIDIA=1 LIVE_USER=0 LIVE_GPU=1
+```
+
+The build fetches NVIDIA's open kernel modules, firmware and libraries
+(620.73.04) from NVIDIA. None of them are in this repository or in the
+released image: such an image is for yourself. Tested on an RTX 5060 only.
+
 ### Tests
 
 `make run-gl AUTOTEST=1` boots into the test programs (`tests/`) instead of
@@ -146,8 +195,9 @@ on 4 cores and on 1.
 boot/          UEFI bootloader (and the live stick's reader)
 kernel/        the Canopy kernel: memory, scheduler, syscalls, signals,
                ELF loader, PTYs, Unix sockets, futexes, procfs, swap, modules
+modules/       loadable modules, NVIDIA's driver among them
 drivers/       AHCI, NVMe, ext2; xHCI and USB (HID, storage, RNDIS);
-               virtio-net, Intel Wi-Fi (iwx) and TCP/IP; virtio-gpu and Intel
+               virtio-net, RTL8125, Intel Wi-Fi (iwx) and TCP/IP; virtio-gpu and Intel
                i915; HD Audio; ACPI (uACPI, the embedded controller, power),
                PCI, PS/2 input
 apps/zerp2/    Zerp 2.0, the compositor (and the built-in login screen)
@@ -175,10 +225,10 @@ rootfs/        files copied into the image (services, configs, wallpapers)
 
 ## Next
 
-Sleep (Modern Standby: the CPU's deep idle states first, then the devices
-one by one), a Chromium-based browser, more of the kernel out of the big
-lock, and more real hardware: the desktop PC's USB and its Ethernet
-(RTL8125), the touchpad.
+- The desktop comes up without the NVIDIA driver by itself after a crash.
+- ext4 with a journal.
+- Installing to an internal disk beside Windows or Linux.
+- Sleep: the CPU's deep idle states first, then the devices one by one.
 
 <p align="center">
   <img src="docs/brand/mascot.png" alt="the WynlandOS mascot, a manul in a blue scarf" width="256">
