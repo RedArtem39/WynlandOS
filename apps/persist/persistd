@@ -6,8 +6,8 @@
 # networks, the browser's cookies, the programs leaf installed. persistd
 # keeps them in the stick's data area -- partition 4, type 0x7D, from
 # 2 GiB (tools/livepack.c; past any image Rufus writes, so a new image
-# leaves it alone) up to the end of the stick or 4 GiB (/dev/usb0's
-# offsets are 32-bit), grown to that on the first boot.
+# leaves it alone) up to the end of the stick or 4 GiB (games lie from
+# there on: tools/games.py), grown to that on the first boot.
 #
 #   persistd restore    at boot, before the login screen (wynrc "persist")
 #   persistd daemon     saves every 10 minutes when something changed, and
@@ -43,7 +43,7 @@ DEV = "/dev/usb0"
 DATA_LBA = 4194304                  # 2 GiB, as tools/livepack.c
 PART_TYPE = 0x7D
 MAGIC = b"WYNDATA1"
-LIMIT = 0xFFFFFFFF                  # /dev/usb0's offsets: 32-bit
+LIMIT = 0xFFFFFFFF                  # the games are from 4 GiB on (tools/games.py)
 HDR = struct.Struct("<8sQQQII")     # magic, generation, offset, length, crc of the archive, crc of the header
 TREES = ["/home", "/var/lib/wifid", "/var/lib/wynlogin", "/var/lib/leaf", "/var/lib/wynland"]
 ACCOUNTS = ["/etc/passwd", "/etc/shadow", "/etc/group"]
@@ -79,7 +79,7 @@ class Stick:
         if self.ptype != PART_TYPE or self.pstart != DATA_LBA:
             raise RuntimeError("this stick has no data area (an older image: partition 4 type 0x%02X)" % self.ptype)
         self.mbr = bytearray(mbr)
-        size = os.lseek(self.fd, 0, os.SEEK_END)        # (the device says min(stick, 4 GiB))
+        size = os.lseek(self.fd, 0, os.SEEK_END)        
         self.start = DATA_LBA * 512
         self.end = min(size, LIMIT) // 512 * 512
         if self.end <= self.start + (64 << 20):
@@ -220,7 +220,35 @@ def leaf_files():
         if rec.get("image"):
             continue                    # came with the image (the browsers): it has them
         out += rec.get("dirs", []) + rec.get("files", [])
+    try:                                # what the packages' scripts made (leaf's note_made())
+        out += json.load(open("/var/lib/leaf/made.json"))
+    except (OSError, ValueError, TypeError):
+        pass
     return out
+
+
+def alternatives(root="/"):
+    """the links of leaf's update-alternatives (/usr/bin/wine -> wine-stable):
+    no package has them in its list of files, so an archive made before
+    leaf noted them has the packages without their commands"""
+    try:
+        db = json.load(open(os.path.join(root, "var/lib/leaf/alternatives.json")))
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for alt in db.values():
+        try:
+            best = max(alt["choices"], key=lambda p: alt["choices"][p]["prio"])
+            for link, target in [(alt["link"], best)] + alt["choices"][best].get("slaves", []):
+                at = os.path.join(root, link.lstrip("/"))
+                if os.path.lexists(at) or not os.path.lexists(os.path.join(root, target.lstrip("/"))):
+                    continue
+                os.makedirs(os.path.dirname(at), exist_ok=True)
+                os.symlink(target, at)
+                n += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return n
 
 
 def entries():
@@ -499,6 +527,9 @@ def _restore(stick):
         log("the restore broke off after %d paths: %s" % (n, e))
     if not merged:
         merge_accounts(saved)
+    links = alternatives()
+    if links:
+        log("%d commands' links made again" % links)
     if r.crc != crc:
         log("warning: the kept archive's sum differs -- the stick may be failing")
     STATE.update(print=fingerprint(entries()), bytes=ln, area=stick.end - stick.start)

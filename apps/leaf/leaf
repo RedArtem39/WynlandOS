@@ -986,6 +986,35 @@ def need_root():
         die(f"this changes the system, and ary did not start: {e.strerror}")
 
 
+MADE = os.path.join(LIB, "made.json")
+
+
+def tree_paths():
+    """every path of the system a package's script may add to"""
+    out = set()
+    for top in ("usr", "etc", "opt"):
+        for d, dirs, names in os.walk(os.path.join(ROOT, top)):
+            for x in dirs + names:
+                out.add(os.path.join(d, x))
+    return out
+
+
+def note_made(before, state):
+    """what the scripts of this install made (wine's commands, its zlib):
+    in no package's list, so persistd (apps/persist) learns of them here"""
+    try:
+        old = set(json.load(open(MADE)))
+    except (OSError, ValueError, TypeError):
+        old = set()
+    listed = {f for r in state.db.values() for f in r.get("files", []) + r.get("dirs", [])}
+    new = {"/" + os.path.relpath(p, ROOT) for p in tree_paths() - before}
+    new = {p for p in new if "/__pycache__" not in p and not p.endswith((".cache", ".leaf-tmp"))}
+    made = sorted(p for p in (old | new) - listed if os.path.lexists(os.path.join(ROOT, p.lstrip("/"))))
+    with open(MADE + ".new", "w") as f:
+        json.dump(made, f, indent=1)
+    os.replace(MADE + ".new", MADE)
+
+
 def do_install(index, state, recs, explicit):
     if not recs:
         return
@@ -1001,9 +1030,12 @@ def do_install(index, state, recs, explicit):
         except Exception as e:
             die(f"{r['Package']}: {e}")
         done.append((r, scripts, old))
+    before = tree_paths() if ROOT == "/" else None
     for r, scripts, old in done:
         run_script(r["Package"], "postinst", scripts, "configure", *([old["version"]] if old else []))
     run_triggers(done, state)
+    if before is not None:
+        note_made(before, state)
     for name in explicit:
         if name in state.db:
             state.db[name]["auto"] = False
